@@ -20,6 +20,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     private let workspace = WorkspaceHost()
     private var tabs: [PaneWorkspace] = []
     private var tabIndex = 0
+    private var savedSidebarCollapse: Bool?
     private let sidebar = SidebarController()
     private let sidebarItem: NSSplitViewItem
     private let searchItem = NSSearchToolbarItem(itemIdentifier: searchID)
@@ -57,6 +58,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         browser.delegate = self
         browser.isReleasedWhenClosed = false
         browser.tabbingMode = .disallowed
+        browser.collectionBehavior.insert(.fullScreenPrimary)
         browser.toolbarStyle = .unifiedCompact
         browser.title = "dimhop"
         browser.titleVisibility = .hidden
@@ -74,10 +76,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         container.splitView.dividerStyle = .thin
         browser.contentViewController = container
 
-        sidebar.onVisit = { [weak self] url in
-            self?.model.visit(url)
-            self?.activePane.focus()
-        }
+        sidebar.onVisit = { [weak self] url in self?.visit(url) }
         sidebar.onDrop = { [weak self] urls, destination in self?.model.receive(urls, at: destination) }
 
         workspace.onSelect = { [weak self] index in self?.showTab(index) }
@@ -225,6 +224,13 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         pendingKey = nil
         tabIndex = index
         workspace.show(currentTab)
+        if currentTab.displaysOnlyMedia {
+            if savedSidebarCollapse == nil { savedSidebarCollapse = sidebarItem.isCollapsed }
+            sidebarItem.isCollapsed = true
+        } else if let saved = savedSidebarCollapse {
+            savedSidebarCollapse = nil
+            sidebarItem.isCollapsed = saved
+        }
         if let media = currentTab.media { media.focus() }
         else { activePane.focus() }
         updateChrome()
@@ -248,6 +254,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     }
 
     private func closePane() {
+        if currentTab.displaysOnlyMedia { closeTab(); return }
         if currentTab.media?.hasFocus == true || (panes.count == 1 && currentTab.media != nil) {
             currentTab.closeMedia()
             activePane.focus()
@@ -302,7 +309,9 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             window?.appearance = appearance
         }
         if let previous, previous.sidebar?.visible != config.sidebar?.visible {
-            sidebarItem.isCollapsed = config.sidebar?.visible == false
+            let collapsed = config.sidebar?.visible == false
+            if savedSidebarCollapse != nil { savedSidebarCollapse = collapsed }
+            else { sidebarItem.isCollapsed = collapsed }
         }
         if previous?.sidebar != config.sidebar || previous?.remotes != config.remotes || previous?.iCloud != config.iCloud || previous == nil {
             updateSidebar(config)
@@ -358,16 +367,17 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         let model = activePane.model
         let all = panes
         for pane in all { pane.updateFocus(isActive: pane === activePane, isSplit: all.count > 1) }
-        let name = tabTitle(for: model.directory)
+        let name = currentTab.displaysOnlyMedia ? currentTab.media?.titleText ?? "" : tabTitle(for: model.directory)
         if window.title != name { window.title = name }
         directoryLabel?.stringValue = name
-        directoryLabel?.toolTip = model.directory.path
+        directoryLabel?.toolTip = currentTab.displaysOnlyMedia ? name : model.directory.path
         window.toolbar?.validateVisibleItems()
         workspace.updateTabs(titles: tabs.map { $0.media?.titleText ?? tabTitle(for: $0.activePane.model.directory) }, selected: tabIndex)
         updateTransfers()
-        navigator?.setEnabled(model.canGoBack, forSegment: 0)
-        navigator?.setEnabled(model.canGoForward, forSegment: 1)
+        navigator?.setEnabled(canPerform(.back), forSegment: 0)
+        navigator?.setEnabled(canPerform(.forward), forSegment: 1)
         let search = searchItem.searchField
+        search.isEnabled = !currentTab.displaysOnlyMedia
         if search.currentEditor() == nil && search.stringValue != model.query { search.stringValue = model.query }
         if !sidebar.hasFocus { sidebar.select(model.directory) }
         if previewPanel?.isVisible == true { updatePreview() }
@@ -408,9 +418,13 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
 
     func handle(_ event: NSEvent) -> Bool {
         guard let rawKey = KeyMonitor.name(event), !tabs.isEmpty else { pendingKey = nil; return false }
-        if let media = currentTab.media, media.hasFocus {
+        if let media = currentTab.media, currentTab.displaysOnlyMedia || media.hasFocus {
+            if rawKey == "Escape", window?.styleMask.contains(.fullScreen) == true {
+                window?.toggleFullScreen(nil)
+                return true
+            }
             if rawKey == "Escape" || rawKey == "Ctrl+[" { closePane(); return true }
-            if rawKey == "H" { activePane.focus(); return true }
+            if rawKey == "H", !currentTab.displaysOnlyMedia { activePane.focus(); return true }
             if media.handle(rawKey) { return true }
         }
         let config = application.configuration.value
@@ -442,8 +456,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
 
         guard !isTextEditing else { return false }
         if let destination = config.destinations[key] {
-            model.visit(destination)
-            activePane.focus()
+            visit(destination)
             return true
         }
         if action == nil, !inSidebar, rawKey.count == 1, !event.isARepeat,
@@ -477,6 +490,13 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     }
 
     func canPerform(_ action: Action) -> Bool {
+        if currentTab.displaysOnlyMedia {
+            switch action {
+            case .newTab, .newWindow, .newTabSplitRight, .newTabSplitDown, .closeTab, .closePane, .help: return true
+            case .nextTab, .previousTab, .firstTab, .lastTab: return tabs.count > 1
+            default: return false
+            }
+        }
         let selected = model.selected
         switch action {
         case .none: return false
@@ -624,23 +644,31 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             else if let folder = files.first { model.open(folder) }
             return
         }
-        let source = model
-        if selection.isVideo || panes.count > 1 || currentTab.view.bounds.width < 650 {
-            appendTab(at: source.directory, layout: .single)
-        }
-        let tab = currentTab
+        let source = activePane
         let controller = MediaPreviewController(title: selection.title)
-        controller.onClose = { [weak self, weak tab] in
-            guard let self, let tab else { return }
-            tab.closeMedia()
-            if self.currentTab === tab { self.activePane.focus() }
+        let tab: PaneWorkspace
+        if selection.isVideo || panes.count > 1 || currentTab.view.bounds.width < 650 {
+            tab = PaneWorkspace(media: controller, from: source)
+            tabs.append(tab)
+            showTab(tabs.count - 1)
+        } else {
+            tab = currentTab
+            tab.showMedia(controller)
         }
-        tab.showMedia(controller)
-        controller.load(selection, using: source, sync: application.sync)
+        controller.onClose = { [weak self, weak tab] in
+            guard let self, let tab, self.currentTab === tab else { return }
+            self.closePane()
+        }
+        controller.load(selection, using: source.model, sync: application.sync)
         controller.focus()
         updateChrome()
     }
 
+    func visit(_ directory: URL) {
+        if currentTab.displaysOnlyMedia { newTab(at: directory); return }
+        model.visit(directory)
+        activePane.focus()
+    }
     private func selectTab(offset: Int) {
         showTab((tabIndex + offset + tabs.count) % tabs.count)
     }

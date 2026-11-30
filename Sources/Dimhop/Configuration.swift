@@ -432,9 +432,16 @@ struct Configuration: Decodable, Equatable {
 final class ConfigurationStore: ObservableObject {
     @Published private(set) var value = Configuration()
     @Published private(set) var issue: String?
+    @Published private(set) var legacyRemoteNames: [String] = []
     private var previous: Data?
+    private let file: URL
+    private let legacyFile: URL
 
-    init() { reload() }
+    init(file: URL = .dimhopConfig, legacyFile: URL = LegacyInstall.config) {
+        self.file = file
+        self.legacyFile = legacyFile
+        reload()
+    }
 
     private static let previousDefaults: Set<String> = [
         "22c7389212362d09f79506ca847d66dadfe2fccb8b28d726111adc386c992ff8",
@@ -453,12 +460,11 @@ final class ConfigurationStore: ObservableObject {
     }
 
     func ensureFile() throws {
-        let file = URL.dimhopConfig
-        try LegacyInstall.copySupportIfNeeded()
+        if file == .dimhopConfig { try LegacyInstall.copySupportIfNeeded() }
         guard !FileManager.default.fileExists(atPath: file.path) else { return }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if FileManager.default.fileExists(atPath: LegacyInstall.config.path) {
-            try FileManager.default.copyItem(at: LegacyInstall.config, to: file)
+        if FileManager.default.fileExists(atPath: legacyFile.path) {
+            try FileManager.default.copyItem(at: legacyFile, to: file)
         } else {
             try Self.template().write(to: file, options: .withoutOverwriting)
         }
@@ -482,14 +488,18 @@ final class ConfigurationStore: ObservableObject {
     }
 
     func reload() {
+        defer {
+            let names = missingLegacyRemotes(in: value).map(\.title)
+            if legacyRemoteNames != names { legacyRemoteNames = names }
+        }
         do {
             try ensureFile()
-            var data = try Data(contentsOf: .dimhopConfig)
+            var data = try Data(contentsOf: file)
             guard data != previous else { return }
             if Self.isPreviousDefault(data) {
                 let template = try Self.template()
-                if try Data(contentsOf: .dimhopConfig) == data {
-                    try template.write(to: .dimhopConfig, options: .atomic)
+                if try Data(contentsOf: file) == data {
+                    try template.write(to: file, options: .atomic)
                     data = template
                 }
             }
@@ -504,13 +514,61 @@ final class ConfigurationStore: ObservableObject {
         }
     }
 
-    func open() {
+    func importLegacyRemotes() {
         do {
-            try ensureFile()
-            NSWorkspace.shared.open(.dimhopConfig)
+            let original = try Data(contentsOf: file)
+            let installed = try TOMLDecoder().decode(Configuration.self, from: original)
+            let missing = missingLegacyRemotes(in: installed)
+            guard !missing.isEmpty else { reload(); return }
+            var combined = original
+            combined.append(Data(("\n\n" + (try missing.map { try $0.tomlBlock() }).joined(separator: "\n\n") + "\n").utf8))
+            try TOMLDecoder().decode(Configuration.self, from: combined).validate()
+            guard try Data(contentsOf: file) == original else {
+                throw DimhopError(tr("設定が別のアプリから変更されました。再読み込みしてください。",
+                                     "The configuration changed in another app. Reload and try again."))
+            }
+            try combined.write(to: file, options: .atomic)
+            reload()
         } catch {
             issue = error.localizedDescription
         }
+    }
+
+    private func missingLegacyRemotes(in configuration: Configuration) -> [Configuration.Remote] {
+        guard let data = try? Data(contentsOf: legacyFile),
+              let legacy = try? TOMLDecoder().decode(Configuration.self, from: data) else { return [] }
+        let existing = Set(configuration.remotes.map { $0.id.lowercased() })
+        return legacy.remotes.filter { !existing.contains($0.id.lowercased()) }
+    }
+
+    func open() {
+        do {
+            try ensureFile()
+            NSWorkspace.shared.open(file)
+        } catch {
+            issue = error.localizedDescription
+        }
+    }
+}
+
+private extension Configuration.Remote {
+    func tomlBlock() throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let strings = [
+            ("id", id), ("name", name), ("type", type.rawValue), ("host", host), ("user", user), ("domain", domain),
+            ("remote_path", remote_path), ("local_path", local_path), ("key_file", key_file), ("known_hosts", known_hosts),
+            ("local_network", local_network), ("local_host", local_host)
+        ]
+        var lines = ["[[remote]]"]
+        for (key, value) in strings {
+            if let value { lines.append("\(key) = " + (try String(decoding: encoder.encode(value), as: UTF8.self))) }
+        }
+        for (key, value) in [("port", port), ("keep_days", keep_days), ("local_port", local_port)] {
+            if let value { lines.append("\(key) = \(value)") }
+        }
+        if let enabled { lines.append("enabled = \(enabled)") }
+        return lines.joined(separator: "\n")
     }
 }
 

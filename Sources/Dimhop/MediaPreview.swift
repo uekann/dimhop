@@ -41,11 +41,14 @@ final class MediaPreviewController: NSViewController {
     private let body = NSView()
     private var content: NSView?
     private var imageScroll: NSScrollView?
+    private var imageViews: [NSImageView] = []
+    private var imagePosition: (index: Int, offset: CGFloat)?
     private var pdf: PDFView?
     private var playerView: AVPlayerView?
     private var loader: RemoteVideoLoader?
     private var playerStatus: NSKeyValueObservation?
     private var load: Task<Void, Never>?
+    private var seekTarget: Double?
 
     init(title: String) {
         titleText = title
@@ -65,13 +68,22 @@ final class MediaPreviewController: NSViewController {
         close.bezelStyle = .accessoryBarAction
         close.setAccessibilityLabel(tr("プレビューを閉じる", "Close Preview"))
         close.toolTip = tr("プレビューを閉じる", "Close Preview")
-        let header = NSStackView(views: [label, close])
+        let fullScreenTitle = tr("フルスクリーンを切り替える", "Toggle Full Screen")
+        let fullScreen = NSButton(image: NSImage(systemSymbolName: "arrow.up.left.and.arrow.down.right",
+                                                  accessibilityDescription: fullScreenTitle) ?? NSImage(),
+                                  target: self, action: #selector(toggleFullScreen))
+        fullScreen.bezelStyle = .accessoryBarAction
+        fullScreen.toolTip = fullScreenTitle
+        fullScreen.setAccessibilityLabel(fullScreenTitle)
+        let header = NSStackView(views: [label, fullScreen, close])
         header.orientation = .horizontal
         header.distribution = .fill
         header.alignment = .centerY
         header.edgeInsets = NSEdgeInsets(top: 4, left: 12, bottom: 4, right: 8)
         close.setContentHuggingPriority(.required, for: .horizontal)
         close.setContentCompressionResistancePriority(.required, for: .horizontal)
+        fullScreen.setContentHuggingPriority(.required, for: .horizontal)
+        fullScreen.setContentCompressionResistancePriority(.required, for: .horizontal)
         let separator = NSBox()
         separator.boxType = .separator
         for child in [header, separator, body] {
@@ -184,6 +196,7 @@ final class MediaPreviewController: NSViewController {
             let picture = NSImageView(image: NSImage(cgImage: image, size: .zero))
             picture.imageScaling = .scaleProportionallyUpOrDown
             picture.setAccessibilityLabel(url.lastPathComponent)
+            imageViews.append(picture)
             stack.addArrangedSubview(picture)
             picture.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             picture.heightAnchor.constraint(equalTo: picture.widthAnchor,
@@ -209,6 +222,7 @@ final class MediaPreviewController: NSViewController {
         let playerView = AVPlayerView()
         playerView.controlsStyle = .inline
         playerView.allowsPictureInPicturePlayback = true
+        playerView.showsFullScreenToggleButton = false
         let item = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: item)
         playerView.player = player
@@ -242,30 +256,56 @@ final class MediaPreviewController: NSViewController {
     func handle(_ key: String) -> Bool {
         switch key {
         case "j", "k":
-            guard let scroll = imageScroll ?? pdf?.subviews.compactMap({ $0 as? NSScrollView }).first,
-                  let document = scroll.documentView else { return false }
-            let clip = scroll.contentView
-            var point = clip.bounds.origin
-            let direction: CGFloat = (key == "j" ? 1 : -1) * (document.isFlipped ? 1 : -1)
-            point.y += direction * max(48, clip.bounds.height * 0.19)
-            point = clip.constrainBoundsRect(NSRect(origin: point, size: clip.bounds.size)).origin
-            clip.scroll(to: point)
-            scroll.reflectScrolledClipView(clip)
+            let offset = key == "j" ? 1 : -1
+            if let pdf, let document = pdf.document {
+                let current = pdf.currentPage.map { document.index(for: $0) } ?? 0
+                if let page = document.page(at: min(max(current + offset, 0), document.pageCount - 1)) { pdf.go(to: page) }
+            } else if let scroll = imageScroll {
+                stepImages(in: scroll, by: offset)
+            } else {
+                return false
+            }
         case "Space":
             guard let player = playerView?.player else { return false }
             if player.timeControlStatus == .paused { player.play() } else { player.pause() }
-        case "Left", "Right":
+        case "h", "l", "Left", "Right":
             guard let player = playerView?.player else { return false }
-            let current = player.currentTime().seconds
+            let current = seekTarget ?? player.currentTime().seconds
             guard current.isFinite else { return true }
-            let target = max(0, current + (key == "Right" ? 5 : -5))
-            player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+            let duration = player.currentItem?.duration.seconds ?? .infinity
+            let forward = key == "l" || key == "Right"
+            let target = min(max(0, current + (forward ? 10 : -10)), duration.isFinite ? duration : .infinity)
+            seekTarget = target
+            let precision = CMTime(seconds: 0.1, preferredTimescale: 600)
+            player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: precision, toleranceAfter: precision) { [weak self] _ in
+                Task { @MainActor in
+                    if self?.seekTarget == target { self?.seekTarget = nil }
+                }
+            }
         default: return false
         }
         return true
     }
 
+    private func stepImages(in scroll: NSScrollView, by step: Int) {
+        guard let document = scroll.documentView, !imageViews.isEmpty else { return }
+        document.layoutSubtreeIfNeeded()
+        let clip = scroll.contentView
+        let y = clip.bounds.minY
+        let tops = imageViews.map { document.convert($0.bounds, from: $0).minY - 16 }
+        let current = imagePosition.flatMap { abs($0.offset - y) < 1 ? $0.index : nil }
+            ?? tops.lastIndex(where: { $0 <= y + 1 }) ?? 0
+        let next = min(max(current + step, 0), tops.count - 1)
+        guard next != current else { return }
+        let proposed = NSRect(origin: NSPoint(x: clip.bounds.minX, y: tops[next]), size: clip.bounds.size)
+        let point = clip.constrainBoundsRect(proposed).origin
+        clip.scroll(to: point)
+        scroll.reflectScrolledClipView(clip)
+        imagePosition = (next, clip.bounds.minY)
+    }
+
     @objc private func closePreview() { onClose?() }
+    @objc private func toggleFullScreen() { view.window?.toggleFullScreen(nil) }
 
     private final class FocusSurface: NSView {
         override var acceptsFirstResponder: Bool { true }

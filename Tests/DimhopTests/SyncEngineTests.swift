@@ -35,6 +35,88 @@ private struct Fixture {
     func cleanUp() { try? FileManager.default.removeItem(at: root) }
 }
 
+@Test @MainActor func reloadingCanImportOnlyNewLegacyRemotesAndCreateTheirMirrors() throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanUp() }
+    let current = fixture.root.appending(path: "current.toml")
+    let legacy = fixture.root.appending(path: "legacy.toml")
+    let added = fixture.root.appending(path: "new-mirror")
+    let activeText = """
+    # Keep comments and local overrides
+    [general]
+    icloud_path = "\(fixture.remote.path)"
+    [[remote]]
+    id = "existing"
+    type = "icloud"
+    remote_path = "first"
+    local_path = "\(fixture.local.path)"
+    """
+    try activeText.write(to: current, atomically: true, encoding: .utf8)
+    try activeText.write(to: legacy, atomically: true, encoding: .utf8)
+    let store = ConfigurationStore(file: current, legacyFile: legacy)
+    #expect(store.legacyRemoteNames.isEmpty)
+    let updated = activeText + """
+
+    [[remote]]
+    id = "added"
+    name = "A new location"
+    type = "icloud"
+    remote_path = "second"
+    local_path = "\(added.path)"
+    """
+    try updated.write(to: legacy, atomically: true, encoding: .utf8)
+    store.reload()
+    #expect(store.legacyRemoteNames == ["A new location"])
+    #expect(store.value.remotes.count == 1)
+    store.importLegacyRemotes()
+    #expect(store.issue == nil)
+    #expect(store.value.remotes.map(\.id) == ["existing", "added"])
+    #expect(store.legacyRemoteNames.isEmpty)
+    #expect(try String(contentsOf: current, encoding: .utf8).hasPrefix(activeText))
+    let sync = SyncCoordinator(stateDirectory: fixture.engine.stateDirectory)
+    sync.configure(store.value)
+    #expect(FileManager.default.fileExists(atPath: added.path))
+}
+
+@Test @MainActor func manualUploadShowsProgressAndBypassesAStalledRecursiveScan() async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanUp() }
+    let blocked = fixture.root.appending(path: "blocked")
+    let trace = fixture.root.appending(path: "commands")
+    let wrapper = fixture.root.appending(path: "block-tree")
+    let selected = fixture.local.appending(path: "Selected.txt")
+    let other = fixture.local.appending(path: "Other.txt")
+    let quote: (String) -> String = { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+    try """
+    #!/bin/sh
+    printf '%s\\n' "$*" >> \(quote(trace.path))
+    case " $* " in
+        *" --recursive "*) touch \(quote(blocked.path)); exec /bin/sleep 30 ;;
+    esac
+    exec \(quote(fixture.engine.executable.path)) "$@"
+    """.write(to: wrapper, atomically: true, encoding: .utf8)
+    let fm = FileManager.default
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: wrapper.path)
+    try Data([1, 2, 3]).write(to: selected)
+    try Data([4]).write(to: other)
+    let sync = SyncCoordinator(stateDirectory: fixture.engine.stateDirectory)
+    let config = Configuration(general: .init(rclone_path: wrapper.path, icloud_path: fixture.remote.path), remote: [fixture.engine.profile])
+    sync.configure(config)
+    func waitFor(_ state: String, _ condition: @MainActor () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(4)
+        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        let commands = (try? String(contentsOf: trace, encoding: .utf8)) ?? ""
+        try #require(condition(), "\(state) · \(sync.phases) · \(sync.transfers) · \(commands)")
+    }
+    try await waitFor("recursive scan") { fm.fileExists(atPath: blocked.path) }
+    sync.prioritizeUploads([selected], force: true)
+    #expect(sync.transfers.keys.contains { $0.hasPrefix("upload-now/") })
+    let received = fixture.remote.appending(path: selected.lastPathComponent)
+    try await waitFor("manual upload") { fm.fileExists(atPath: received.path) }
+    #expect(try Data(contentsOf: received) == Data([1, 2, 3]))
+    #expect(!fm.fileExists(atPath: fixture.remote.appending(path: other.lastPathComponent).path))
+}
+
 @Test func downloadsExpireAndCanBeRestored() async throws {
     let fixture = try Fixture(keepDays: 1)
     defer { fixture.cleanUp() }
@@ -258,6 +340,14 @@ func networkRoundTrip(_ kind: Configuration.Remote.Kind) async throws {
     #expect(outcome.remote[path] != nil)
     #expect(!FileManager.default.fileExists(atPath: fixture.local.appending(path: path).path))
     #expect(try Data(contentsOf: remote.appending(path: outbound)) == Data("upload".utf8))
+    let urgent = unique + "-priority.txt"
+    let unrelated = unique + "-unrelated.txt"
+    try Data([5, 6]).write(to: fixture.local.appending(path: urgent))
+    try Data([7]).write(to: fixture.local.appending(path: unrelated))
+    let manual = try await fixture.engine.run(inventory: outcome.remote, uploadSelection: [urgent])
+    #expect(manual.errors.isEmpty)
+    #expect(try Data(contentsOf: remote.appending(path: urgent)) == Data([5, 6]))
+    #expect(!FileManager.default.fileExists(atPath: remote.appending(path: unrelated).path))
     _ = try await fixture.engine.removeLocalCopy(outbound)
     #expect(!FileManager.default.fileExists(atPath: fixture.local.appending(path: outbound).path))
     #expect(try Data(contentsOf: await fixture.engine.fetch(outbound)) == Data("upload".utf8))

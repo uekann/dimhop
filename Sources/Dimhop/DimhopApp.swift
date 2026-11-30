@@ -267,7 +267,7 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
 
     @objc private func visit(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? URL else { return }
-        if let browser = activeBrowser { browser.model.visit(url); browser.activePane.focus() }
+        if let browser = activeBrowser { browser.visit(url) }
         else { newWindow(directory: url) }
     }
 

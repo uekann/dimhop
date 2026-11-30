@@ -27,6 +27,11 @@ struct SettingsView: View {
                         .foregroundStyle(.orange)
                         .textSelection(.enabled)
                 }
+                if !config.legacyRemoteNames.isEmpty {
+                    let names = config.legacyRemoteNames.joined(separator: "、")
+                    Text(tr("旧設定だけにある同期先 · \(names)", "Remotes only in the legacy configuration · \(names)"))
+                    Button(tr("未登録の同期先を取り込む", "Import Missing Remotes")) { config.importLegacyRemotes() }
+                }
             }
 
             Section(tr("外観とナビゲーション", "Appearance and Navigation")) {

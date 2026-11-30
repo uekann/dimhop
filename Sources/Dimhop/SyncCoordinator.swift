@@ -47,7 +47,13 @@ final class SyncCoordinator: ObservableObject {
     private var worker: Task<Void, Never>?
     private var needsPass = false
     private var pendingUploads: [String: Set<String>] = [:]
-    private var refreshUploads = Set<String>()
+    private struct UploadRequest {
+        var paths: Set<String> = []
+        let progress: FileTransferProgress
+        var key: String { "upload-now/" + progress.id.uuidString }
+    }
+    private var manualUploads: [String: UploadRequest] = [:]
+    private var runningManualUpload = false
     private struct Directory: Hashable {
         let profile: String
         let path: String
@@ -112,9 +118,15 @@ final class SyncCoordinator: ObservableObject {
         let closingSync = worker
         self.config = config
         pendingUploads = [:]
-        refreshUploads = []
+        for request in manualUploads.values { transfers[request.key] = nil }
+        manualUploads = [:]
+        phases = [:]
         for profile in config.remotes where profile.active {
-            try? FileManager.default.createDirectory(at: profile.root, withIntermediateDirectories: true)
+            do {
+                try FileManager.default.createDirectory(at: profile.root, withIntermediateDirectories: true)
+            } catch {
+                phases[profile.id] = .failed(tr("同期フォルダを作成できません", "Could Not Create Mirror") + " · " + error.localizedDescription)
+            }
         }
         configureLocalWatch(config.remotes.filter(\.active).map(\.root))
         worker?.cancel()
@@ -123,7 +135,6 @@ final class SyncCoordinator: ObservableObject {
         cancelDownloads(DimhopError(tr("同期設定が変更されました。", "Sync settings changed.")))
         inventories = [:]
         conflicts = [:]
-        phases = [:]
         for profile in config.remotes where profile.active {
             let file = stateDirectory.appending(path: "\(profile.id).json")
             if let journal = try? SyncJournal.read(at: file, identity: profile.identity(icloud: config.iCloud)) {
@@ -274,13 +285,24 @@ final class SyncCoordinator: ObservableObject {
     }
 
     func prioritizeUploads(_ files: [URL], force: Bool) {
+        var queued = false
         for file in files {
             guard let match = profile(for: file) ?? config.remotes.first(where: {
                 $0.active && file.relativePath(in: $0.root.canonicalDirectory) != nil
             }), let path = file.relativePath(in: match.root) ?? file.relativePath(in: match.root.canonicalDirectory) else { continue }
-            pendingUploads[match.id, default: []].insert(path)
-            if force { refreshUploads.insert(match.id) }
+            if force {
+                let title = tr("\(match.title) にアップロード", "Uploading to \(match.title)")
+                var request = manualUploads[match.id] ?? UploadRequest(progress: FileTransferProgress(id: UUID(), title: title, total: 1))
+                request.paths.insert(path)
+                manualUploads[match.id] = request
+                publishTransfer(request.progress, for: request.key)
+                queued = true
+            } else {
+                pendingUploads[match.id, default: []].insert(path)
+            }
         }
+        // A recursive scan can be stopped immediately. Let an in-flight copy finish first.
+        if queued && !runningManualUpload && uploadPaths.isEmpty && backgroundReads.isEmpty { worker?.cancel() }
         requestSync()
     }
 
@@ -288,29 +310,35 @@ final class SyncCoordinator: ObservableObject {
         needsPass = true
         let profiles = config.remotes.filter(\.active)
         guard worker == nil, mutatingProfile == nil, gate == .open, !ProcessInfo.processInfo.isLowPowerModeEnabled, !profiles.isEmpty else { return }
-        needsPass = false
-        let pending = pendingUploads
-        let forced = refreshUploads
-        pendingUploads = [:]
-        refreshUploads = []
-        let order = profiles.filter { pending[$0.id] != nil } + profiles.filter { pending[$0.id] == nil }
+        let nextManual = manualUploads.min { $0.value.progress.started < $1.value.progress.started }
+        let request = nextManual.flatMap { manualUploads.removeValue(forKey: $0.key) }
+        let pending = request == nil ? pendingUploads : [:]
+        if request == nil { pendingUploads = [:] }
+        needsPass = !manualUploads.isEmpty || !pendingUploads.isEmpty
+        runningManualUpload = request != nil
+        let order: [Configuration.Remote]
+        if let nextManual { order = profiles.filter { $0.id == nextManual.key } }
+        else { order = profiles.filter { pending[$0.id] != nil } + profiles.filter { pending[$0.id] == nil } }
         pinnedPaths = pinnedPaths.filter { $0.value > Date() }
         let current = config
         worker = Task { [weak self] in
             guard let self else { return }
-            await self.perform(order, config: current, prioritized: pending, forced: forced)
+            await self.perform(order, config: current, prioritized: pending, manual: request)
+            self.runningManualUpload = false
             self.worker = nil
             if self.needsPass { self.requestSync() }
         }
     }
 
     private func perform(_ profiles: [Configuration.Remote], config: Configuration,
-                         prioritized: [String: Set<String>], forced: Set<String>) async {
+                         prioritized: [String: Set<String>], manual: UploadRequest?) async {
+        defer { if let manual { retireTransfer(manual.key) } }
         for profile in profiles {
             guard !Task.isCancelled, gate == .open, !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
             let id = profile.id
             let root = Directory(profile: id, path: "")
-            let cached = !forced.contains(id) && fresh(listedTrees[root]) ? files(for: profile) : nil
+            let cached = manual != nil || fresh(listedTrees[root]) ? files(for: profile) : nil
+            let progressKey = manual?.key ?? "sync/" + id
             let protected = Set(pinnedPaths.compactMap { key, time in key.profile == id && time > Date() ? key.path : nil })
             phases[id] = .syncing
             do {
@@ -318,14 +346,17 @@ final class SyncCoordinator: ObservableObject {
                 let began = Date()
                 let outcome = try await Task.detached(priority: .utility) {
                     try await engine.run(inventory: cached, protectedPaths: protected,
-                                         priorityPaths: prioritized[id] ?? []) { [weak self] inventory in
+                                         priorityPaths: prioritized[id] ?? [], uploadSelection: manual?.paths) { [weak self] inventory in
                         guard !Task.isCancelled else { return }
                         await self?.publishTree(inventory, under: root, began: began, config: config)
                     } didTransfer: { [weak self] progress in
                         guard !Task.isCancelled else { return }
-                        await self?.publishTransfer(progress, for: "sync/" + id)
+                        var display = manual?.progress ?? progress
+                        display.total = progress.total
+                        display.completed = progress.completed
+                        await self?.publishTransfer(display, for: progressKey)
                     } beforeUpload: { [weak self] path in
-                        try await self?.beginUpload(path, for: id)
+                        try await self?.beginUpload(path, for: id, manual: manual != nil)
                     } didUpload: { [weak self] path, stamp in
                         await self?.endUpload(path, stamp: stamp, for: id)
                     } didRead: { [weak self] path, started in
@@ -338,22 +369,25 @@ final class SyncCoordinator: ObservableObject {
                 phases[id] = outcome.errors.first.map(Phase.failed) ?? .ready(Date())
                 revision += 1
             } catch is CancellationError {
-                transfers["sync/" + id] = nil
+                transfers[progressKey] = nil
+                if self.config == config, phases[id] == .syncing { phases[id] = .idle }
+                revision += 1
                 return
             } catch {
                 guard self.config == config, gate == .open else { return }
                 phases[id] = .failed(error.localizedDescription)
                 revision += 1
             }
-            retireTransfer("sync/" + id)
+            if manual == nil { retireTransfer(progressKey) }
         }
     }
 
-    private func beginUpload(_ path: String, for id: String) async throws {
+    private func beginUpload(_ path: String, for id: String, manual: Bool) async throws {
         while !downloads.isEmpty || !folderDownloads.isEmpty {
             try await Task.sleep(for: .milliseconds(60))
         }
         try Task.checkCancellation()
+        if !manual && !manualUploads.isEmpty { throw CancellationError() }
         uploadPaths[id] = path
         revision += 1
     }

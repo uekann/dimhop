@@ -138,6 +138,10 @@ final class PaneWorkspace: NSViewController {
     private let root = Slot()
     private(set) var activePane: FilePane
     private(set) var media: MediaPreviewController?
+    var displaysOnlyMedia: Bool {
+        if case .media = root.node { return true }
+        return false
+    }
     var panes: [FilePane] { root.panes }
 
     init(first pane: FilePane) {
@@ -145,6 +149,14 @@ final class PaneWorkspace: NSViewController {
         super.init(nibName: nil, bundle: nil)
         addChild(pane)
         root.show(.pane(pane))
+    }
+
+    init(media controller: MediaPreviewController, from pane: FilePane) {
+        activePane = pane
+        media = controller
+        super.init(nibName: nil, bundle: nil)
+        addChild(controller)
+        root.show(.media(controller))
     }
 
     required init?(coder: NSCoder) { nil }
@@ -161,11 +173,18 @@ final class PaneWorkspace: NSViewController {
     }
 
     func closeMedia() {
-        guard let media, case .split(let split) = root.node, let files = split.first.node else { return }
+        guard let media else { return }
         media.stop()
-        split.first.show(nil)
-        root.show(nil)
-        root.show(files)
+        switch root.node {
+        case .split(let split):
+            let files = split.first.node
+            split.first.show(nil)
+            root.show(files)
+        case .media:
+            root.show(nil)
+        default:
+            break
+        }
         media.removeFromParent()
         self.media = nil
     }

@@ -139,7 +139,11 @@ struct SyncEngine: Sendable {
         return FileStamp(size: metadata.st_size, date: Date(timeIntervalSince1970: time))
     }
 
-    private func localFiles(at root: URL) throws -> [String: FileStamp] {
+    private static func isInScope(_ path: String, _ scopes: Set<String>) -> Bool {
+        scopes.contains { $0.isEmpty || path == $0 || path.hasPrefix($0 + "/") || $0.hasPrefix(path + "/") }
+    }
+
+    private func localFiles(at root: URL, scope: Set<String>? = nil) throws -> [String: FileStamp] {
         var failure: Error?
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
         guard let sequence = fm.enumerator(at: root, includingPropertiesForKeys: Array(keys), errorHandler: { _, error in
@@ -150,7 +154,7 @@ struct SyncEngine: Sendable {
         for case let file as URL in sequence {
             try Task.checkCancellation()
             guard let path = file.relativePath(in: root) else { continue }
-            if Self.ignored(path) {
+            if Self.ignored(path) || scope.map({ !Self.isInScope(path, $0) }) == true {
                 sequence.skipDescendants()
                 continue
             }
@@ -207,7 +211,7 @@ struct SyncEngine: Sendable {
             environment[stem + "SHELL_TYPE"] = "none"
             if let key = profile.key_file { environment[stem + "KEY_FILE"] = URL.local(key).path }
             if environment["SSH_AUTH_SOCK"] == nil,
-               let launchctl = try? await Subprocess.run(URL(fileURLWithPath: "/bin/launchctl"), ["getenv", "SSH_AUTH_SOCK"]),
+               let launchctl = try? await Subprocess.run(URL(fileURLWithPath: "/bin/launchctl"), ["getenv", "SSH_AUTH_SOCK"], timeLimit: 3),
                launchctl.status == 0, !launchctl.text.isEmpty {
                 environment["SSH_AUTH_SOCK"] = launchctl.text
             }
@@ -217,7 +221,7 @@ struct SyncEngine: Sendable {
         }
         if let password = try Credentials.password(for: profile) {
             let result = try await Subprocess.run(executable, ["obscure", "-"], environment: environment,
-                                                  input: Data((password + "\n").utf8))
+                                                  input: Data((password + "\n").utf8), timeLimit: 8)
             environment[stem + "PASS"] = try result.checked("rclone obscure").text
         }
         let path = profile.remote_path.split(separator: "/").joined(separator: "/")
@@ -225,10 +229,18 @@ struct SyncEngine: Sendable {
     }
 
     private func rclone(_ arguments: [String], _ endpoint: Endpoint, timeLimit: TimeInterval? = 18) async throws -> Subprocess.Result {
-        try await Subprocess.run(executable,
-            ["--config", "/dev/null", "--retries", "1", "--low-level-retries", "1",
-             "--contimeout", "8s", "--timeout", "30s"] + arguments,
-            environment: endpoint.environment, timeLimit: timeLimit)
+        do {
+            return try await Subprocess.run(executable,
+                ["--config", "/dev/null", "--retries", "1", "--low-level-retries", "1",
+                 "--contimeout", "8s", "--timeout", "30s"] + arguments,
+                environment: endpoint.environment, timeLimit: timeLimit)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let command = arguments.starts(with: ["lsjson", "--stat"]) ? "lsjson --stat" :
+                arguments.contains("--recursive") ? "lsjson --recursive" : (arguments.first ?? "rclone")
+            throw DimhopError("\(command) · \(error.localizedDescription)")
+        }
     }
 
     func listDirectory(_ path: String) async throws -> [String: FileStamp] {
@@ -530,7 +542,7 @@ struct SyncEngine: Sendable {
     }
 
     func run(now: Date = Date(), inventory: [String: FileStamp]? = nil, protectedPaths: Set<String> = [],
-             priorityPaths: Set<String> = [],
+             priorityPaths: Set<String> = [], uploadSelection: Set<String>? = nil,
              didList: @Sendable ([String: FileStamp]) async -> Void = { _ in },
              didTransfer: @Sendable (FileTransferProgress) async -> Void = { _ in },
              beforeUpload: @Sendable (String) async throws -> Void = { _ in },
@@ -541,17 +553,22 @@ struct SyncEngine: Sendable {
         var journal = try SyncJournal.read(at: journalFile, identity: identity)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         let endpoint = try await endpoint()
+        let manualUpload = uploadSelection != nil
         let remote: [String: FileStamp]
         if let inventory { remote = inventory }
+        else if manualUpload { remote = [:] }
         else { remote = try await remoteFiles(endpoint); await didList(remote) }
         var outcome = SyncOutcome(remote: remote)
-        let local = try localFiles(at: root)
-        let paths = Set(local.keys).union(outcome.remote.keys)
-        try checkNameCollisions(paths, root: root)
+        let local = try localFiles(at: root, scope: uploadSelection)
+        if let uploadSelection, !uploadSelection.contains(""), !uploadSelection.contains(where: { local[$0] != nil }) {
+            throw DimhopError(tr("アップロードするローカル項目が見つかりません。", "The selected items are no longer available locally."))
+        }
+        let paths = manualUpload ? Set(local.keys) : Set(local.keys).union(outcome.remote.keys)
+        try checkNameCollisions(paths.union(manualUpload ? remote.keys.filter { Self.isInScope($0, uploadSelection ?? []) } : []), root: root)
         let previousCount = journal.entries.count
-        journal.entries = journal.entries.filter { paths.contains($0.key) }
-        var inventoryChanged = journal.entries.count < previousCount || inventory == nil
-        if inventory == nil { journal.inventoried = now }
+        if !manualUpload { journal.entries = journal.entries.filter { paths.contains($0.key) } }
+        var inventoryChanged = journal.entries.count < previousCount || (!manualUpload && inventory == nil)
+        if !manualUpload && inventory == nil { journal.inventoried = now }
         let receiptNames = Set((try? fm.contentsOfDirectory(atPath: receiptsDirectory.path)) ?? [])
         for (path, localStamp) in local where !receiptNames.isEmpty && localStamp.isDirectory != true {
             let listedPath = remote.remoteSpelling(of: path)
@@ -564,7 +581,7 @@ struct SyncEngine: Sendable {
                 try? fm.removeItem(at: file)
             }
         }
-        let transfers = Set(local.keys.filter { path in
+        let transfers = manualUpload ? paths : Set(local.keys.filter { path in
             if local[path]?.isDirectory == true { return outcome.remote[path] == nil && journal.entries[path]?.local != local[path] }
             let old = journal.entries[path]
             return old?.local != local[path] || (outcome.remote[path] != nil && old?.remote != outcome.remote[path])
@@ -573,17 +590,26 @@ struct SyncEngine: Sendable {
                                             total: transfers.count, priority: 2)
 
         let ordered = paths.sorted()
-        let prioritized = Set(ordered.filter { path in
-            priorityPaths.contains { $0.isEmpty || path == $0 || path.hasPrefix($0 + "/") || $0.hasPrefix(path + "/") }
-        })
+        let prioritized = Set(ordered.filter { Self.isInScope($0, priorityPaths) })
         for name in ordered.filter(prioritized.contains) + ordered.filter({ !prioritized.contains($0) }) {
-            let path = outcome.remote.remoteSpelling(of: name)
+            var path = outcome.remote.remoteSpelling(of: name)
             try Task.checkCancellation()
             if transfers.contains(path) {
                 await didTransfer(progress)
                 progress.completed += 1
             }
             let lhs = local[path]
+            if manualUpload {
+                let stamp = try await remoteStamp(path, endpoint)
+                let composed = path.precomposedStringWithCanonicalMapping
+                if stamp == nil, !path.utf8.elementsEqual(composed.utf8),
+                   let alternate = try await remoteStamp(composed, endpoint) {
+                    outcome.remote.updateListedFiles([composed: alternate])
+                    path = composed
+                } else {
+                    outcome.remote[path] = stamp
+                }
+            }
             let rhs = outcome.remote[path]
             let old = journal.entries[path]
             do {
@@ -592,7 +618,7 @@ struct SyncEngine: Sendable {
                     if let lhs, let rhs, lhs.isDirectory != rhs.isDirectory {
                         throw DimhopError(tr("同じパスにファイルとフォルダがあります", "File and folder at the same path"))
                     }
-                    if lhs != nil, rhs == nil, old?.local != lhs {
+                    if lhs != nil, rhs == nil, manualUpload || old?.local != lhs {
                         try await beforeUpload(path)
                         do {
                             _ = try await rclone(["mkdir", "--", endpoint.file(path)], endpoint).checked("rclone mkdir")
@@ -622,14 +648,14 @@ struct SyncEngine: Sendable {
                                                        beforeUpload: beforeUpload, didUpload: didUpload)
                         outcome.remote[path] = updated
                         journal.entries[path] = .init(local: local, remote: updated)
-                    } else if remoteChanged {
+                    } else if remoteChanged && !manualUpload {
                         await didRead(path, true)
                         do {
                             let updated = try await download(path, to: file, from: endpoint, expectedRemote: remote, expectedLocal: local)
                             journal.entries[path] = .init(local: updated, remote: remote, downloaded: now)
                             await didRead(path, false)
                         } catch { await didRead(path, false); throw error }
-                    } else if !protectedPaths.contains(where: { path == $0 || path.hasPrefix($0 + "/") }),
+                    } else if !manualUpload, !protectedPaths.contains(where: { path == $0 || path.hasPrefix($0 + "/") }),
                               let days = profile.keep_days, let downloaded = old?.downloaded,
                               now.timeIntervalSince(downloaded) >= max(2, Double(days) * 86_400) {
                         if try await !removeVerifiedLocalCopy(file, path: path, local: local, remote: remote, endpoint: endpoint) {
@@ -637,7 +663,7 @@ struct SyncEngine: Sendable {
                         }
                     }
                 case let (local?, nil):
-                    if old?.local != local {
+                    if manualUpload || old?.local != local {
                         let updated = try await upload(path, file: file, local: local, remote: nil, endpoint,
                                                        beforeUpload: beforeUpload, didUpload: didUpload)
                         outcome.remote[path] = updated

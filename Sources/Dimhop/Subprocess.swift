@@ -70,9 +70,17 @@ enum Subprocess {
         private var expired = false
 
         func cancel() {
-            lock.withLock {
+            let running = lock.withLock { () -> pid_t? in
                 cancelled = true
                 if let process { Darwin.kill(process, SIGTERM) }
+                return process
+            }
+            guard let running else { return }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(250)) { [self] in
+                lock.withLock {
+                    // A command can inherit an ignored signal. Do not let it hold up the next operation.
+                    if process == running { Darwin.kill(running, SIGKILL) }
+                }
             }
         }
 

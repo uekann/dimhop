@@ -223,6 +223,18 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     #expect(tab.panes.count == 1)
 }
 
+@Test @MainActor func standaloneMediaContainsNoFilePane() {
+    let context = FilePane()
+    let media = MediaPreviewController(title: "Standalone Preview")
+    let tab = PaneWorkspace(media: media, from: context)
+    #expect(tab.panes.isEmpty)
+    #expect(tab.displaysOnlyMedia)
+    #expect(tab.media === media)
+    #expect(tab.activePane === context)
+    tab.closeMedia()
+    #expect(tab.media == nil)
+}
+
 @Test @MainActor func nestedSplitBisectsItsOwnPane() {
     let left = FilePane()
     let right = FilePane()
