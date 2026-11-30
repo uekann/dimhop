@@ -1,0 +1,247 @@
+# Dimhop の設定
+# 保存すると自動で読み込みます。# で始まる行は説明または例です。
+# ファイルパスには絶対パス、~/ で始まるパスを指定できます。
+
+[general]
+start_directory = "~"          # 新規ウインドウで最初に開くフォルダ
+show_hidden = false            # ドットファイルなどを表示
+# zoxide_path = "/opt/homebrew/bin/zoxide" # 省略時は PATH と一般的な場所から検索
+# zoxide_data_dir = "~/Library/Application Support/zoxide" # シェルの _ZO_DATA_DIR に相当
+# rclone_path = "/opt/homebrew/bin/rclone" # 省略時は PATH と一般的な場所から検索
+# icloud_path = "~/Library/Mobile Documents/com~apple~CloudDocs" # iCloud Drive の場所
+
+[tabs]
+new_tab_layout = "single"      # single = 1 ペイン、right = 左右、down = 上下
+new_window_layout = "single"   # single / right / down
+
+[appearance]
+scheme = "system"              # system / light / dark
+default_view = "list"          # list = リスト、columns = カラム
+file_icons = true              # ファイルとフォルダのアイコンを表示
+# font_name = "Menlo"          # 省略時は macOS のシステムフォント
+# font_size = 13               # 9〜30 pt。省略時はシステムサイズ
+# list_text_color = "#222222"   # #RRGGBB。省略時はシステムの文字色
+# list_background_color = "#F7F7F7" # #RRGGBB。省略時はシステムの背景色
+# alternating_rows = true     # リストの交互背景。省略時は背景色を指定していなければ有効
+
+[sidebar]
+visible = true
+groups = ["よく使う項目", "場所"] # グループの表示順。名前は自由
+
+# 項目は下記の順にグループへ入ります。icon は SF Symbols 名です。
+[[sidebar.place]]
+group = "よく使う項目"
+name = "ホーム"
+path = "~"
+icon = "house"
+# key = "gh"
+
+[[sidebar.place]]
+group = "よく使う項目"
+name = "デスクトップ"
+path = "~/Desktop"
+icon = "desktopcomputer"
+
+[[sidebar.place]]
+group = "よく使う項目"
+name = "書類"
+path = "~/Documents"
+icon = "doc.text"
+
+[[sidebar.place]]
+group = "よく使う項目"
+name = "ダウンロード"
+path = "~/Downloads"
+icon = "arrow.down.circle"
+
+[[sidebar.place]]
+group = "よく使う項目"
+name = "アプリケーション"
+path = "/Applications"
+icon = "square.grid.2x2"
+
+[[sidebar.place]]
+group = "場所"
+name = "iCloud Drive"
+source = "icloud"            # general.icloud_path の場所
+icon = "icloud"
+
+[[sidebar.place]]
+group = "場所"
+name = "この Mac"
+path = "/"
+icon = "laptopcomputer"
+
+[[sidebar.place]]
+group = "場所"
+source = "remotes"           # 有効な同期フォルダを一覧表示
+# icon = "externaldrive.connected.to.line.below"
+
+[[sidebar.place]]
+group = "場所"
+source = "volumes"           # SD カードなど、マウント済みボリューム
+# icon = "externaldrive"
+
+[jumps]
+# キー = フォルダ。対応するキーは [keybindings] より優先されます。
+# "Cmd+Shift+P" = "~/Projects"
+# gp = "~/Projects"
+
+[sync]
+interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モードがオフのときに同期
+
+[keybindings]
+# 下記はすべての既定キーです。行をコピーするか # を外して値を変えると上書きできます。
+# "none" は割り当て解除です。修飾キーは Cmd+Ctrl+Option+Shift の順です。
+# 文字キーの大文字は Shift を表します (V = Shift+v)。
+# gg のように、修飾キーなしの文字を続けて押すキーも設定できます。
+
+# 移動・検索
+# h = "parent"                 # 親フォルダへ
+# j = "down"                   # 下へ
+# k = "up"                     # 上へ
+# gg = "first_item"            # 一番上へ。g に単独の割り当てがあればそちらを優先
+# G = "last_item"              # 一番下へ
+# l = "open"                   # 開く
+# Left = "parent"
+# Down = "down"
+# Up = "up"
+# Right = "open"
+# "Cmd+Up" = "parent"
+# "Cmd+O" = "open"
+# "Cmd+[" = "back"              # 履歴を戻る
+# "Cmd+]" = "forward"           # 履歴を進む
+# "Cmd+R" = "refresh"
+# "Cmd+Shift+G" = "location"    # パス入力
+# "/" = "search"               # 現在のフォルダ直下を絞り込み
+# "Cmd+F" = "search"
+# ":" = "command"              # 例: :sort type、:sort date、:sort date modify desc
+# z = "jump"                   # zoxide。入力なしで Return を押すとホームへ
+# "?" = "help"
+
+# ウインドウ・タブ・ペイン
+# "Cmd+N" = "new_window"
+# "Cmd+T" = "new_tab"
+# "Cmd+W" = "close_tab"
+# "Cmd+Shift+T" = "open_in_new_tab"
+# "Ctrl+Tab" = "next_tab"
+# "Ctrl+Shift+Tab" = "previous_tab"
+# "Cmd+Shift+]" = "next_tab"
+# "Cmd+Shift+[" = "previous_tab"
+# "Cmd+Ctrl+T" = "new_tab_split_right"
+# "Cmd+Ctrl+Shift+T" = "new_tab_split_down"
+# v = "split_right"            # 現在のペインを左右に分割
+# s = "split_down"             # 現在のペインを上下に分割
+# "Cmd+Ctrl+\\" = "split_right"
+# "Cmd+Ctrl+-" = "split_down"
+# q = "close_pane"             # 分割したペインを閉じる
+# "Cmd+Ctrl+W" = "close_pane"
+# H = "pane_left"
+# J = "pane_down"
+# K = "pane_up"
+# L = "pane_right"
+# w = "focus_next_pane"
+# b = "focus_sidebar"         # b で戻る。サイドバーでは j/k で移動し l/Return で開く
+# "Cmd+Ctrl+B" = "focus_sidebar"
+
+# ファイル操作・選択・表示
+# n = "new_file"
+# N = "new_folder"
+# "Cmd+Option+N" = "new_file"
+# "Cmd+Shift+N" = "new_folder"
+# r = "rename"
+# F2 = "rename"
+# Return = "rename"
+# x = "trash"                 # 対象を確認してからゴミ箱へ
+# "Cmd+Delete" = "trash"
+# d = "duplicate"
+# "Cmd+D" = "duplicate"
+# y = "copy"
+# "Cmd+C" = "copy"
+# p = "paste"
+# "Cmd+V" = "paste"
+# Y = "copy_path"
+# "Cmd+Option+C" = "copy_path"
+# "Cmd+Option+V" = "move_here"
+# m = "move_here"              # y または Cmd+C でコピーした項目をここに移動
+# M = "move_to_other_pane"     # 選択項目を分割先のペインに移動
+# i = "info"
+# "Cmd+I" = "info"
+# o = "open_with"
+# "Cmd+Option+O" = "open_with"
+# Space = "preview"           # クイックルック。ビジュアル選択中は下記の割り当てが優先
+# a = "select_all"
+# "Cmd+A" = "select_all"
+# V = "visual_select"         # j/k で範囲選択、Esc でカーソル位置の1項目に戻る
+# D = "download"              # 項目を開かずに取得。フォルダは中身ごと取得
+# "Cmd+2" = "view_list"
+# "Cmd+3" = "view_columns"
+# "Cmd+Shift+." = "toggle_hidden"
+# "Cmd+Option+S" = "toggle_sidebar"
+# "Cmd+Option+P" = "toggle_path_bar"
+# "Cmd+/" = "toggle_status_bar"
+
+# 既定キーのないアクションを割り当てる例
+# "Cmd+Ctrl+U" = "upload_now" # 選択したファイルやフォルダを同期先へ優先送信
+# "Cmd+Ctrl+D" = "remove_local_copy" # 同期先と一致するファイルのローカルコピーを削除
+# "Cmd+Ctrl+1" = "first_tab"
+# "Cmd+Ctrl+9" = "last_tab"
+# "Cmd+Ctrl+O" = "open_in_other_pane"
+# "Cmd+Ctrl+C" = "copy_to_other_pane"
+# "Cmd+Ctrl+M" = "move_to_other_pane"
+# "Cmd+Ctrl+A" = "deselect_all"
+# "Cmd+Ctrl+F" = "reveal_in_finder"
+# "Cmd+Ctrl+I" = "toggle_file_icons"
+
+[visual_keybindings]
+# ビジュアル選択中だけの上書きです。以下が既定です。
+# Space = "visual_mark"       # 最初に範囲を固定。以後はカーソル上の項目を個別に切り替え
+# Escape = "leave_visual"     # カーソル位置の項目を選択して通常モードへ
+# "Ctrl+[" = "leave_visual"
+
+# 同期先を追加するには、必要なブロックの # を外し、接続情報を入力します。
+# 接続パスワードはアプリの設定画面から macOS キーチェーンに保存します。
+# enabled = false で一時停止できます。
+# keep_days を省略すると取得したファイルを期限なしで保持します。
+
+# [[remote]]
+# id = "server"              # 同期先ごとに一意の英数字、ハイフン、アンダースコア
+# name = "Projects"         # 表示名 (省略時は id)
+# type = "sftp"
+# enabled = true
+# host = "server.example.com"
+# local_network = "192.168.50.0/24" # この IPv4 サブネット内では local_host を使用 (省略可)
+# local_host = "192.168.50.10"     # 同じサーバーの LAN アドレス。host に通常の接続先を指定
+# local_port = 22                  # LAN 側のポートが異なる場合だけ指定
+# user = "your-user"
+# port = 22
+# remote_path = "/home/your-user/projects"
+# local_path = "~/dimhop/Projects"
+# key_file = "~/.ssh/id_ed25519" # SSH エージェントなどを使う場合は省略可
+# known_hosts = "~/.ssh/known_hosts"
+# keep_days = 30
+
+# [[remote]]
+# id = "nas"
+# name = "NAS"
+# type = "smb"
+# enabled = true
+# host = "nas.local"
+# local_network = "192.168.50.0/24" # この LAN にいるときだけ local_host に切り替え
+# local_host = "192.168.50.10"     # host に Tailscale の IP / ホスト名も指定可
+# local_port = 445
+# user = "your-user"
+# port = 445
+# domain = "WORKGROUP"       # SMB のドメイン。省略時は rclone の既定
+# remote_path = "Shared/Projects" # 共有名から始まるパス
+# local_path = "~/dimhop/NAS"
+# keep_days = 14
+
+# [[remote]]
+# id = "icloud-work"
+# name = "iCloud Work"
+# type = "icloud"
+# enabled = true
+# remote_path = "Work"       # iCloud Drive からの相対パス
+# local_path = "~/dimhop/iCloud Work"
+# keep_days = 30

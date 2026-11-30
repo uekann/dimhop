@@ -1,0 +1,17 @@
+.build/
+.swiftpm/
+dist/
+.DS_Store
+/artifacts/
+/checkouts/
+/repositories/
+/out/
+/debug
+/release
+/.buildSystem_*
+/.lock
+/CACHEDIR.TAG
+/manifest.pif
+/workspace-state.json
+/UI-REVIEW.md
+/docs/book/
