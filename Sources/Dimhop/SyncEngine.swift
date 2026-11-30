@@ -169,7 +169,7 @@ struct SyncEngine: Sendable {
         return result
     }
 
-    private struct Endpoint {
+    private struct Endpoint: Sendable {
         var prefix: String
         var environment: [String: String]
 
@@ -298,6 +298,17 @@ struct SyncEngine: Sendable {
         if let stamp = try await remoteStamp(path, endpoint), stamp.isDirectory != true { return (path, stamp) }
         guard let listed = try await findListedFile(path, endpoint), listed.stamp.isDirectory != true else { return nil }
         return listed
+    }
+
+    func videoSource(_ path: String) async throws -> RemoteVideoSource {
+        guard Self.validRelative(path), !Self.ignored(path) else { throw changed(path) }
+        let endpoint = try await endpoint()
+        guard let (name, stamp) = try await remoteFile(path, endpoint), stamp.size > 0 else { throw changed(path) }
+        return RemoteVideoSource(length: stamp.size) { offset, count in
+            let result = try await rclone(["cat", "--offset", String(offset), "--count", String(count),
+                                           "--", endpoint.file(name)], endpoint, timeLimit: 45)
+            return try result.checked("rclone cat").output
+        }
     }
 
     private func transfer(_ source: String, to destination: String, _ endpoint: Endpoint, size: Int64) async throws {

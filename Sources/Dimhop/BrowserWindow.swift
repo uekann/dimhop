@@ -187,6 +187,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         pane.onFocus = { [weak self, weak pane] in
             if let pane { self?.activate(pane) }
         }
+        pane.onOpen = { [weak self] item in self?.openItems([item]) }
         pane.onChange = { [weak self, weak pane] in
             guard let self, !tabs.isEmpty else { return }
             if activePane === pane { updateChrome() }
@@ -220,17 +221,21 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
 
     private func showTab(_ index: Int) {
         guard tabs.indices.contains(index) else { return }
+        if index != tabIndex { currentTab.media?.pause() }
         pendingKey = nil
         tabIndex = index
         workspace.show(currentTab)
-        activePane.focus()
+        if let media = currentTab.media { media.focus() }
+        else { activePane.focus() }
         updateChrome()
     }
 
     private func closeTab() {
         guard tabs.count > 1 else { window?.performClose(nil); return }
         let closed = tabs.remove(at: tabIndex)
+        closed.closeMedia()
         workspace.remove(closed)
+        tabIndex = min(tabIndex, tabs.count - 1)
         showTab(min(tabIndex, tabs.count - 1))
     }
 
@@ -243,6 +248,11 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     }
 
     private func closePane() {
+        if currentTab.media?.hasFocus == true || (panes.count == 1 && currentTab.media != nil) {
+            currentTab.closeMedia()
+            activePane.focus()
+            return
+        }
         if let next = currentTab.closeActive() { next.focus() }
     }
 
@@ -329,6 +339,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     func windowDidBecomeKey(_ notification: Notification) { updateChrome() }
 
     func windowWillClose(_ notification: Notification) {
+        for tab in tabs { tab.closeMedia() }
         previewRequest?.cancel()
         previewPanel?.close()
         infoPanel?.close()
@@ -352,7 +363,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         directoryLabel?.stringValue = name
         directoryLabel?.toolTip = model.directory.path
         window.toolbar?.validateVisibleItems()
-        workspace.updateTabs(titles: tabs.map { tabTitle(for: $0.activePane.model.directory) }, selected: tabIndex)
+        workspace.updateTabs(titles: tabs.map { $0.media?.titleText ?? tabTitle(for: $0.activePane.model.directory) }, selected: tabIndex)
         updateTransfers()
         navigator?.setEnabled(model.canGoBack, forSegment: 0)
         navigator?.setEnabled(model.canGoForward, forSegment: 1)
@@ -397,6 +408,11 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
 
     func handle(_ event: NSEvent) -> Bool {
         guard let rawKey = KeyMonitor.name(event), !tabs.isEmpty else { pendingKey = nil; return false }
+        if let media = currentTab.media, media.hasFocus {
+            if rawKey == "Escape" || rawKey == "Ctrl+[" { closePane(); return true }
+            if rawKey == "H" { activePane.focus(); return true }
+            if media.handle(rawKey) { return true }
+        }
         let config = application.configuration.value
         let inSidebar = sidebar.hasFocus
         let visual = model.visual != nil && !inSidebar ? config.visualBindings : [:]
@@ -485,8 +501,9 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         case .forward: return model.canGoForward
         case .parent: return model.directory.path != "/"
         case .nextTab, .previousTab, .firstTab, .lastTab: return tabs.count > 1
-        case .closePane, .focusNextPane: return panes.count > 1
+        case .closePane, .focusNextPane: return panes.count > 1 || currentTab.media != nil
         case .paneLeft, .paneDown, .paneUp, .paneRight:
+            if action == .paneRight, currentTab.media != nil { return true }
             if let direction = direction(action) { return currentTab.neighbor(in: direction) != nil }
             return false
         case .visualSelect: return !model.items.isEmpty
@@ -508,7 +525,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         case .firstItem: model.selectBoundary(last: false)
         case .lastItem: model.selectBoundary(last: true)
         case .parent: model.parent()
-        case .open: model.openSelection()
+        case .open: openItems(files)
         case .search: startSearch()
         case .command: ask(.command, label: ":", button: tr("実行", "Run")) { [weak self] in self?.command($0) }
         case .jump: ask(.jump, label: "zoxide", button: tr("移動", "Go")) { [weak self] in self?.model.zoxide($0) }
@@ -554,10 +571,14 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         case .deselectAll: model.selection = []
         case .splitRight: split(.right, at: nil)
         case .splitDown: split(.down, at: nil)
-        case .focusNextPane: currentTab.nextPane?.focus()
+        case .focusNextPane:
+            if let media = currentTab.media, panes.count == 1 {
+                if media.hasFocus { activePane.focus() } else { media.focus() }
+            } else { currentTab.nextPane?.focus() }
         case .closePane: closePane()
         case .paneLeft, .paneDown, .paneUp, .paneRight:
-            if let direction = direction(action) { currentTab.neighbor(in: direction)?.focus() }
+            if let direction = direction(action), let pane = currentTab.neighbor(in: direction) { pane.focus() }
+            else if action == .paneRight { currentTab.media?.focus() }
         case .focusSidebar: focusSidebar()
         case .visualSelect: model.toggleVisual()
         case .visualMark: model.markVisualItem()
@@ -594,6 +615,30 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         case .revealInFinder:
             NSWorkspace.shared.activateFileViewerSelecting(files.filter { !$0.remoteOnly }.map(\.url))
         }
+    }
+
+    private func openItems(_ files: [BrowserItem]) {
+        guard let selection = MediaSelection(files) else {
+            let regular = files.filter { !$0.directory }
+            if !regular.isEmpty { model.openFiles(regular) }
+            else if let folder = files.first { model.open(folder) }
+            return
+        }
+        let source = model
+        if selection.isVideo || panes.count > 1 || currentTab.view.bounds.width < 650 {
+            appendTab(at: source.directory, layout: .single)
+        }
+        let tab = currentTab
+        let controller = MediaPreviewController(title: selection.title)
+        controller.onClose = { [weak self, weak tab] in
+            guard let self, let tab else { return }
+            tab.closeMedia()
+            if self.currentTab === tab { self.activePane.focus() }
+        }
+        tab.showMedia(controller)
+        controller.load(selection, using: source, sync: application.sync)
+        controller.focus()
+        updateChrome()
     }
 
     private func selectTab(offset: Int) {

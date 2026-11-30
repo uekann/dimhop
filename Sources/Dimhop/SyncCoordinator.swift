@@ -554,6 +554,17 @@ final class SyncCoordinator: ObservableObject {
         }
     }
 
+    func videoSource(for file: URL) async throws -> RemoteVideoSource {
+        guard gate == .open else { throw DimhopError(gate.message) }
+        guard let profile = profile(for: file), let relative = file.relativePath(in: profile.root),
+              let stamp = files(for: profile)[relative], stamp.isDirectory != true else {
+            throw DimhopError(tr("同期先に動画がありません。", "The remote video is unavailable."))
+        }
+        let path = files(for: profile).remoteSpelling(of: relative)
+        let engine = try makeEngine(profile, config: config)
+        return try await engine.videoSource(path)
+    }
+
     func materializeFolder(_ folder: URL, operation: DownloadOperation) async throws -> URL {
         guard gate == .open else { throw DimhopError(gate.message) }
         guard let profile = profile(for: folder), let relative = folder.relativePath(in: profile.root),

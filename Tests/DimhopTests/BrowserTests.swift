@@ -209,6 +209,20 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     try check(1530, first)
 }
 
+@Test @MainActor func closingMediaRestoresTheOriginalFilePane() {
+    let pane = FilePane()
+    let tab = PaneWorkspace(first: pane)
+    let media = MediaPreviewController(title: "Preview")
+    tab.showMedia(media)
+    #expect(tab.media === media)
+    #expect(tab.panes.count == 1)
+    #expect(tab.activePane === pane)
+    tab.closeMedia()
+    #expect(tab.media == nil)
+    #expect(tab.activePane === pane)
+    #expect(tab.panes.count == 1)
+}
+
 @Test @MainActor func nestedSplitBisectsItsOwnPane() {
     let left = FilePane()
     let right = FilePane()

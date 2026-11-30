@@ -239,6 +239,10 @@ func networkRoundTrip(_ kind: Configuration.Remote.Kind) async throws {
     let outbound = unique + "-出力.txt"
     let removed = unique + "-trash.txt"
     let nested = unique + "-café"
+    let video = unique + "-が # range.mp4"
+    let chunk = 2 * 1024 * 1024
+    let bytes = Data(repeating: 0x12, count: chunk) + Data(repeating: 0x89, count: chunk) + Data([1, 3, 5, 7])
+    try bytes.write(to: remote.appending(path: video))
     let folder = remote.appending(path: nested)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
     try Data("download".utf8).write(to: folder.appending(path: inbound))
@@ -277,6 +281,12 @@ func networkRoundTrip(_ kind: Configuration.Remote.Kind) async throws {
     #expect(!FileManager.default.fileExists(atPath: remote.appending(path: ".dimhop-trash").path))
     try await fixture.engine.relocate(RemoteRelocation(source: folderTarget, destination: nil, expected: .folder))
     #expect(!FileManager.default.fileExists(atPath: remote.appending(path: newFile).path))
+
+    let source = try await fixture.engine.videoSource(video.decomposedStringWithCanonicalMapping)
+    #expect(source.length == Int64(bytes.count))
+    #expect(try await source.bytes(at: Int64(chunk * 2), until: source.length) == Data([1, 3, 5, 7]))
+    #expect(try await source.bytes(at: Int64(chunk + 15), until: Int64(chunk + 19)) == Data(repeating: 0x89, count: 4))
+    #expect(!FileManager.default.fileExists(atPath: fixture.local.appending(path: video).path))
 }
 
 @Test @MainActor func foregroundDownloadBypassesBlockedBackgroundScan() async throws {

@@ -385,13 +385,6 @@ final class BrowserModel: ObservableObject {
         }
     }
 
-    func openSelection() {
-        let items = selected
-        let files = items.filter { !$0.directory }
-        if files.isEmpty { if let folder = items.first { visit(folder.url) }; return }
-        openFiles(files)
-    }
-
     func open(_ item: BrowserItem) {
         if item.directory { visit(item.url); return }
         if !item.unavailable { openFile(item.url); return }
@@ -405,6 +398,10 @@ final class BrowserModel: ObservableObject {
 
     func localURL(for item: BrowserItem) async throws -> URL {
         try await withLocalURLs(for: [item]) { files, _ in files[0] }
+    }
+
+    func localURLsForPreview(_ items: [BrowserItem]) async throws -> [URL] {
+        try await withLocalURLs(for: items) { files, _ in files }
     }
 
     private func withLocalURLs<T>(for items: [BrowserItem], title: String? = nil, copyCount: Int = 0,

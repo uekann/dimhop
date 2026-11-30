@@ -33,11 +33,13 @@ final class PaneWorkspace: NSViewController {
     @MainActor private enum Node {
         case pane(FilePane)
         case split(PaneSplit)
+        case media(MediaPreviewController)
 
         var view: NSView {
             switch self {
             case .pane(let pane): return pane.view
             case .split(let split): return split
+            case .media(let media): return media.view
             }
         }
 
@@ -45,6 +47,7 @@ final class PaneWorkspace: NSViewController {
             switch self {
             case .pane(let pane): return [pane]
             case .split(let split): return split.first.panes + split.second.panes
+            case .media: return []
             }
         }
     }
@@ -67,7 +70,7 @@ final class PaneWorkspace: NSViewController {
             switch node {
             case .pane(let current): return current === pane ? self : nil
             case .split(let split): return split.first.slot(for: pane) ?? split.second.slot(for: pane)
-            case nil: return nil
+            case .media, nil: return nil
             }
         }
 
@@ -134,6 +137,7 @@ final class PaneWorkspace: NSViewController {
 
     private let root = Slot()
     private(set) var activePane: FilePane
+    private(set) var media: MediaPreviewController?
     var panes: [FilePane] { root.panes }
 
     init(first pane: FilePane) {
@@ -146,6 +150,25 @@ final class PaneWorkspace: NSViewController {
     required init?(coder: NSCoder) { nil }
 
     override func loadView() { view = root }
+
+    func showMedia(_ controller: MediaPreviewController) {
+        closeMedia()
+        guard let original = root.node else { return }
+        root.show(nil)
+        addChild(controller)
+        media = controller
+        root.show(.split(PaneSplit(vertical: true, before: original, after: .media(controller))))
+    }
+
+    func closeMedia() {
+        guard let media, case .split(let split) = root.node, let files = split.first.node else { return }
+        media.stop()
+        split.first.show(nil)
+        root.show(nil)
+        root.show(files)
+        media.removeFromParent()
+        self.media = nil
+    }
 
     func setActive(_ pane: FilePane) {
         if panes.contains(where: { $0 === pane }) { activePane = pane }

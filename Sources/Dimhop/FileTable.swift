@@ -46,6 +46,7 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
     private var rendering = false
 
     var onFocus: (() -> Void)?
+    var onOpen: ((BrowserItem) -> Void)?
     var onChange: (() -> Void)?
     var onError: ((String) -> Void)?
     var onMenu: ((BrowserItem?) -> NSMenu)?
@@ -404,7 +405,11 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
     }
 
     @objc private func openClicked() {
-        if rows.indices.contains(table.clickedRow) { model.open(rows[table.clickedRow]) }
+        if rows.indices.contains(table.clickedRow) {
+            let item = rows[table.clickedRow]
+            if let onOpen { onOpen(item) }
+            else { model.open(item) }
+        }
     }
 
     @objc private func pathClicked() {
