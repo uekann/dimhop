@@ -125,6 +125,7 @@ final class DirectoryListingCache {
         }
     }
 
+    func invalidate(_ folders: Set<URL>) { listings = listings.filter { !folders.contains($0.key.directory) } }
     func clear() { listings.removeAll() }
 }
 
@@ -144,6 +145,7 @@ final class BrowserModel: ObservableObject {
 
     private var settings = Configuration()
     private weak var sync: SyncCoordinator?
+    private var deletionObservation: AnyCancellable?
     private var prefetch: Task<Void, Never>?
     private var thumbnailItems: [BrowserItem] = []
     var showsThumbnails = true { didSet { if oldValue != showsThumbnails { prefetchThumbnails(items) } } }
@@ -237,6 +239,23 @@ final class BrowserModel: ObservableObject {
         let remoteChanged = config.remotes != settings.remotes || config.iCloud != settings.iCloud
         let mirrorRemoved = remoteProfile(for: directory) != nil && !config.remotes.contains { directory.relativePath(in: $0.root) != nil }
         settings = config
+        if self.sync !== sync {
+            var previousPaths = sync.deletionRegister.pendingPaths
+            deletionObservation = sync.deletionRegister.$pendingPaths.dropFirst().sink { [weak self] paths in
+                guard let self else { return }
+                let finished = previousPaths.subtracting(paths)
+                previousPaths = paths
+                if finished.contains(where: { ($0 as NSString).deletingLastPathComponent == self.directory.path }) { reload() }
+                let removed = items.filter { paths.contains($0.id) }
+                if !removed.isEmpty {
+                    let next = items.firstIndex { paths.contains($0.id) } ?? 0
+                    leaveVisual()
+                    items.removeAll { paths.contains($0.id) }
+                    selection.subtract(paths)
+                    if selection.isEmpty, !items.isEmpty { selection = [items[min(next, items.count - 1)].id] }
+                }
+            }
+        }
         self.sync = sync
         if navigation == nil {
             showHidden = config.general?.show_hidden ?? false
@@ -730,14 +749,75 @@ final class BrowserModel: ObservableObject {
         board.writeObjects(objects)
     }
 
+    func deleteToRegister(_ files: [BrowserItem], to board: NSPasteboard = .general) {
+        guard let sync, !files.isEmpty else { return }
+        let register = sync.deletionRegister
+        let files = files.filter { !register.pendingPaths.contains($0.id) }
+        guard !files.isEmpty else { return }
+        let pending = Set(files.map(\.id))
+        register.pendingPaths.formUnion(pending)
+        let batch = register.begin(on: board)
+        let previous = fileOperation
+        let task = Task {
+            await previous?.value
+            defer {
+                sync.directoryCache.invalidate(Set(files.map { $0.url.deletingLastPathComponent() }))
+                register.preparations[batch] = nil
+                if !register.entries.contains(where: { $0.batch == batch }), board.string(forType: DeletionRegister.boardType) == batch.uuidString {
+                    board.clearContents()
+                }
+                register.pendingPaths.subtract(pending)
+                refresh()
+            }
+            do {
+                try await sync.withDownload(title: Action.deleteToRegister.title, count: files.count) { operation in
+                    try await sync.holdForPaste(files, batch: batch, operation: operation)
+                }
+            } catch { self.error = error.localizedDescription }
+        }
+        register.preparations[batch] = task
+        fileOperation = task
+    }
+
+    private func pasteDeleted(_ batch: UUID, at folder: URL, from board: NSPasteboard, sync: SyncCoordinator) {
+        let register = sync.deletionRegister
+        guard register.restoring.insert(batch).inserted else { return }
+        let previous = fileOperation
+        let preparing = register.preparations[batch]
+        fileOperation = Task {
+            await previous?.value
+            await preparing?.value
+            defer { register.restoring.remove(batch); refresh() }
+            do {
+                let entries = register.entries.filter { $0.batch == batch }
+                guard !entries.isEmpty else {
+                    if board.string(forType: DeletionRegister.boardType) == batch.uuidString { board.clearContents() }
+                    throw DimhopError(tr("保持している削除項目がありません。", "No deleted items remain in this register."))
+                }
+                try await sync.withDownload(title: Action.paste.title, count: entries.count) { operation in
+                    for entry in entries {
+                        try Task.checkCancellation()
+                        try await sync.pasteHeld(entry, into: folder)
+                        operation.finishFile()
+                    }
+                }
+                if board.string(forType: DeletionRegister.boardType) == batch.uuidString { board.clearContents() }
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
     var canPaste: Bool {
         let board = NSPasteboard.general
-        return board.availableType(from: [Self.remoteClipboard]) != nil ||
+        return board.availableType(from: [DeletionRegister.boardType, Self.remoteClipboard]) != nil ||
             board.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
     }
 
     func paste(move: Bool = false, from board: NSPasteboard = .general) {
         let folder = directory
+        if let value = board.string(forType: DeletionRegister.boardType), let batch = UUID(uuidString: value), let sync {
+            pasteDeleted(batch, at: folder, from: board, sync: sync)
+            return
+        }
         if let register = Self.cutSelections[board.name], register.matches(board) {
             moveCut(register, to: folder, from: board)
             return
@@ -1030,7 +1110,7 @@ final class BrowserModel: ObservableObject {
         }
         let iCloud = settings.iCloud
         if clear {
-            items = snapshot?.sorted(by: sort.precedes).map(applyTransferState) ?? []
+            items = snapshot?.filter { sync?.deletionRegister.pendingPaths.contains($0.id) != true }.sorted(by: sort.precedes).map(applyTransferState) ?? []
             observeICloudItems()
         }
         if clear || !hasDisplayedListing { hasDisplayedListing = snapshot != nil }
@@ -1042,11 +1122,12 @@ final class BrowserModel: ObservableObject {
                               mirror: profile?.root, inventory: inventory, knownTrees: trees, iCloud: iCloud)
             }
             do {
-                let items = try await withTaskCancellationHandler {
+                let rows = try await withTaskCancellationHandler {
                     try await read.value
                 } onCancel: { read.cancel() }
                 try Task.checkCancellation()
                 guard let self else { return }
+                let items = rows.filter { self.sync?.deletionRegister.pendingPaths.contains($0.id) != true }
                 self.items = items.map(self.applyTransferState)
                 self.prefetchThumbnails(items)
                 self.observeICloudItems()

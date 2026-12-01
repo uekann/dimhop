@@ -26,7 +26,7 @@ final class ProviderItem: NSObject, NSFileProviderItem {
 @objc(DimhopFileProviderExtension)
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, NSFileProviderServicing {
     private let client: ProviderClient
-    required init(domain: NSFileProviderDomain) { client = ProviderClient(domain: domain, channel: ProviderChannel()); super.init() }
+    required init(domain: NSFileProviderDomain) { client = ProviderClient(domain: domain, channel: ProviderChannel(domainID: domain.identifier.rawValue)); super.init() }
     func invalidate() { client.invalidate(); client.channel.close() }
 
     func supportedServiceSources(for itemIdentifier: NSFileProviderItemIdentifier,

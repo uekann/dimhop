@@ -18,6 +18,21 @@ enum BrowserFileOperations {
         try fm.moveItem(at: staging, to: destination)
     }
 
+    static func restore(_ item: URL, to destination: URL) throws {
+        let result = item.withUnsafeFileSystemRepresentation { source in
+            destination.withUnsafeFileSystemRepresentation { target in
+                renameatx_np(AT_FDCWD, source!, AT_FDCWD, target!, UInt32(RENAME_EXCL))
+            }
+        }
+        if result == 0 { return }
+        let cause = errno
+        guard cause == EXDEV else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(cause), userInfo: [NSFilePathErrorKey: destination.path])
+        }
+        try copyAtomically(item, to: destination)
+        try FileManager.default.removeItem(at: item)
+    }
+
     static func duplicate(_ source: URL) throws -> URL {
         let fm = FileManager.default
         let folder = source.deletingLastPathComponent()

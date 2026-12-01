@@ -478,6 +478,15 @@ private func waitForSyncState(_ description: String, _ condition: () -> Bool) as
     let newFile = folderTarget + "/Renamed.txt"
     #expect(try Data(contentsOf: fixture.local.appending(path: newFile)) == Data("download".utf8))
     #expect(try Data(contentsOf: remote.appending(path: newFile)) == Data("download".utf8))
+    let held = DeletionRegister.Entry.prefix + UUID().uuidString
+    try await fixture.engine.relocate(.init(source: folderTarget, destination: held, expected: .folder, holdingPath: held))
+    #expect(try await fixture.engine.listDirectory("")[held] == nil)
+    #expect(!FileManager.default.fileExists(atPath: remote.appending(path: folderTarget).path))
+    let exported = fixture.root.appending(path: "restored")
+    try await fixture.engine.exportHeld(held, stamp: .folder, to: exported)
+    #expect(try Data(contentsOf: exported.appending(path: "Renamed.txt")) == Data("download".utf8))
+    #expect(FileManager.default.fileExists(atPath: exported.appending(path: "Empty").path))
+    try await fixture.engine.relocate(.init(source: held, destination: folderTarget, expected: .folder, holdingPath: held))
     let removedStamp = try #require(outcome.remote[removed])
     try await fixture.engine.relocate(RemoteRelocation(source: removed, destination: nil, expected: removedStamp))
     #expect(!FileManager.default.fileExists(atPath: remote.appending(path: removed).path))
@@ -1016,4 +1025,82 @@ func residentICloudFixtureHasASynchronizedFolderBadge() throws {
     }
     #expect(FileManager.default.fileExists(atPath: original.path))
     #expect(FileManager.default.fileExists(atPath: sync.logsDirectory.appending(path: profile.id + ".log").path))
+}
+
+@Test @MainActor func deletionRegisterMovesCloudOnlyFilesAndRestoresEntireDirectories() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let fm = FileManager.default
+    let directory = "元/画像 (1)"
+    let out = f.root.appending(path: "outside")
+    try fm.createDirectory(at: f.remote.appending(path: directory + "/empty"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: out, withIntermediateDirectories: true)
+    try fm.createDirectory(at: f.remote.appending(path: "dest"), withIntermediateDirectories: true)
+    try Data("small".utf8).write(to: f.remote.appending(path: "元/é #1.txt"))
+    try Data("picture".utf8).write(to: f.remote.appending(path: directory + "/image"))
+    let profile = f.engine.profile
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory)
+    defer { sync.stopSync(profile.id) }
+    let config = Configuration(general: .init(rclone_path: f.engine.executable.path, icloud_path: f.remote.path), remote: [profile])
+    sync.configure(config)
+    try await waitForSyncState("seed remote catalog") { sync.files(for: profile)[directory + "/image"] != nil }
+    let item = BrowserItem(url: f.local.appending(path: "元/é #1.txt"), directory: false, remoteOnly: true)
+    try await sync.holdForPaste(item, batch: UUID())
+    let first = try #require(sync.deletionRegister.entries.first)
+    #expect(first.holdingURL.deletingLastPathComponent().path == f.local.path)
+    #expect(!fm.fileExists(atPath: item.url.path) && !fm.fileExists(atPath: f.remote.appending(path: "元/é #1.txt").path))
+    let visible = try await f.engine.listDirectory("")
+    #expect(!visible.keys.contains { $0.contains(DeletionRegister.Entry.prefix) })
+    try await sync.pasteHeld(first, into: f.local.appending(path: "dest"))
+    #expect(!fm.fileExists(atPath: f.local.appending(path: "dest/é #1.txt").path))
+    #expect(try Data(contentsOf: f.remote.appending(path: "dest/é #1.txt")) == Data("small".utf8))
+    try await sync.holdForPaste(BrowserItem(url: f.local.appending(path: directory), directory: true, remoteOnly: true), batch: UUID())
+    let folder = try #require(sync.deletionRegister.entries.first)
+    try await sync.pasteHeld(folder, into: out)
+    #expect(try Data(contentsOf: out.appending(path: "画像 (1)/image")) == Data("picture".utf8))
+    #expect(fm.fileExists(atPath: out.appending(path: "画像 (1)/empty").path))
+    #expect(!fm.fileExists(atPath: f.remote.appending(path: folder.holdingURL.lastPathComponent).path))
+    #expect(sync.deletionRegister.entries.isEmpty)
+}
+
+@Test func providerWorkingSetTracksBrowsedBranchesAndStableIdentities() throws {
+    var catalog = ProviderCatalog(identity: "fixture")
+    let files: [String: FileStamp] = ["alpha": .folder, "beta": .folder, "alpha/seen": .folder, "beta/deep": .folder, "beta/deep/hidden": .folder]
+    #expect(catalog.workingSet(files, complete: true).isEmpty)
+    _ = catalog.apply(["alpha": .folder, "beta": .folder], in: "", complete: true)
+    let seen = try #require(catalog.apply(["alpha/seen": .folder], in: "alpha", complete: true).first)
+    #expect(Set(catalog.workingSet(files, complete: true).map(\.name)) == ["alpha", "beta", "seen"])
+    catalog.move("alpha", to: "renamed")
+    let moved: [String: FileStamp] = ["renamed": .folder, "renamed/seen": .folder, "renamed/new": .folder, "beta": .folder, "beta/deep": .folder]
+    let listed = catalog.workingSet(moved, complete: true)
+    #expect(listed.first { $0.name == "seen" }?.id == seen.id)
+    #expect(listed.contains { $0.name == "new" } && !listed.contains { $0.name == "deep" })
+}
+
+@Test @MainActor func expiryOnlyPurgesTheRegisteredRemoteNameAfterOneDay() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let fm = FileManager.default
+    let source = f.remote.appending(path: "draft")
+    try Data("first".utf8).write(to: source)
+    let p = f.engine.profile
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory)
+    defer { sync.stopSync(p.id) }
+    sync.configure(.init(general: .init(rclone_path: f.engine.executable.path, icloud_path: f.remote.path), remote: [p]))
+    try await waitForSyncState("initial listing") { sync.files(for: p)["draft"] != nil }
+    try await sync.holdForPaste(.init(url: f.local.appending(path: "draft"), directory: false, remoteOnly: true), batch: UUID())
+    let entry = try #require(sync.deletionRegister.entries.first)
+    try Data("replacement at original name".utf8).write(to: source)
+    let held = f.remote.appending(path: entry.holdingURL.lastPathComponent)
+    sync.expireDeletions(now: entry.created.addingTimeInterval(DeletionRegister.lifetime - 1))
+    #expect(fm.fileExists(atPath: held.path))
+    sync.stopSync(p.id)
+    let later = entry.created.addingTimeInterval(DeletionRegister.lifetime + 1)
+    sync.expireDeletions(now: later)
+    #expect(sync.deletionRegister.entries.count == 1)
+    sync.syncNow(p.id)
+    sync.expireDeletions(now: later)
+    try await waitForSyncState("expired holding name removed") { sync.deletionRegister.entries.isEmpty }
+    #expect(!fm.fileExists(atPath: held.path))
+    #expect(try Data(contentsOf: source) == Data("replacement at original name".utf8))
 }

@@ -5,6 +5,10 @@ sequenceDiagram
     participant C as SyncCoordinator
     participant E as SyncEngine
     participant R as rclone rcd
+    H->>X: ProviderPeer.attach()
+    X->>H: XPC perform(item, rootID)
+    H-->>X: Reply(root)
+    X-->>H: ready
     F->>X: enumerateItems(folder)
     X->>H: XPC perform(list, folderID)
     H->>C: providerRequest

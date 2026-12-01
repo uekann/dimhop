@@ -2,7 +2,7 @@ import Foundation
 import Security
 
 @objc(DimhopProviderPeer) public protocol ProviderPeer {
-    func attach(withReply reply: @escaping () -> Void)
+    func attach(withReply reply: @escaping (Bool) -> Void)
 }
 
 @objc(DimhopProviderBackend) public protocol ProviderBackend {
@@ -14,6 +14,29 @@ public enum ProviderBridge {
     public static let rootID = "root"
     public static let workingSetID = "working-set"
     public static let service = NSFileProviderServiceName("app.dimhop.browser.backend")
+
+    /// The sandbox can read its own signature even when the containing app lives in a private directory.
+    /// The service endpoint is restricted to its containing app by File Provider.
+    public static func containingAppRequirement(extensionID: String) throws -> (id: String, requirement: String) {
+        guard let suffix = extensionID.lastIndex(of: "."), suffix != extensionID.startIndex,
+              extensionID.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 46 || $0 == 45 }) else {
+            throw Failure.unavailable
+        }
+        let id = String(extensionID[..<suffix])
+        var myself: SecCode?
+        var signed: SecStaticCode?
+        var info: CFDictionary?
+        guard SecCodeCopySelf([], &myself) == errSecSuccess, let myself,
+              SecCodeCopyStaticCode(myself, [], &signed) == errSecSuccess, let signed,
+              SecCodeCopySigningInformation(signed, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let signing = info as? [String: Any] else { throw Failure.unavailable }
+        var requirement = "identifier \"\(id)\""
+        if let team = signing[kSecCodeInfoTeamIdentifier as String] as? String {
+            guard team.utf8.allSatisfy({ (65...90).contains($0) || (48...57).contains($0) }) else { throw Failure.unavailable }
+            requirement += " and anchor apple generic and certificate leaf[subject.OU] = \"\(team)\""
+        }
+        return (id, requirement)
+    }
 
     public static func requirement(for bundle: URL) throws -> String {
         var code: SecStaticCode?

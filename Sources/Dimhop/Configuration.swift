@@ -61,6 +61,25 @@ enum Action: String, Decodable, CaseIterable {
     case focusSidebar = "focus_sidebar", visualSelect = "visual_select", visualMark = "visual_mark"
     case viewList = "view_list", viewColumns = "view_columns", toggleFileIcons = "toggle_file_icons"
 
+    case paneToTab = "pane_to_tab"
+    case tabToWindow = "tab_to_window"
+    case tabToPaneRight = "tab_to_pane_right"
+    case tabToPaneDown = "tab_to_pane_down"
+    case swapPaneLeft = "swap_pane_left"
+    case swapPaneDown = "swap_pane_down"
+    case swapPaneUp = "swap_pane_up"
+    case swapPaneRight = "swap_pane_right"
+    case narrowPane = "narrow_pane"
+    case widenPane = "widen_pane"
+    case growPane = "grow_pane"
+    case shrinkPane = "shrink_pane"
+    case deleteToRegister = "delete_to_register"
+
+    static let layoutActions: Set<Action> = [
+        .paneToTab, .tabToWindow, .tabToPaneRight, .tabToPaneDown, .swapPaneLeft, .swapPaneDown, .swapPaneUp, .swapPaneRight,
+        .narrowPane, .widenPane, .growPane, .shrinkPane
+    ]
+
     // Each command can have a standard Mac shortcut and an optional command-mode key.
     static let standard: [Action: String] = [
         .newWindow: "Cmd+N", .newTab: "Cmd+T", .closeTab: "Cmd+W",
@@ -80,13 +99,25 @@ enum Action: String, Decodable, CaseIterable {
     static let defaults: [String: Action] = {
         var keys = Dictionary(uniqueKeysWithValues: standard.map { ($1, $0) })
         let modal: [String: Action] = [
+            "gT": .paneToTab,
+            "gW": .tabToWindow,
+            "gv": .tabToPaneRight,
+            "gs": .tabToPaneDown,
+            "Ctrl+Shift+H": .swapPaneLeft,
+            "Ctrl+Shift+J": .swapPaneDown,
+            "Ctrl+Shift+K": .swapPaneUp,
+            "Ctrl+Shift+L": .swapPaneRight,
+            "gH": .narrowPane,
+            "gL": .widenPane,
+            "gJ": .growPane,
+            "gK": .shrinkPane,
             "h": .parent, "j": .down, "k": .up, "l": .open, "H": .paneLeft,
             "J": .paneDown, "K": .paneUp, "L": .paneRight, "/": .search, ":": .command,
             "z": .jump, "?": .help, "Return": .rename, "F2": .rename,
             "Up": .up, "Down": .down, "Left": .parent, "Right": .open,
             "Space": .preview, "o": .openWith, "r": .rename,
             "Escape": .clearSearch, "Ctrl+[": .clearSearch,
-            "gg": .firstItem, "G": .lastItem, "y": .copy, "p": .paste, "d": .cut,
+            "gg": .firstItem, "G": .lastItem, "y": .copy, "p": .paste, "d": .deleteToRegister,
             "Y": .copyPath, "n": .newFile, "N": .newFolder, "i": .info, "D": .download,
             "m": .moveHere, "M": .moveToOtherPane,
             "v": .splitRight, "s": .splitDown, "w": .focusNextPane, "a": .selectAll,
@@ -116,6 +147,19 @@ enum Action: String, Decodable, CaseIterable {
         case .rename: return tr("名前を変更…", "Rename…")
         case .refresh: return tr("再読み込み", "Reload")
         case .location: return tr("フォルダへ移動…", "Go to Folder…")
+        case .paneToTab: return tr("ペインを新規タブに移す", "Move Pane to New Tab")
+        case .tabToWindow: return tr("タブを新規ウインドウに移す", "Move Tab to New Window")
+        case .tabToPaneRight: return tr("タブを隣のタブの右ペインにする", "Merge Tab to the Right")
+        case .tabToPaneDown: return tr("タブを隣のタブの下ペインにする", "Merge Tab Below")
+        case .swapPaneLeft: return tr("左のペインと入れ替える", "Swap with Pane on Left")
+        case .swapPaneDown: return tr("下のペインと入れ替える", "Swap with Pane Below")
+        case .swapPaneUp: return tr("上のペインと入れ替える", "Swap with Pane Above")
+        case .swapPaneRight: return tr("右のペインと入れ替える", "Swap with Pane on Right")
+        case .narrowPane: return tr("ペインの幅を縮める", "Make Pane Narrower")
+        case .widenPane: return tr("ペインの幅を広げる", "Make Pane Wider")
+        case .growPane: return tr("ペインの高さを広げる", "Make Pane Taller")
+        case .shrinkPane: return tr("ペインの高さを縮める", "Make Pane Shorter")
+        case .deleteToRegister: return tr("削除してペースト用に保持", "Delete and Keep for Paste")
         case .cut: return tr("移動する項目を切り取る", "Cut Items")
         case .extract: return tr("ここに展開", "Extract Here")
         case .copy: return tr("コピー", "Copy")

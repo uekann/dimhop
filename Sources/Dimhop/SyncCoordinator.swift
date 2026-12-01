@@ -102,6 +102,9 @@ final class SyncCoordinator: ObservableObject {
     private var pinnedPaths: [Directory: Date] = [:]
     private var mutatingProfiles: Set<String> = []
     private var localWatcher: FSEventStreamRef?
+    let deletionRegister: DeletionRegister
+    private var expiringDeletions: Set<String> = []
+    private var holdingBatches: [String: Int] = [:]
     private let stateDirectory: URL
     private var mountCleanup: Task<Void, Never>?
 
@@ -109,6 +112,7 @@ final class SyncCoordinator: ObservableObject {
         thumbnails.countLimit = 1024
         self.makeSession = makeSession
         self.stateDirectory = stateDirectory
+        deletionRegister = DeletionRegister(directory: stateDirectory.appending(path: "DeletedItems"))
         monitor.pathUpdateHandler = { [weak self] path in
             let available = path.status == .satisfied
             Task { @MainActor in
@@ -368,6 +372,10 @@ final class SyncCoordinator: ObservableObject {
 
     var logsDirectory: URL { RemoteLog.directory(for: stateDirectory) }
 
+    func logProvider(_ id: String, level: String, _ message: String) {
+        RemoteLog(stateDirectory: stateDirectory, profileID: id).write(level, operation: "file-provider", messages: [message])
+    }
+
     func openLogsDirectory() throws -> URL {
         try FileManager.default.createDirectory(at: logsDirectory, withIntermediateDirectories: true)
         return logsDirectory
@@ -404,12 +412,13 @@ final class SyncCoordinator: ObservableObject {
         }
         startSyncWorkers()
         startVideoCompletion()
+        expireDeletions()
     }
 
     private func startSyncWorkers() {
         guard gate == .open, !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
         let available = config.remotes.filter {
-            $0.active && !paused.contains($0.id) && !mutatingProfiles.contains($0.id) && workers[$0.id] == nil &&
+            $0.active && !paused.contains($0.id) && !mutatingProfiles.contains($0.id) && holdingBatches[$0.id] == nil && workers[$0.id] == nil &&
                 (queued.contains($0.id) || manualUploads[$0.id] != nil)
         }
         let manual = available.filter { manualUploads[$0.id] != nil }.sorted {
@@ -968,7 +977,7 @@ final class SyncCoordinator: ObservableObject {
         }
     }
 
-    func relocate(_ files: [URL], to destinations: [URL?], title: String, showsProgress: Bool = true, copies: [URL: URL] = [:],
+    func relocate(_ files: [URL], to destinations: [URL?], title: String, showsProgress: Bool = true, copies: [URL: URL] = [:], holding: DeletionRegister.Entry? = nil,
                   remaining: (files: [URL], move: @MainActor (URL) async throws -> Void)? = nil) async throws {
         guard gate == .open else { throw DimhopError(gate.message) }
         guard let first = files.first, let profile = profile(for: first) else { return }
@@ -978,7 +987,7 @@ final class SyncCoordinator: ObservableObject {
         }
         let inventory = self.files(for: profile)
         let changes = try zip(files, destinations).map { file, target in
-            guard let path = file.relativePath(in: profile.root), let expected = inventory[path] else {
+            guard let path = file.relativePath(in: profile.root), let expected = file == holding?.holdingURL ? holding?.stamp : inventory[path] else {
                 throw DimhopError(tr("同期先の項目を確認できません。", "Could not locate the remote item."))
             }
             let destination = try target.map { url -> String in
@@ -987,7 +996,8 @@ final class SyncCoordinator: ObservableObject {
                 }
                 return parent.isEmpty ? url.lastPathComponent : inventory.remoteSpelling(of: parent) + "/" + url.lastPathComponent
             }
-            return RemoteRelocation(source: inventory.remoteSpelling(of: path), destination: destination, expected: expected, copiedTo: copies[file])
+            return RemoteRelocation(source: inventory.remoteSpelling(of: path), destination: destination, expected: expected, copiedTo: copies[file],
+                                    holdingPath: holding?.holdingURL.relativePath(in: profile.root))
         }
         let engine = try makeEngine(profile, config: config)
         let transferKey = "changes/" + id
@@ -1010,17 +1020,22 @@ final class SyncCoordinator: ObservableObject {
         for change in changes {
             guard gate == .open, config.remotes.contains(profile) else { throw DimhopError(gate.message) }
             try await Task.detached(priority: .userInitiated) { try await engine.relocate(change) }.value
+            let visibleTarget = change.destination.flatMap { SyncEngine.ignored($0) ? nil : $0 }
             let catalogURL = stateDirectory.appending(path: "Provider/" + id + ".json")
             if FileManager.default.fileExists(atPath: catalogURL.path) {
                 var catalog = try ProviderCatalog.read(catalogURL, identity: profile.identity(icloud: config.iCloud))
-                if let target = change.destination { catalog.move(change.source, to: target) } else { catalog.remove(change.source) }
+                if let target = visibleTarget { catalog.move(change.source, to: target) } else { catalog.remove(change.source) }
                 try catalog.save(catalogURL)
             }
             let prefix = change.source + "/"
             for path in Array(inventories[id]?.keys.map { $0 } ?? []) where path == change.source || path.hasPrefix(prefix) {
-                if let stamp = inventories[id]?.removeValue(forKey: path), let target = change.destination {
+                if let stamp = inventories[id]?.removeValue(forKey: path), let target = visibleTarget {
                     inventories[id]?[target + path.dropFirst(change.source.count)] = stamp
                 }
+            }
+            if let target = visibleTarget {
+                inventories[id, default: [:]][target] = change.expected
+                if holding != nil { listedTrees = listedTrees.filter { $0.key.profile != id }; listed = listed.filter { $0.key.profile != id } }
             }
             saveInventory(id)
             progress.completed += 1
@@ -1031,6 +1046,157 @@ final class SyncCoordinator: ObservableObject {
                 try await remaining.move(file)
                 progress.completed += 1
                 if showsProgress { publishTransfer(progress, for: transferKey) }
+            }
+        }
+    }
+
+    func holdForPaste(_ items: [BrowserItem], batch: UUID, operation: DownloadOperation) async throws {
+        // A multiple selection needs one inventory refresh after the last server rename.
+        let sources = Set(items.compactMap { profile(for: $0.url)?.id })
+        for id in sources { holdingBatches[id, default: 0] += 1 }
+        defer {
+            for id in sources {
+                if holdingBatches[id] == 1 { holdingBatches[id] = nil }
+                else { holdingBatches[id]? -= 1 }
+            }
+            startSyncWorkers()
+        }
+        for item in items {
+            try Task.checkCancellation()
+            try await holdForPaste(item, batch: batch)
+            operation.finishFile()
+        }
+    }
+
+    func holdForPaste(_ item: BrowserItem, batch: UUID) async throws {
+        var entry = DeletionRegister.Entry(id: UUID(), batch: batch, created: Date(), original: item.url, directory: item.directory)
+        if let profile = profile(for: item.url) {
+            guard let relative = item.url.relativePath(in: profile.root), SyncEngine.validRelative(relative), !SyncEngine.ignored(relative) else {
+                throw ProviderBridge.Failure.unsupported
+            }
+            var stamp = files(for: profile)[relative]
+            if stamp == nil {
+                // A queued or in-flight upload may already have published this local item.
+                let id = profile.id
+                guard gate == .open, mutatingProfiles.insert(id).inserted else { throw ProviderBridge.Failure.unavailable }
+                defer { mutatingProfiles.remove(id); queued.insert(id); startSyncWorkers() }
+                workers[id]?.cancel()
+                await workers[id]?.value
+                let engine = try makeEngine(profile, config: config)
+                stamp = try await engine.providerStamp(relative)
+                guard config.remotes.contains(profile) else { throw ProviderBridge.Failure.unavailable }
+                if let stamp { inventories[id, default: [:]][relative] = stamp }
+                else {
+                    guard !item.remoteOnly else { throw ProviderBridge.Failure.missing }
+                    try await holdInTrash(&entry)
+                    return
+                }
+            }
+            entry.remote = profile.id
+            entry.remoteRoot = profile.root
+            entry.identity = profile.identity(icloud: config.iCloud)
+            entry.stamp = stamp
+            // Keep the rename receipt even if a disconnect hides the server's acknowledgement.
+            try deletionRegister.update(entry)
+            do {
+                try await relocate([item.url], to: [entry.holdingURL], title: Action.deleteToRegister.title, showsProgress: false, holding: entry)
+            } catch {
+                if config.remotes.contains(profile), gate == .open, let engine = try? makeEngine(profile, config: config),
+                   let path = entry.holdingURL.relativePath(in: profile.root),
+                   (try? await engine.heldStamp(path) == nil) == true { try deletionRegister.forget(entry.id) }
+                throw error
+            }
+        } else {
+            try await holdInTrash(&entry)
+        }
+    }
+
+    private func holdInTrash(_ entry: inout DeletionRegister.Entry) async throws {
+        let original = entry.original
+        let trash = try await Task.detached(priority: .userInitiated) {
+            var location: NSURL?
+            try FileManager.default.trashItem(at: original, resultingItemURL: &location)
+            guard let location else { throw CocoaError(.fileNoSuchFile) }
+            return location as URL
+        }.value
+        entry.trashURL = trash
+        do { try deletionRegister.update(entry) }
+        catch {
+            try FileManager.default.moveItem(at: trash, to: original)
+            throw error
+        }
+    }
+
+    func pasteHeld(_ entry: DeletionRegister.Entry, into folder: URL) async throws {
+        let fm = FileManager.default
+        let target = folder.appending(path: entry.original.lastPathComponent)
+        if let published = entry.copiedTo, published != target {
+            throw DimhopError(tr("コピー済みの移動先でペーストを再試行してください。", "Retry the paste at its original destination.") + " · " + published.path)
+        }
+        let retry = entry.copiedTo != nil
+        guard retry || (!fm.fileExists(atPath: target.path) && !remotePath(target)) else { throw CocoaError(.fileWriteFileExists) }
+        if !retry, let destination = profile(for: target), destination.id != entry.remote {
+            guard gate == .open, !paused.contains(destination.id), let path = target.relativePath(in: destination.root) else {
+                throw ProviderBridge.Failure.unavailable
+            }
+            let engine = try makeEngine(destination, config: config)
+            guard try await engine.providerStamp(path) == nil else { throw CocoaError(.fileWriteFileExists) }
+        }
+        if let trash = entry.trashURL {
+            try await Task.detached(priority: .userInitiated) { try BrowserFileOperations.restore(trash, to: target) }.value
+            prioritizeUploads([target], force: false)
+        } else {
+            guard let profile = profile(for: entry.original), profile.id == entry.remote,
+                  profile.identity(icloud: config.iCloud) == entry.identity, let stamp = entry.stamp,
+                  let path = entry.holdingURL.relativePath(in: profile.root) else { throw ProviderBridge.Failure.unavailable }
+            if self.profile(for: folder)?.id == profile.id {
+                try await relocate([entry.holdingURL], to: [target], title: Action.paste.title, showsProgress: false, holding: entry)
+            } else {
+                let engine = try makeEngine(profile, config: config)
+                if !retry {
+                    let temp = folder.appending(path: ".dimhop-partial-" + UUID().uuidString)
+                    defer { try? fm.removeItem(at: temp) }
+                    try await reads.run(.normal) { try await engine.exportHeld(path, stamp: stamp, to: temp) }
+                    try fm.moveItem(at: temp, to: target)
+                    var published = entry
+                    published.copiedTo = target
+                    try deletionRegister.update(published)
+                }
+                try await confirmDestination(target)
+                try await relocate([entry.holdingURL], to: [nil], title: Action.paste.title, showsProgress: false,
+                                   copies: [entry.holdingURL: target], holding: entry)
+            }
+        }
+        try deletionRegister.forget(entry.id)
+    }
+
+    func expireDeletions(now: Date = .now) {
+        let cutoff = now.addingTimeInterval(-DeletionRegister.lifetime)
+        let expired = deletionRegister.entries.filter {
+            $0.created <= cutoff && $0.copiedTo == nil && !deletionRegister.restoring.contains($0.batch)
+        }
+        for entry in expired where entry.trashURL != nil { try? deletionRegister.forget(entry.id) }
+        guard gate == .open else { return }
+        for profile in config.remotes where profile.active && !paused.contains(profile.id) && !mutatingProfiles.contains(profile.id) {
+            let identity = profile.identity(icloud: config.iCloud)
+            let entries = expired.filter { $0.remote == profile.id && $0.identity == identity }
+            guard !entries.isEmpty, expiringDeletions.insert(profile.id).inserted else { continue }
+            Task {
+                defer { expiringDeletions.remove(profile.id) }
+                do {
+                    let engine = try makeEngine(profile, config: config)
+                    for entry in entries {
+                        guard config.remotes.contains(profile), !paused.contains(profile.id), gate == .open else { break }
+                        guard !deletionRegister.restoring.contains(entry.batch),
+                              let path = entry.holdingURL.relativePath(in: profile.root) else { continue }
+                        let exists = try await engine.heldStamp(path) != nil
+                        guard !deletionRegister.restoring.contains(entry.batch) else { continue }
+                        if exists {
+                            try await relocate([entry.holdingURL], to: [nil], title: Action.trash.title, showsProgress: false, holding: entry)
+                        }
+                        try deletionRegister.forget(entry.id)
+                    }
+                } catch { log(profile.id, "expire-deletion", [error.localizedDescription]) }
             }
         }
     }
@@ -1114,13 +1280,18 @@ final class SyncCoordinator: ObservableObject {
             guard self.config.remotes.contains(profile) else { throw ProviderBridge.Failure.missing }
             try catalog.save(file)
         }
+        if request.operation == .item, request.id == ProviderBridge.rootID {
+            // The XPC handshake only needs the domain root, regardless of the size of the previous NAS listing.
+            return .init([try ProviderCatalog(identity: identity).entry(request.id, title: profile.title)])
+        }
         var catalog = try read()
         if request.operation == .list || request.operation == .item {
             if request.operation == .item { return .init([try catalog.entry(request.id, title: profile.title)]) }
             if request.id == ProviderBridge.workingSetID {
                 let known = files(for: profile)
-                let entries = catalog.apply(known, in: nil, complete: knowsTree("", in: profile))
-                try commit(catalog)
+                let previous = catalog
+                let entries = catalog.workingSet(known, complete: knowsTree("", in: profile))
+                if previous != catalog { try commit(catalog) }
                 return .init(entries)
             }
             let path = try catalog.path(for: request.id)
@@ -1135,8 +1306,9 @@ final class SyncCoordinator: ObservableObject {
             let prefix = path.isEmpty ? "" : path + "/"
             let direct = files(for: profile).filter { $0.key.hasPrefix(prefix) && !$0.key.dropFirst(prefix.count).contains("/") }
             catalog = try read()
+            let previous = catalog
             let entries = catalog.apply(direct, in: path, complete: true)
-            try commit(catalog)
+            if previous != catalog { try commit(catalog) }
             return .init(entries)
         }
         let original = request.operation == .create ? nil : try catalog.entry(request.id, title: profile.title)

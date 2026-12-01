@@ -56,6 +56,7 @@ ge = "extract"
 | `rename` | 名前を変更… |
 | `refresh` | 再読み込み |
 | `location` | フォルダへ移動… |
+| `delete_to_register` | 削除して保持。元の場所から消え、`p` で復元または移動 |
 | `cut` | 移動元を記録する。次のペーストで移動 |
 | `copy` | ファイルをコピーする |
 | `extract` | 選択した ZIP・tar アーカイブを現在のフォルダに展開 |
@@ -99,6 +100,18 @@ ge = "extract"
 | `select_all` | すべてを選択 |
 | `deselect_all` | 選択を解除 |
 | `reveal_in_finder` | Finder に表示 |
+| `pane_to_tab` | ペインを新規タブに移す（`gT`） |
+| `tab_to_window` | タブを新規ウインドウに移す（`gW`） |
+| `tab_to_pane_right` | タブを隣のタブの右ペインにする（`gv`） |
+| `tab_to_pane_down` | タブを隣のタブの下ペインにする（`gs`） |
+| `swap_pane_left` | 左のペインと入れ替える（`Ctrl+Shift+H`） |
+| `swap_pane_down` | 下のペインと入れ替える（`Ctrl+Shift+J`） |
+| `swap_pane_up` | 上のペインと入れ替える（`Ctrl+Shift+K`） |
+| `swap_pane_right` | 右のペインと入れ替える（`Ctrl+Shift+L`） |
+| `narrow_pane` | ペインの幅を縮める（`gH`） |
+| `widen_pane` | ペインの幅を広げる（`gL`） |
+| `grow_pane` | ペインの高さを広げる（`gJ`） |
+| `shrink_pane` | ペインの高さを縮める（`gK`） |
 | `pane_left` | 左のペインへ移動 |
 | `pane_down` | 下のペインへ移動 |
 | `pane_up` | 上のペインへ移動 |

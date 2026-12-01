@@ -6,8 +6,12 @@ classDiagram
         -root: Slot
         +activePane: FilePane
         +media: MediaPreviewController?
-        -fullScreenSplit: PaneSplit?
+        -fullScreenLayout: saved node, slot, media
         +split(pane, next, vertical)
+        +detachToTab()
+        +merge(other, vertical)
+        +swap(direction)
+        +resize(vertical, grow)
         +setMediaFullScreen(enabled)
     }
     class Slot {

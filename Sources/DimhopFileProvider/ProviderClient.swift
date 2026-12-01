@@ -68,15 +68,24 @@ final class ProviderClient: @unchecked Sendable {
         }
         defer { try? outputHandle?.close() }
         let payload = try JSONEncoder().encode(request)
+        let call = ProviderReply()
+        let cancel = {
+            (connection.remoteObjectProxyWithErrorHandler { _ in } as? ProviderBackend)?.cancel(token)
+        }
+        let deadline: Task<Void, Never>? = [.list, .item].contains(request.operation) ? Task {
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            if call.finish(.failure(ProviderBridge.Failure.unavailable)) { cancel() }
+        } : nil
+        defer { deadline?.cancel() }
         let response: Data = try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            return try await withCheckedThrowingContinuation { continuation in
-                let proxy = connection.remoteObjectProxyWithErrorHandler { continuation.resume(throwing: $0) }
-                guard let backend = proxy as? ProviderBackend else { continuation.resume(throwing: ProviderBridge.Failure.unavailable); return }
-                backend.perform(token, request: payload, input: inputHandle, output: outputHandle) { continuation.resume(returning: $0) }
+            try await withCheckedThrowingContinuation { continuation in
+                guard call.install(continuation) else { return }
+                let proxy = connection.remoteObjectProxyWithErrorHandler { _ = call.finish(.failure($0)) }
+                guard let backend = proxy as? ProviderBackend else { _ = call.finish(.failure(ProviderBridge.Failure.unavailable)); return }
+                backend.perform(token, request: payload, input: inputHandle, output: outputHandle) { _ = call.finish(.success($0)) }
             }
         } onCancel: {
-            (connection.remoteObjectProxyWithErrorHandler { _ in } as? ProviderBackend)?.cancel(token)
+            if call.finish(.failure(CancellationError())) { cancel() }
         }
         try Task.checkCancellation()
         let reply = try JSONDecoder().decode(ProviderBridge.Reply.self, from: response)
@@ -92,4 +101,31 @@ extension NSFileProviderItemIdentifier {
         return rawValue
     }
     init(wire: String) { self = wire == ProviderBridge.rootID ? .rootContainer : .init(rawValue: wire) }
+}
+
+/// Cancellation, a metadata timeout, and an XPC reply may arrive on different queues.
+private final class ProviderReply: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Data, Error>?
+    private var result: Result<Data, Error>?
+
+    func install(_ continuation: CheckedContinuation<Data, Error>) -> Bool {
+        let finished = lock.withLock {
+            if result == nil { self.continuation = continuation }
+            return result
+        }
+        if let finished { continuation.resume(with: finished); return false }
+        return true
+    }
+
+    func finish(_ value: Result<Data, Error>) -> Bool {
+        lock.lock()
+        guard result == nil else { lock.unlock(); return false }
+        result = value
+        let wait = continuation
+        continuation = nil
+        lock.unlock()
+        wait?.resume(with: value)
+        return true
+    }
 }

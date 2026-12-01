@@ -9,11 +9,16 @@ final class ProviderChannel: NSObject, NSFileProviderServiceSource, NSXPCListene
     private let lock = NSLock()
     private var connection: NSXPCConnection?
     private let appURL: URL
+    private let hostIdentity: (id: String, requirement: String)?
 
-    override init() {
+    private let domainID: String
+
+    init(domainID: String) {
+        self.domainID = domainID
         var bundle = Bundle.main.bundleURL
         while bundle.pathExtension != "app", bundle.path != "/" { bundle.deleteLastPathComponent() }
         appURL = bundle
+        hostIdentity = try? ProviderBridge.containingAppRequirement(extensionID: Bundle.main.bundleIdentifier ?? "")
         super.init()
         listener.delegate = self
         listener.resume()
@@ -22,8 +27,8 @@ final class ProviderChannel: NSObject, NSFileProviderServiceSource, NSXPCListene
     func makeListenerEndpoint() throws -> NSXPCListenerEndpoint { listener.endpoint }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection new: NSXPCConnection) -> Bool {
-        guard let requirement = try? ProviderBridge.requirement(for: appURL) else { return false }
-        new.setCodeSigningRequirement(requirement)
+        guard let hostIdentity else { return false }
+        new.setCodeSigningRequirement(hostIdentity.requirement)
         new.remoteObjectInterface = NSXPCInterface(with: ProviderBackend.self)
         new.exportedInterface = NSXPCInterface(with: ProviderPeer.self)
         new.exportedObject = self
@@ -35,16 +40,26 @@ final class ProviderChannel: NSObject, NSFileProviderServiceSource, NSXPCListene
         return true
     }
 
-    func attach(withReply reply: @escaping () -> Void) {
-        guard let incoming = NSXPCConnection.current() else { return }
-        let old = lock.withLock { let old = connection; connection = incoming; return old }
-        if old !== incoming { old?.invalidate() }
-        reply()
+    func attach(withReply reply: @escaping (Bool) -> Void) {
+        guard let incoming = NSXPCConnection.current(),
+              let payload = try? JSONEncoder().encode(ProviderBridge.Request(.item, domain: domainID, id: ProviderBridge.rootID)),
+              let backend = incoming.remoteObjectProxyWithErrorHandler({ _ in reply(false) }) as? ProviderBackend else {
+            reply(false)
+            return
+        }
+        // A domain is ready only after the host has served a request in the reverse direction.
+        backend.perform(UUID(), request: payload, input: nil, output: nil) { data in
+            guard let answer = try? JSONDecoder().decode(ProviderBridge.Reply.self, from: data),
+                  answer.failure == nil, answer.entries.first?.id == ProviderBridge.rootID else { reply(false); return }
+            let old = self.lock.withLock { let old = self.connection; self.connection = incoming; return old }
+            if old !== incoming { old?.invalidate() }
+            reply(true)
+        }
     }
 
     func backend() async throws -> NSXPCConnection {
         if let current = lock.withLock({ connection }) { return current }
-        if let id = Bundle(url: appURL)?.bundleIdentifier, NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty {
+        if let id = hostIdentity?.id, NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty {
             let options = NSWorkspace.OpenConfiguration()
             options.activates = false
             options.arguments = ["--file-provider-service"]

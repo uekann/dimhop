@@ -46,13 +46,13 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     private(set) var statusBarVisible = true
 
     var sidebarVisible: Bool { !sidebarItem.isCollapsed }
-    private var currentTab: PaneWorkspace { tabs[tabIndex] }
+    var currentTab: PaneWorkspace { tabs[tabIndex] }
     var activePane: FilePane { currentTab.activePane }
     var model: BrowserModel { activePane.model }
     private var panes: [FilePane] { currentTab.panes }
     var isTextEditing: Bool { (window?.firstResponder as? NSTextView)?.isEditable == true }
 
-    init(application: DimhopApplication, directory: URL?, layout: Configuration.Layout) {
+    init(application: DimhopApplication, directory: URL?, layout: Configuration.Layout, adopting moved: PaneWorkspace? = nil) {
         self.application = application
         sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebar)
         let browser = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 950, height: 590),
@@ -77,6 +77,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         sidebarItem.maximumThickness = 335
         sidebarItem.isCollapsed = application.configuration.value.sidebar?.visible == false
         sidebarItem.canCollapse = true
+        sidebarItem.allowsFullHeightLayout = false
         let main = NSSplitViewItem(viewController: workspace)
         main.minimumThickness = 285
         container.addSplitViewItem(sidebarItem)
@@ -90,9 +91,8 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         let split = container.view
         split.translatesAutoresizingMaskIntoConstraints = false
         frame.view.addSubview(split)
-        let guide = browser.contentLayoutGuide as! NSLayoutGuide
         NSLayoutConstraint.activate([
-            split.topAnchor.constraint(equalTo: guide.topAnchor),
+            split.topAnchor.constraint(equalTo: frame.view.topAnchor),
             split.leadingAnchor.constraint(equalTo: frame.view.leadingAnchor),
             split.trailingAnchor.constraint(equalTo: frame.view.trailingAnchor),
             split.bottomAnchor.constraint(equalTo: frame.view.bottomAnchor)
@@ -104,10 +104,15 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         workspace.onSelect = { [weak self] index in self?.showTab(index) }
         workspace.onNewTab = { [weak self] in self?.newTab() }
         workspace.onCancelTransfer = { [weak self] id in self?.application.sync.cancelTransfer(id) }
-        appendTab(at: directory, layout: layout)
+        if let moved {
+            for pane in moved.panes { wire(pane) }
+            for preview in moved.previews { wire(preview) }
+            tabs.append(moved)
+            showTab(0)
+        } else { appendTab(at: directory, layout: layout) }
         updateConfiguration(application.configuration.value, previous: nil)
         setupToolbar(browser)
-        browser.initialFirstResponder = activePane.table
+        if !currentTab.displaysOnlyMedia { browser.initialFirstResponder = activePane.table }
         sidebarItem.minimumThickness = sidebar.initialWidth
         browser.minSize.width = max(browser.minSize.width, sidebar.initialWidth + main.minimumThickness + 1)
         updateChrome()
@@ -233,6 +238,13 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
 
     private func makePane(at directory: URL?) -> FilePane {
         let pane = FilePane()
+        wire(pane)
+        pane.connect(application.configuration.value, sync: application.sync, directory: directory)
+        pane.showBars(path: pathBarVisible, status: statusBarVisible)
+        return pane
+    }
+
+    private func wire(_ pane: FilePane) {
         pane.onFocus = { [weak self, weak pane] in
             if let pane { self?.activate(pane) }
         }
@@ -246,9 +258,6 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             if let self, !tabs.isEmpty, panes.contains(where: { $0 === pane }) { presentError(error) }
         }
         pane.onMenu = { [weak self] in self?.contextMenu(for: $0) ?? NSMenu() }
-        pane.connect(application.configuration.value, sync: application.sync, directory: directory)
-        pane.showBars(path: pathBarVisible, status: statusBarVisible)
-        return pane
     }
 
     private func activate(_ pane: FilePane) {
@@ -271,12 +280,11 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     private func showTab(_ index: Int) {
         guard tabs.indices.contains(index) else { return }
         if fullScreenChrome != nil { setMediaFullScreen(false) }
-        if index != tabIndex { currentTab.media?.pause() }
+        if index != tabIndex { currentTab.rememberFocus(); for preview in currentTab.previews { preview.pause() } }
         pendingKey = nil
         tabIndex = index
         workspace.show(currentTab)
-        if let media = currentTab.media { media.focus() }
-        else { activePane.focus() }
+        currentTab.focus()
         updateChrome()
     }
 
@@ -289,7 +297,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         guard tabs.count > 1 else { window?.performClose(nil); return }
         let wasSelected = index == tabIndex
         let closed = tabs.remove(at: index)
-        closed.closeMedia()
+        for preview in closed.previews { closed.closeMedia(preview) }
         workspace.remove(closed)
         if index < tabIndex { tabIndex -= 1 }
         tabIndex = min(tabIndex, tabs.count - 1)
@@ -307,13 +315,12 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
 
     private func closePane() {
         if fullScreenChrome != nil { window?.toggleFullScreen(nil); return }
-        if currentTab.displaysOnlyMedia { closeTab(); return }
-        if currentTab.media?.hasFocus == true || (panes.count == 1 && currentTab.media != nil) {
-            currentTab.closeMedia()
-            activePane.focus()
-            return
-        }
-        if let next = currentTab.closeActive() { next.focus() }
+        if currentTab.displaysOnlyMedia && currentTab.leafCount == 1 { closeTab(); return }
+        if let media = currentTab.media, media.hasFocus || currentTab.displaysOnlyMedia {
+            currentTab.closeMedia(media)
+        } else { _ = currentTab.closeActive() }
+        currentTab.focus()
+        updateChrome()
     }
 
     private func choosePane(_ choices: [FilePane], for title: String, completion: @escaping (FilePane) -> Void) {
@@ -343,10 +350,10 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
 
     private func direction(_ action: Action) -> PaneDirection? {
         switch action {
-        case .paneLeft: return .left
-        case .paneDown: return .down
-        case .paneUp: return .up
-        case .paneRight: return .right
+        case .paneLeft, .swapPaneLeft: return .left
+        case .paneDown, .swapPaneDown: return .down
+        case .paneUp, .swapPaneUp: return .up
+        case .paneRight, .swapPaneRight: return .right
         default: return nil
         }
     }
@@ -400,7 +407,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             container.splitView.setPosition(sidebar.initialWidth, ofDividerAt: 0)
         }
         window?.makeKeyAndOrderFront(nil)
-        activePane.focus()
+        currentTab.focus()
     }
 
     func windowDidBecomeKey(_ notification: Notification) { updateChrome() }
@@ -429,10 +436,12 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             window.toolbar = nil
             currentTab.setMediaFullScreen(true)
             workspace.updateTabs(titles: [], selected: 0)
+            workspace.setImmersive(true)
             workspace.updateTransfers([])
             media.focus()
         } else if let chrome = fullScreenChrome {
             currentTab.setMediaFullScreen(false)
+            workspace.setImmersive(false)
             sidebarItem.isCollapsed = chrome.sidebarCollapsed
             window.toolbar = chrome.toolbar
             fullScreenChrome = nil
@@ -441,7 +450,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     }
 
     func windowWillClose(_ notification: Notification) {
-        for tab in tabs { tab.closeMedia() }
+        for tab in tabs { for preview in tab.previews { tab.closeMedia(preview) } }
         previewRequest?.cancel()
         previewPanel?.close()
         infoPanel?.close()
@@ -535,8 +544,8 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             default: break
             }
             if let action = application.configuration.value.bindings[rawKey],
-               event.modifierFlags.contains(.command) || ["Ctrl+Tab", "Ctrl+Shift+Tab"].contains(rawKey),
-               [.newWindow, .newTab, .closePane, .closeTab, .nextTab, .previousTab, .firstTab, .lastTab, .focusNextPane].contains(action),
+               event.modifierFlags.contains(.command) || ["Ctrl+Tab", "Ctrl+Shift+Tab"].contains(rawKey) || (event.modifierFlags.contains(.control) && Action.layoutActions.contains(action)),
+               Action.layoutActions.contains(action) || [.newWindow, .newTab, .closePane, .closeTab, .nextTab, .previousTab, .firstTab, .lastTab, .focusNextPane].contains(action),
                canPerform(action) {
                 perform(action)
                 return true
@@ -548,23 +557,29 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             if currentTab.media?.handle(rawKey) == true { return true }
             return event.modifierFlags.intersection([.command, .control]).isEmpty
         }
-        if let media = currentTab.media, currentTab.displaysOnlyMedia || media.hasFocus {
+        let config = application.configuration.value
+        if let media = currentTab.media, currentTab.displaysOnlyMedia || media.hasFocus,
+           !config.bindings.contains(where: { binding in
+               Action.layoutActions.contains(binding.value) && (binding.key == rawKey || binding.key == (pendingKey?.key ?? "") + rawKey ||
+                   (binding.key.count == 2 && binding.key.hasPrefix(rawKey)))
+           }) {
             if rawKey == "Escape", window?.styleMask.contains(.fullScreen) == true {
                 window?.toggleFullScreen(nil)
                 return true
             }
             if rawKey == "Escape" || rawKey == "Ctrl+[" { closePane(); return true }
-            if rawKey == "H", !currentTab.displaysOnlyMedia { activePane.focus(); return true }
+            if let action = config.bindings[rawKey], direction(action) != nil || action == .focusNextPane {
+                if canPerform(action) { perform(action) }
+                return true
+            }
             if media.handle(rawKey) { return true }
             if event.modifierFlags.intersection([.command, .control]).isEmpty, rawKey != "Tab" {
                 switch application.configuration.value.bindings[rawKey] {
                 case .closePane: closePane(); return true
-                case .focusNextPane where !currentTab.displaysOnlyMedia: activePane.focus(); return true
                 default: return false
                 }
             }
         }
-        let config = application.configuration.value
         let inSidebar = sidebar.hasFocus
         let visual = model.visual != nil && !inSidebar ? config.visualBindings : [:]
         let previous = pendingKey
@@ -607,6 +622,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         guard let action else { return false }
         // Native arrow selection and range extensions remain available to Full Keyboard Access.
         if ["Up", "Down"].contains(key), model.visual == nil, config.keybindings?[key] == nil { return false }
+        if action == .deleteToRegister && event.isARepeat { return true }
         if action != .none, canPerform(action) { perform(action) }
         return true
     }
@@ -628,6 +644,19 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     }
 
     func canPerform(_ action: Action) -> Bool {
+        guard !tabs.isEmpty else { return false }
+        if Action.layoutActions.contains(action) {
+            guard fullScreenChrome == nil else { return false }
+            switch action {
+            case .paneToTab: return currentTab.leafCount > 1
+            case .tabToWindow, .tabToPaneRight, .tabToPaneDown: return tabs.count > 1
+            case .widenPane, .narrowPane: return currentTab.canResize(vertical: true)
+            case .growPane, .shrinkPane: return currentTab.canResize(vertical: false)
+            default: return direction(action).flatMap { currentTab.adjacent(in: $0) } != nil
+            }
+        }
+        if action == .focusNextPane { return currentTab.leafCount > 1 }
+        if let direction = direction(action) { return currentTab.adjacent(in: direction) != nil }
         if currentTab.displaysOnlyMedia {
             switch action {
             case .newTab, .newWindow, .newTabSplitRight, .newTabSplitDown, .closeTab, .closePane, .toggleSidebar, .help: return true
@@ -642,7 +671,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         case .open: return !selected.isEmpty
         case .rename: return selected.count == 1
         case .trash: return !selected.isEmpty
-        case .cut, .copy: return !selected.isEmpty
+        case .cut, .copy, .deleteToRegister: return !selected.isEmpty
         case .extract: return !selected.isEmpty && selected.allSatisfy { !$0.directory && Archive.supports($0.url) }
         case .download: return selected.contains(where: \.needsDownload)
         case .uploadNow: return selected.contains(where: model.canUpload)
@@ -662,11 +691,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         case .forward: return model.canGoForward
         case .parent: return model.directory.path != "/"
         case .nextTab, .previousTab, .firstTab, .lastTab: return tabs.count > 1
-        case .closePane, .focusNextPane: return panes.count > 1 || currentTab.media != nil
-        case .paneLeft, .paneDown, .paneUp, .paneRight:
-            if action == .paneRight, currentTab.media != nil { return true }
-            if let direction = direction(action) { return currentTab.neighbor(in: direction) != nil }
-            return false
+        case .closePane: return currentTab.leafCount > 1
         case .visualSelect: return !model.items.isEmpty
         case .visualMark, .leaveVisual: return model.visual != nil
         case .selectAll: return !model.items.isEmpty
@@ -717,6 +742,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
                 else { source?.createFile(name) }
             }
         case .toggleHidden: model.toggleHidden()
+        case .deleteToRegister: model.deleteToRegister(files)
         case .cut: model.cut(files)
         case .extract: model.extract(files)
         case .copy: model.copy(files)
@@ -735,14 +761,12 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         case .deselectAll: model.selection = []
         case .splitRight: split(.right, at: nil)
         case .splitDown: split(.down, at: nil)
-        case .focusNextPane:
-            if let media = currentTab.media, panes.count == 1 {
-                if media.hasFocus { activePane.focus() } else { media.focus() }
-            } else { currentTab.nextPane?.focus() }
+        case .focusNextPane: currentTab.focusNext()
+        case .paneToTab, .tabToWindow, .tabToPaneRight, .tabToPaneDown, .swapPaneLeft, .swapPaneRight, .swapPaneUp, .swapPaneDown,
+             .growPane, .shrinkPane, .narrowPane, .widenPane: rearrange(action)
         case .closePane: closePane()
         case .paneLeft, .paneDown, .paneUp, .paneRight:
-            if let direction = direction(action), let pane = currentTab.neighbor(in: direction) { pane.focus() }
-            else if action == .paneRight { currentTab.media?.focus() }
+            if let direction = direction(action), let leaf = currentTab.adjacent(in: direction) { currentTab.focus(leaf) }
         case .focusSidebar: focusSidebar()
         case .visualSelect: model.toggleVisual()
         case .visualMark: model.markVisualItem()
@@ -826,18 +850,48 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             tab = currentTab
             tab.showMedia(controller)
         }
-        controller.onClose = { [weak self, weak tab, weak controller] in
-            guard let self, let tab, let controller, tab.media === controller,
-                  let index = tabs.firstIndex(where: { $0 === tab }) else { return }
+        wire(controller)
+        tab.focus(controller)
+        updateChrome()
+    }
+
+    private func wire(_ controller: MediaPreviewController) {
+        controller.onClose = { [weak self, weak controller] in
+            guard let self, let controller, let index = tabs.firstIndex(where: { $0.previews.contains(controller) }) else { return }
+            let tab = tabs[index]
             if currentTab === tab, fullScreenChrome != nil { setMediaFullScreen(false) }
-            if tab.displaysOnlyMedia { closeTab(at: index) }
+            if tab.leafCount == 1 { closeTab(at: index) }
             else {
-                tab.closeMedia()
-                if currentTab === tab { activePane.focus() }
+                tab.closeMedia(controller)
+                if currentTab === tab { tab.focus() }
                 updateChrome()
             }
         }
-        controller.focus()
+    }
+
+    private func rearrange(_ action: Action) {
+        guard canPerform(action) else { return }
+        let tab = currentTab
+        switch action {
+        case .paneToTab:
+            guard let next = tab.detachToTab() else { return }
+            tabs.insert(next, at: tabIndex + 1)
+            showTab(tabIndex + 1)
+        case .tabToWindow, .tabToPaneRight, .tabToPaneDown:
+            tab.rememberFocus()
+            let target = max(0, tabIndex - 1)
+            workspace.remove(tab)
+            tabs.remove(at: tabIndex)
+            tabIndex = target
+            showTab(target)
+            if action == .tabToWindow { application.newWindow(adopting: tab) }
+            else { currentTab.merge(tab, vertical: action == .tabToPaneRight); currentTab.focus() }
+        case .swapPaneLeft, .swapPaneRight, .swapPaneUp, .swapPaneDown:
+            if let direction = direction(action) { tab.swap(in: direction) }
+        case .narrowPane, .widenPane, .growPane, .shrinkPane:
+            tab.resize(vertical: action == .narrowPane || action == .widenPane, grow: action == .widenPane || action == .growPane)
+        default: break
+        }
         updateChrome()
     }
 
@@ -866,7 +920,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             add(item.directory ? [.open, .openInNewTab, .openInOtherPane] : [.open, .openWith, .preview])
             menu.addItem(.separator())
             if !item.directory && Archive.supports(item.url) { add([.extract]) }
-            add([.info, .rename, .duplicate, .cut, .copy, .copyPath])
+            add([.info, .rename, .duplicate, .cut, .deleteToRegister, .copy, .copyPath])
             if panes.count > 1 { add([.copyToOtherPane, .moveToOtherPane]) }
             if item.needsDownload {
                 add([.download])

@@ -525,7 +525,15 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
         controller.view.layoutSubtreeIfNeeded()
         #expect(window.toolbar === toolbar)
         #expect(split.splitViewItems[0].minimumThickness >= 220)
-        #expect(abs(split.view.convert(split.view.bounds, to: nil).maxY - window.contentLayoutRect.maxY) < 1)
+        #expect(abs(split.view.convert(split.view.bounds, to: nil).maxY - window.contentView!.bounds.maxY) < 1)
+        browser.openTab(at: root)
+        controller.view.layoutSubtreeIfNeeded()
+        let host = try #require(split.splitViewItems.last?.viewController as? WorkspaceHost)
+        let strip = try #require(host.view.subviews.first { $0.accessibilityIdentifier() == "dimhop.tabs" })
+        let tabFrame = strip.convert(strip.bounds, to: nil)
+        #expect(!strip.isHidden && abs(tabFrame.maxY - window.contentLayoutRect.maxY) < 1)
+        #expect(abs(tabFrame.minY - browser.currentTab.view.convert(browser.currentTab.view.bounds, to: nil).maxY) < 1)
+        #expect(window.contentView?.hitTest(strip.convert(.init(x: 8, y: 8), to: window.contentView))?.isDescendant(of: strip) == true)
         withExtendedLifetime(app) {}
     }
 }
@@ -601,7 +609,7 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     #expect(!fm.fileExists(atPath: b.path))
     #expect(try Data(contentsOf: copy) == Data("B".utf8))
     #expect(board.pasteboardItems?.isEmpty != false)
-    #expect(Action.defaults["d"] == .cut && Action.defaults["p"] == .paste && Action.defaults["x"] == nil)
+    #expect(Action.defaults["d"] == .deleteToRegister && Action.defaults["Cmd+X"] == .cut && Action.defaults["p"] == .paste && Action.defaults["x"] == nil)
 }
 
 @Test func expandsZipAndCompressedTarWithoutOverwritingOrEscaping() async throws {
@@ -703,4 +711,130 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
                                            mirror: nil, inventory: [:], iCloud: actualCloud)
         #expect(linked.first(where: { $0.name == "alias" })?.nativeCloud == false)
     }
+}
+
+@Test @MainActor func oneDeleteHidesImmediatelyAndPasteRetriesWithoutOverwriting() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appending(path: "dimhop-delete-\(UUID())")
+    let source = root.appending(path: "in")
+    let destination = root.appending(path: "out")
+    for folder in [source, destination] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+    defer { try? fm.removeItem(at: root) }
+    let name = "dimhop-test-\(UUID()).txt"
+    let file = source.appending(path: name), target = destination.appending(path: name)
+    try Data("original".utf8).write(to: file)
+    try Data("collision".utf8).write(to: target)
+    let inode = try fm.attributesOfItem(atPath: file.path)[.systemFileNumber] as? NSNumber
+    let sync = SyncCoordinator(stateDirectory: root.appending(path: "state"))
+    let origin = BrowserModel(), secondPane = BrowserModel(), otherWindow = BrowserModel()
+    for pane in [origin, secondPane] { pane.connect(Configuration(), sync: sync, at: source) }
+    otherWindow.connect(Configuration(), sync: sync, at: destination)
+    let board = NSPasteboard(name: .init("dimhop.deleted.\(UUID())"))
+    defer {
+        board.releaseGlobally()
+        for entry in sync.deletionRegister.entries where entry.original == file {
+            if let held = entry.trashURL { try? fm.moveItem(at: held, to: file) }
+        }
+    }
+    for _ in 0..<100 where origin.items.isEmpty || secondPane.items.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+    let row = try #require(origin.items.first)
+    origin.deleteToRegister([row], to: board)
+    #expect(origin.items.isEmpty && secondPane.items.isEmpty)
+    #expect(board.string(forType: DeletionRegister.boardType) != nil && board.string(forType: .fileURL) == nil)
+    otherWindow.paste(from: board)
+    for _ in 0..<150 where otherWindow.error == nil { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(!fm.fileExists(atPath: file.path))
+    #expect(try Data(contentsOf: target) == Data("collision".utf8))
+    let entry = try #require(sync.deletionRegister.entries.first)
+    #expect(entry.original.path == file.path)
+    let reopened = DeletionRegister(directory: root.appending(path: "state/DeletedItems"))
+    #expect(reopened.entries.first?.id == entry.id)
+    try fm.removeItem(at: target)
+    otherWindow.paste(from: board)
+    for _ in 0..<150 where board.string(forType: DeletionRegister.boardType) != nil { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(try Data(contentsOf: target) == Data("original".utf8))
+    #expect(try fm.attributesOfItem(atPath: target.path)[.systemFileNumber] as? NSNumber == inode)
+    #expect(sync.deletionRegister.entries.isEmpty)
+}
+
+@Test @MainActor func keyboardRearrangesNestedPanesWithoutReopeningTheirContents() throws {
+    try withDirectory { root in
+        let child = root.appending(path: "nested")
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        let app = DimhopApplication(configuration: .init(file: root.appending(path: "config.toml")), sync: .init(stateDirectory: root.appending(path: "state")))
+        let browser = BrowserWindow(application: app, directory: root, layout: .single)
+        let window = try #require(browser.window)
+        window.setContentSize(.init(width: 1100, height: 650))
+        defer { window.orderOut(nil) }
+        var timestamp = 1.0
+        @MainActor func key(_ character: String, flags: NSEvent.ModifierFlags = [], code: UInt16 = 5) throws {
+            timestamp += 0.1
+            let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: timestamp,
+                windowNumber: window.windowNumber, context: nil, characters: character, charactersIgnoringModifiers: character,
+                isARepeat: false, keyCode: code))
+            #expect(browser.handle(event))
+            window.contentView?.layoutSubtreeIfNeeded()
+        }
+        let first = browser.activePane
+        try key("v")
+        let right = browser.activePane
+        try key("s")
+        let moved = browser.activePane
+        moved.model.visit(child)
+        #expect(browser.currentTab.leafCount == 3 && moved !== right && right !== first)
+        let before = moved.view.bounds.size
+        try key("g"); try key("L", flags: .shift)
+        #expect(moved.view.bounds.width > before.width)
+        try key("g"); try key("J", flags: .shift)
+        #expect(moved.view.bounds.height > before.height)
+        let originalX = moved.view.convert(moved.view.bounds, to: nil).midX
+        try key("H", flags: [.control, .shift], code: 4)
+        #expect(browser.activePane === moved && moved.view.convert(moved.view.bounds, to: nil).midX < originalX)
+        try key("g"); try key("T", flags: .shift)
+        #expect(browser.currentTab.leafCount == 1 && browser.activePane === moved)
+        try key("g"); try key("v")
+        #expect(browser.currentTab.leafCount == 3 && browser.activePane === moved)
+        try key("g"); try key("T", flags: .shift)
+        try key("g"); try key("W", flags: .shift)
+        let new = try #require(NSApplication.shared.windows.compactMap { $0.windowController as? BrowserWindow }.first { $0 !== browser && $0.activePane === moved })
+        defer { new.window?.close() }
+        #expect(browser.currentTab.leafCount == 2 && new.currentTab.leafCount == 1)
+        #expect(new.model === moved.model && new.model.canGoBack && new.model.directory.path == child.path)
+    }
+}
+
+@Test @MainActor func movingMediaBetweenTabAndPaneKeepsItsControllerAndFocus() {
+    let context = FilePane()
+    let base = PaneWorkspace(first: context)
+    let media = MediaPreviewController(title: "Document")
+    let separate = PaneWorkspace(media: media, from: context)
+    base.merge(separate, vertical: true)
+    #expect(base.leafCount == 2 && base.media === media)
+    let moved = base.detachToTab()
+    #expect(moved?.displaysOnlyMedia == true && moved?.media === media && base.media == nil)
+    #expect(base.activePane === context && base.leafCount == 1)
+}
+
+@Test @MainActor func failedDeletionRestoresTheListingInBothPanes() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appending(path: "dimhop-rollback-\(UUID())")
+    let source = root.appending(path: "source"), state = root.appending(path: "state")
+    for url in [source, state] { try fm.createDirectory(at: url, withIntermediateDirectories: true) }
+    defer { try? fm.removeItem(at: root) }
+    let file = source.appending(path: "dimhop-test-\(UUID()).txt")
+    try Data("original".utf8).write(to: file)
+    // An unwritable receipt must roll a Trash move back and clear the pending selection in every browser.
+    try Data().write(to: state.appending(path: "DeletedItems"))
+    let sync = SyncCoordinator(stateDirectory: state)
+    let from = BrowserModel(), other = BrowserModel()
+    for model in [from, other] { model.connect(Configuration(), sync: sync, at: source) }
+    let board = NSPasteboard(name: .init("dimhop.rollback.\(UUID())"))
+    defer { board.releaseGlobally() }
+    for _ in 0..<100 where from.items.isEmpty || other.items.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+    from.deleteToRegister([try #require(from.items.first)], to: board)
+    #expect(from.items.isEmpty && other.items.isEmpty)
+    for _ in 0..<150 where from.error == nil || other.items.isEmpty || from.items.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(from.error != nil)
+    #expect(from.items.first?.url.path == file.path && other.items.first?.url.path == file.path)
+    #expect(try Data(contentsOf: file) == Data("original".utf8))
 }

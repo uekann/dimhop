@@ -141,9 +141,9 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
         }
     }
 
-    func newWindow(directory: URL? = nil, layout: Configuration.Layout? = nil) {
+    func newWindow(directory: URL? = nil, layout: Configuration.Layout? = nil, adopting tab: PaneWorkspace? = nil) {
         let mode = layout ?? configuration.value.tabs?.new_window_layout ?? .single
-        let browser = BrowserWindow(application: self, directory: directory, layout: mode)
+        let browser = BrowserWindow(application: self, directory: directory, layout: mode, adopting: tab)
         browsers.append(browser)
         guard let window = browser.window else { return }
         if let foremost = NSApp.mainWindow, foremost.windowController is BrowserWindow {
@@ -205,13 +205,14 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
         edit.addItem(redo)
         edit.addItem(.separator())
         edit.addItem(systemItem(tr("カット", "Cut"), #selector(NSText.cut(_:)), key: "x"))
-        add(edit, [[.cut, .copy, .paste, .moveHere, .copyPath, .copyToOtherPane, .moveToOtherPane],
+        add(edit, [[.cut, .deleteToRegister, .copy, .paste, .moveHere, .copyPath, .copyToOtherPane, .moveToOtherPane],
                    [.selectAll, .deselectAll, .visualSelect, .visualMark], [.search]])
 
         let view = menu("表示", "View")
         add(view, [[.viewList, .viewColumns, .toggleFileIcons],
                    [.toggleSidebar, .togglePathBar, .toggleStatusBar, .toggleHidden],
-                   [.splitRight, .splitDown, .closePane], [.refresh]])
+                   [.splitRight, .splitDown, .closePane], [.paneToTab, .tabToWindow, .tabToPaneRight, .tabToPaneDown],
+                   [.swapPaneLeft, .swapPaneDown, .swapPaneUp, .swapPaneRight], [.narrowPane, .widenPane, .growPane, .shrinkPane], [.refresh]])
         view.addItem(.separator())
         view.addItem(systemItem(tr("サイドバーと外観の設定…", "Sidebar and Appearance Settings…"), #selector(openConfiguration), target: self))
         view.addItem(systemItem(tr("ツールバーをカスタマイズ…", "Customize Toolbar…"), #selector(customizeToolbar), target: self))

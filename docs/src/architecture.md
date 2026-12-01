@@ -12,7 +12,7 @@ Swift のクラス・構造体・列挙型・アクターから、構成と処�
 
 [![PaneWorkspace、Slot、Node、PaneSplit の UML クラス図](architecture/pane-classes.svg)](architecture/pane-classes.svg)
 
-`PaneWorkspace.root` は `Slot` です。各 `Slot` に入る `Node` は `pane`、`media`、`split` のいずれかです。`split` が持つ2つの `Slot` に同じ型の `Node` が入るため、分割を任意の深さにできます。分割プレビューを全画面にすると、元の分割を `fullScreenSplit` に保持し、ルートにメディアを表示します。 [Mermaid ソース](architecture/pane-classes.mmd)
+`PaneWorkspace.root` は `Slot` です。各 `Slot` に入る `Node` は `pane`、`media`、`split` のいずれかです。`split` が持つ2つの `Slot` に同じ型の `Node` が入るため、分割を任意の深さにできます。分割プレビューを全画面にすると、元のツリーとメディアを外した位置を `fullScreenLayout` に保持します。ペインの入れ替え、タブへの切り出し、別のタブとの結合では既存のコントローラを移し、履歴とプレビュー状態を保ちます。 [Mermaid ソース](architecture/pane-classes.mmd)
 
 ## 同期ジョブと永続データ
 
@@ -39,4 +39,4 @@ Swift のクラス・構造体・列挙型・アクターから、構成と処�
 
 [![File Provider 拡張、XPC サービス、dimhop 本体と rclone の UML シーケンス図](architecture/provider-sequence.svg)](architecture/provider-sequence.svg)
 
-`ProviderHost` が有効な ID ごとに `NSFileProviderDomain` を登録し、そのドメイン限定の `NSFileProviderService` に接続します。拡張と本体は XPC 接続の相手のコード署名を検証します。`ProviderCatalog` はパスと Finder の識別子を対応づけ、名前が変わっても同じ項目として追跡します。`ProviderEnumerator` は列挙結果と変更アンカーを保存して、追加・更新・削除を macOS に伝えます。資格情報と `RcloneSession` は本体だけが保持します。[Mermaid ソース](architecture/provider-sequence.mmd)
+`ProviderHost` が有効な ID ごとに `NSFileProviderDomain` を登録し、そのドメイン限定の `NSFileProviderService` に接続します。拡張と本体が互いの署名を検証した後、拡張から同じ接続を通じてルートの属性を問い合わせます。正しいドメインの応答を受け取ると接続が成立し、接続別のログに記録します。`ProviderCatalog` はパスと Finder の識別子を対応づけ、名前が変わっても同じ項目として追跡します。`ProviderEnumerator` は列挙結果と変更アンカーを保存して、追加・更新・削除を macOS に伝えます。Finder の working set には列挙済みのフォルダの項目を返します。資格情報と `RcloneSession` は本体が保持します。[Mermaid ソース](architecture/provider-sequence.mmd)

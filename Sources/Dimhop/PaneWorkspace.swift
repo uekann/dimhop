@@ -43,11 +43,11 @@ final class PaneWorkspace: NSViewController {
             }
         }
 
-        var panes: [FilePane] {
+        var leaves: [NSViewController] {
             switch self {
             case .pane(let pane): return [pane]
-            case .split(let split): return split.first.panes + split.second.panes
-            case .media: return []
+            case .split(let split): return split.first.leaves + split.second.leaves
+            case .media(let controller): return [controller]
             }
         }
     }
@@ -56,7 +56,7 @@ final class PaneWorkspace: NSViewController {
         var node: Node?
         private var constraintsForContent: [NSLayoutConstraint] = []
 
-        var panes: [FilePane] { node?.panes ?? [] }
+        var leaves: [NSViewController] { node?.leaves ?? [] }
 
         func show(_ next: Node?) {
             NSLayoutConstraint.deactivate(constraintsForContent)
@@ -66,19 +66,23 @@ final class PaneWorkspace: NSViewController {
             if let child = next?.view { constraintsForContent = pin(child) }
         }
 
-        func slot(for pane: FilePane) -> Slot? {
-            switch node {
-            case .pane(let current): return current === pane ? self : nil
-            case .split(let split): return split.first.slot(for: pane) ?? split.second.slot(for: pane)
-            case .media, nil: return nil
-            }
+        func slot(for leaf: NSViewController) -> Slot? {
+            if case .split(let split) = node { return split.first.slot(for: leaf) ?? split.second.slot(for: leaf) }
+            return leaves.first === leaf ? self : nil
         }
 
-        func branch(containing pane: FilePane) -> (Slot, Slot)? {
+        func branch(containing leaf: NSViewController) -> (Slot, Slot)? {
             guard case .split(let split) = node else { return nil }
-            if case .pane(let first) = split.first.node, first === pane { return (self, split.second) }
-            if case .pane(let second) = split.second.node, second === pane { return (self, split.first) }
-            return split.first.branch(containing: pane) ?? split.second.branch(containing: pane)
+            if split.first.slot(for: leaf) === split.first { return (self, split.second) }
+            if split.second.slot(for: leaf) === split.second { return (self, split.first) }
+            return split.first.branch(containing: leaf) ?? split.second.branch(containing: leaf)
+        }
+
+        func divider(for leaf: NSViewController, vertical: Bool) -> (PaneSplit, Bool)? {
+            guard case .split(let split) = node else { return nil }
+            let first = split.first.leaves.contains(leaf)
+            let branch = first ? split.first : split.second
+            return branch.divider(for: leaf, vertical: vertical) ?? (split.isVertical == vertical ? (split, first) : nil)
         }
     }
 
@@ -137,14 +141,20 @@ final class PaneWorkspace: NSViewController {
 
     private let root = Slot()
     private(set) var activePane: FilePane
-    private(set) var media: MediaPreviewController?
-    var displaysOnlyMedia: Bool {
-        if fullScreenSplit != nil { return false }
-        if case .media = root.node { return true }
-        return false
+    private weak var remembered: NSViewController?
+    private var fullScreenLayout: (node: Node, slot: Slot, media: MediaPreviewController)?
+    private var leaves: [NSViewController] { root.leaves }
+    var leafCount: Int { leaves.count }
+    var panes: [FilePane] { (fullScreenLayout?.node.leaves ?? leaves).compactMap { $0 as? FilePane } }
+    var previews: [MediaPreviewController] { children.compactMap { $0 as? MediaPreviewController } }
+    var media: MediaPreviewController? { (focused as? MediaPreviewController) ?? previews.first }
+    var displaysOnlyMedia: Bool { panes.isEmpty && !previews.isEmpty }
+
+    private var focused: NSViewController {
+        if let preview = previews.first(where: { $0.hasFocus }) { return preview }
+        if let remembered, leaves.contains(remembered) { return remembered }
+        return leaves.contains(activePane) ? activePane : leaves.first ?? activePane
     }
-    private var fullScreenSplit: PaneSplit?
-    var panes: [FilePane] { fullScreenSplit?.first.panes ?? root.panes }
 
     init(first pane: FilePane) {
         activePane = pane
@@ -155,92 +165,148 @@ final class PaneWorkspace: NSViewController {
 
     init(media controller: MediaPreviewController, from pane: FilePane) {
         activePane = pane
-        media = controller
         super.init(nibName: nil, bundle: nil)
         addChild(controller)
         root.show(.media(controller))
+        remembered = controller
     }
 
     required init?(coder: NSCoder) { nil }
 
     override func loadView() { view = root }
 
-    func showMedia(_ controller: MediaPreviewController) {
-        closeMedia()
-        guard let original = root.node else { return }
-        root.show(nil)
-        addChild(controller)
-        media = controller
-        root.show(.split(PaneSplit(vertical: true, before: original, after: .media(controller))))
+    func focus(_ controller: NSViewController? = nil) {
+        let leaf = controller ?? focused
+        remembered = leaf
+        if let pane = leaf as? FilePane { activePane = pane; pane.focus() }
+        else if let preview = leaf as? MediaPreviewController { preview.focus() }
     }
 
-    func closeMedia() {
-        guard let media else { return }
+    func rememberFocus() { remembered = focused }
+
+    func showMedia(_ controller: MediaPreviewController) {
+        guard let slot = root.slot(for: focused), let original = slot.node else { return }
+        slot.show(nil)
+        addChild(controller)
+        slot.show(.split(PaneSplit(vertical: true, before: original, after: .media(controller))))
+        remembered = controller
+    }
+
+    func closeMedia(_ controller: MediaPreviewController? = nil) {
+        guard let preview = controller ?? media else { return }
         setMediaFullScreen(false)
-        media.stop()
-        switch root.node {
-        case .split(let split):
-            let files = split.first.node
-            split.first.show(nil)
-            root.show(files)
-        case .media:
-            root.show(nil)
-        default:
-            break
-        }
-        media.removeFromParent()
-        self.media = nil
+        preview.stop()
+        _ = detach(preview)
     }
 
     func setMediaFullScreen(_ enabled: Bool) {
-        guard let media else { return }
-        media.setFullScreenAppearance(enabled)
-        if enabled, fullScreenSplit == nil, case .split(let split) = root.node {
-            split.second.show(nil)
-            fullScreenSplit = split
-            root.show(.media(media))
-        } else if !enabled, let split = fullScreenSplit {
+        if enabled {
+            guard fullScreenLayout == nil, let media, let slot = root.slot(for: media), let layout = root.node else { return }
+            media.setFullScreenAppearance(true)
+            if slot !== root {
+                fullScreenLayout = (layout, slot, media)
+                slot.show(nil)
+                root.show(.media(media))
+            }
+        } else if let saved = fullScreenLayout {
             root.show(nil)
-            split.second.show(.media(media))
-            root.show(.split(split))
-            fullScreenSplit = nil
-        }
+            saved.slot.show(.media(saved.media))
+            root.show(saved.node)
+            fullScreenLayout = nil
+            saved.media.setFullScreenAppearance(false)
+        } else { media?.setFullScreenAppearance(false) }
     }
 
     func setActive(_ pane: FilePane) {
-        if panes.contains(where: { $0 === pane }) { activePane = pane }
+        if panes.contains(pane) { activePane = pane; remembered = pane }
     }
 
     func split(_ pane: FilePane, with next: FilePane, vertical: Bool) {
-        guard let slot = root.slot(for: pane) else { return }
+        guard let slot = root.slot(for: pane), let original = slot.node else { return }
         slot.show(nil)
         addChild(next)
-        slot.show(.split(PaneSplit(vertical: vertical, before: .pane(pane), after: .pane(next))))
+        slot.show(.split(PaneSplit(vertical: vertical, before: original, after: .pane(next))))
+    }
+
+    @discardableResult private func detach(_ leaf: NSViewController) -> Node? {
+        guard let slot = root.slot(for: leaf), let node = slot.node else { return nil }
+        if let (parent, sibling) = root.branch(containing: leaf), let survivor = sibling.node {
+            sibling.show(nil)
+            slot.show(nil)
+            parent.show(nil)
+            parent.show(survivor)
+            remembered = survivor.leaves.first
+        } else { root.show(nil); remembered = nil }
+        leaf.removeFromParent()
+        if !panes.contains(activePane), let next = panes.first { activePane = next }
+        return node
     }
 
     func closeActive() -> FilePane? {
-        guard let (parent, sibling) = root.branch(containing: activePane),
-              let survivor = sibling.node, let next = survivor.panes.first else { return nil }
-        let removed = activePane
-        sibling.show(nil)
-        parent.show(nil)
-        parent.show(survivor)
-        removed.removeFromParent()
-        activePane = next
-        return next
+        guard leafCount > 1, detach(activePane) != nil else { return nil }
+        return panes.contains(activePane) ? activePane : nil
     }
 
-    func neighbor(in direction: PaneDirection) -> FilePane? {
-        let choices = panes.filter { $0 !== activePane }
+    func detachToTab() -> PaneWorkspace? {
+        guard leafCount > 1 else { return nil }
+        let context = activePane
+        switch detach(focused) {
+        case .pane(let pane): return PaneWorkspace(first: pane)
+        case .media(let preview): return PaneWorkspace(media: preview, from: context)
+        default: return nil
+        }
+    }
+
+    func merge(_ other: PaneWorkspace, vertical: Bool) {
+        guard other !== self, let incoming = other.root.node, let slot = root.slot(for: focused), let original = slot.node else { return }
+        let selected = other.focused
+        other.root.show(nil)
+        for child in incoming.leaves { child.removeFromParent(); addChild(child) }
+        slot.show(nil)
+        slot.show(.split(PaneSplit(vertical: vertical, before: original, after: incoming)))
+        remembered = selected
+        if let file = selected as? FilePane { activePane = file }
+    }
+
+    func adjacent(in direction: PaneDirection) -> NSViewController? {
+        let origin = focused
+        let choices = leaves.filter { $0 !== origin }
         let frames = choices.map { $0.view.convert($0.view.bounds, to: view) }
-        let origin = activePane.view.convert(activePane.view.bounds, to: view)
-        return direction.neighbor(of: origin, among: frames).map { choices[$0] }
+        return direction.neighbor(of: origin.view.convert(origin.view.bounds, to: view), among: frames).map { choices[$0] }
+    }
+
+    func neighbor(in direction: PaneDirection) -> FilePane? { adjacent(in: direction) as? FilePane }
+
+    func swap(in direction: PaneDirection) {
+        let leaf = focused
+        guard let other = adjacent(in: direction), let a = root.slot(for: leaf), let b = root.slot(for: other),
+              let first = a.node, let second = b.node else { return }
+        a.show(nil); b.show(nil)
+        a.show(second); b.show(first)
+        focus(leaf)
+    }
+
+    func canResize(vertical: Bool) -> Bool { root.divider(for: focused, vertical: vertical) != nil }
+
+    func resize(vertical: Bool, grow: Bool) {
+        guard let (split, inFirst) = root.divider(for: focused, vertical: vertical) else { return }
+        let available = (vertical ? split.bounds.width : split.bounds.height) - split.dividerThickness
+        guard available > 1 else { return }
+        let leading = vertical ? split.first.frame.width : split.first.frame.height
+        let minimum = min(vertical ? 100 : 64, available / 2)
+        let step = max(16, (available * 0.08).rounded())
+        let position = min(available - minimum, max(minimum, leading + (grow == inFirst ? step : -step)))
+        split.setPosition(position, ofDividerAt: 0)
+    }
+
+    func focusNext() {
+        guard let index = leaves.firstIndex(of: focused), !leaves.isEmpty else { return }
+        focus(leaves[(index + 1) % leaves.count])
     }
 
     var nextPane: FilePane? {
-        let choices = panes
-        guard choices.count > 1, let index = choices.firstIndex(where: { $0 === activePane }) else { return nil }
-        return choices[(index + 1) % choices.count]
+        guard panes.count > 1, let index = panes.firstIndex(of: activePane) else { return nil }
+        return panes[(index + 1) % panes.count]
     }
 }
 
@@ -248,11 +314,13 @@ final class PaneWorkspace: NSViewController {
 final class WorkspaceHost: NSViewController {
     private let surface = NSView()
     private let area = NSView()
-    private lazy var paneTop = area.topAnchor.constraint(equalTo: surface.topAnchor)
+    private lazy var paneTop = area.topAnchor.constraint(equalTo: surface.safeAreaLayoutGuide.topAnchor)
+    private lazy var immersiveTop = area.topAnchor.constraint(equalTo: surface.topAnchor)
     private lazy var paneTopBelowTabs = area.topAnchor.constraint(equalTo: strip.bottomAnchor)
     private lazy var paneBottom = area.bottomAnchor.constraint(equalTo: surface.bottomAnchor)
     private lazy var paneBottomAboveProgress = area.bottomAnchor.constraint(equalTo: transferStrip.topAnchor)
-    private let segments = NSSegmentedControl()
+    private let tabRow = NSView()
+    private var tabButtons: [WorkspaceTabButton] = []
     private let strip = TabStripSurface()
     private let tabScroll = NSScrollView()
     private let tabPosition = NSTextField(labelWithString: "")
@@ -279,18 +347,15 @@ final class WorkspaceHost: NSViewController {
     var onCancelTransfer: ((UUID) -> Void)?
 
     override func loadView() {
-        segments.trackingMode = .selectOne
-        segments.segmentStyle = .smallSquare
-        segments.controlSize = .small
-        segments.target = self
-        segments.action = #selector(selectTab)
-        segments.setAccessibilityLabel(tr("タブ", "Tabs"))
+        tabRow.setAccessibilityElement(true)
+        tabRow.setAccessibilityRole(.tabGroup)
+        tabRow.setAccessibilityLabel(tr("タブ", "Tabs"))
         tabScroll.automaticallyAdjustsContentInsets = false
         tabScroll.contentInsets = .init()
         tabScroll.drawsBackground = false
         tabScroll.autohidesScrollers = true
         tabScroll.hasHorizontalScroller = false
-        tabScroll.documentView = segments
+        tabScroll.documentView = tabRow
         tabScroll.scrollerStyle = .overlay
 
         let add = NSButton(image: NSImage(systemSymbolName: "plus", accessibilityDescription: Action.newTab.title) ?? NSImage(),
@@ -315,6 +380,7 @@ final class WorkspaceHost: NSViewController {
             tabScroll.trailingAnchor.constraint(equalTo: add.leadingAnchor, constant: -8),
             add.trailingAnchor.constraint(equalTo: strip.trailingAnchor, constant: -9)
         ])
+        strip.setAccessibilityIdentifier("dimhop.tabs")
         strip.isHidden = true
 
         transferLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -369,7 +435,7 @@ final class WorkspaceHost: NSViewController {
             }
         }
         NSLayoutConstraint.activate([
-            strip.topAnchor.constraint(equalTo: surface.topAnchor),
+            strip.topAnchor.constraint(equalTo: surface.safeAreaLayoutGuide.topAnchor),
             transferStrip.bottomAnchor.constraint(equalTo: surface.bottomAnchor),
             paneTop, paneBottom
         ])
@@ -418,6 +484,12 @@ final class WorkspaceHost: NSViewController {
         workspace.removeFromParent()
     }
 
+    func setImmersive(_ enabled: Bool) {
+        // The full-screen player owns the entire surface, including the auto-hiding title bar area.
+        if enabled { paneTop.isActive = false; immersiveTop.isActive = true }
+        else { immersiveTop.isActive = false; paneTop.isActive = true }
+    }
+
     func updateTabs(titles: [String], selected: Int) {
         _ = view
         let showsTabs = titles.count > 1
@@ -429,24 +501,35 @@ final class WorkspaceHost: NSViewController {
         guard showsTabs else { return }
         let position = "\(selected + 1) / \(titles.count)"
         tabPosition.stringValue = tr("タブ \(position)", "Tab \(position)")
-        let changed = segments.segmentCount != titles.count ||
-            titles.indices.contains { segments.label(forSegment: $0) != titles[$0] }
+        let changed = tabButtons.map(\.title) != titles
         if changed {
-            segments.segmentCount = titles.count
-            for (index, title) in titles.enumerated() {
-                segments.setLabel(title, forSegment: index)
-                segments.setToolTip(title, forSegment: index)
-                segments.setWidth(min(175, max(90, CGFloat(title.count) * 8 + 24)), forSegment: index)
+            for button in tabButtons { button.removeFromSuperview() }
+            var x: CGFloat = 0
+            tabButtons = titles.enumerated().map { index, title in
+                let button = WorkspaceTabButton(title: title, target: self, action: #selector(selectTab(_:)))
+                button.tag = index
+                button.toolTip = title
+                button.setButtonType(.pushOnPushOff)
+                button.isBordered = false
+                button.imagePosition = .noImage
+                button.setAccessibilityRole(.radioButton)
+                button.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+                button.cell?.lineBreakMode = .byTruncatingTail
+                button.wantsLayer = true
+                button.layer?.cornerRadius = 5
+                let width = min(175, max(90, button.intrinsicContentSize.width + 22))
+                button.frame = .init(x: x, y: 2, width: width, height: 21)
+                tabRow.addSubview(button)
+                x += width + 2
+                return button
             }
-            segments.sizeToFit()
-            let width = (0..<segments.segmentCount).reduce(CGFloat.zero) { $0 + segments.width(forSegment: $1) + 1 }
-            segments.setFrameSize(NSSize(width: width + 12, height: max(segments.frame.height, 23)))
+            tabRow.setFrameSize(.init(width: x, height: 25))
         }
-        if segments.selectedSegment != selected || changed {
-            segments.selectedSegment = selected
-            let preceding = (0..<selected).reduce(CGFloat.zero) { $0 + segments.width(forSegment: $1) + 1 }
-            let bounds = NSRect(x: preceding, y: 0, width: segments.width(forSegment: selected), height: 22)
-            segments.scrollToVisible(bounds)
+        guard tabButtons.indices.contains(selected) else { return }
+        let active = tabButtons[selected]
+        if changed || !active.activeTab {
+            for button in tabButtons { button.activeTab = button === active }
+            tabRow.scrollToVisible(active.frame)
         }
     }
 
@@ -509,7 +592,10 @@ final class WorkspaceHost: NSViewController {
         }
     }
 
-    @objc private func selectTab() { onSelect?(segments.selectedSegment) }
+    @objc private func selectTab(_ sender: NSButton) {
+        onSelect?(sender.tag)
+        sender.state = .on
+    }
     @objc private func addTab() { onNewTab?() }
 }
 
@@ -526,6 +612,23 @@ extension NSView {
     }
 }
 
+
+private final class WorkspaceTabButton: NSButton {
+    var activeTab = false {
+        didSet {
+            state = activeTab ? .on : .off
+            contentTintColor = activeTab ? .alternateSelectedControlTextColor : .labelColor
+            setAccessibilitySelected(activeTab)
+            needsDisplay = true
+        }
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        super.updateLayer()
+        layer?.backgroundColor = activeTab ? NSColor.controlAccentColor.cgColor : NSColor.clear.cgColor
+    }
+}
 
 private final class TabStripSurface: NSView {
     override var isOpaque: Bool { true }

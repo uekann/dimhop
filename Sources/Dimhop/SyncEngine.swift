@@ -66,6 +66,7 @@ struct RemoteRelocation: Sendable {
     let destination: String?
     let expected: FileStamp
     var copiedTo: URL?
+    var holdingPath: String?
 }
 
 struct SyncEngine: Sendable {
@@ -113,8 +114,13 @@ struct SyncEngine: Sendable {
     static func ignored(_ path: String) -> Bool {
         path.split(separator: "/").contains {
             $0 == ".DS_Store"
-                || $0.hasPrefix(".dimhop-partial-")
+                || $0.hasPrefix(".dimhop-partial-") || isHoldingName($0)
         }
+    }
+
+    private static func isHoldingName(_ component: Substring) -> Bool {
+        let prefix = DeletionRegister.Entry.prefix
+        return component.hasPrefix(prefix) && UUID(uuidString: String(component.dropFirst(prefix.count))) != nil
     }
 
     private func safeFile(in root: URL, path: String) throws -> URL {
@@ -273,8 +279,11 @@ struct SyncEngine: Sendable {
         let items = try JSONDecoder().decode([RemoteItem].self, from: JSONSerialization.data(withJSONObject: list))
         let parser = ISO8601DateFormatter()
         var files: [String: FileStamp] = [:]
-        for item in items where !Self.ignored(item.Path) {
+        for item in items {
             let path = item.Path
+            // When explicitly copying a held folder, filter the children relative to that folder.
+            let relative = directory.map { path.hasPrefix($0 + "/") ? String(path.dropFirst($0.count + 1)) : path } ?? path
+            guard !Self.ignored(relative) else { continue }
             guard Self.validRelative(path), files.updateValue(try item.stamp(using: parser), forKey: path) == nil else {
                 throw DimhopError("Invalid or duplicate remote path · \(item.Path)")
             }
@@ -515,7 +524,7 @@ struct SyncEngine: Sendable {
         let source = try safeFile(in: root, path: change.source)
         let endpoint = try await endpoint()
         guard let entry = try await remoteEntry(change.source, endpoint), entry.stamp == change.expected else { throw changed(change.source) }
-        let change = RemoteRelocation(source: entry.path, destination: change.destination, expected: entry.stamp, copiedTo: change.copiedTo)
+        let change = RemoteRelocation(source: entry.path, destination: change.destination, expected: entry.stamp, copiedTo: change.copiedTo, holdingPath: change.holdingPath)
         var journal = try SyncJournal.read(at: journalFile, identity: profile.identity(icloud: iCloud))
         if let target = change.destination {
             try await relocateRemoteFile(change, source: source, target: target, root: root, endpoint: endpoint)
@@ -542,7 +551,7 @@ struct SyncEngine: Sendable {
 
     private func relocateRemoteFile(_ change: RemoteRelocation, source: URL, target: String, root: URL,
                                     endpoint: Endpoint) async throws {
-        guard target != change.source, !target.hasPrefix(change.source + "/"), !Self.ignored(target) else {
+        guard target != change.source, !target.hasPrefix(change.source + "/"), (!Self.ignored(target) || target == change.holdingPath) else {
             throw DimhopError(tr("移動先のパスが無効です。", "Invalid destination path."))
         }
         let destination = try safeFile(in: root, path: target)
@@ -803,6 +812,25 @@ struct SyncEngine: Sendable {
         if inventoryChanged { try journal.save(at: journalFile) }
         outcome.conflicts = journal.entries.values.filter(\.conflict).count
         return outcome
+    }
+
+    func heldStamp(_ path: String) async throws -> FileStamp? {
+        try await remoteStamp(path, endpoint())
+    }
+
+    /// Export to an unpublished destination. Preserve locally edited files and fetch missing descendants.
+    func exportHeld(_ path: String, stamp expected: FileStamp, to destination: URL) async throws {
+        let backend = try await endpoint()
+        guard try await remoteStamp(path, backend) == expected else { throw changed(path) }
+        let cache = try safeFile(in: profile.root.canonicalDirectory, path: path)
+        if fm.fileExists(atPath: cache.path) { try fm.copyItem(at: cache, to: destination) }
+        if expected.isDirectory == true {
+            try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+            _ = try await backend.client.job("sync/copy", ["srcFs": backend.file(path), "dstFs": destination.path,
+                "createEmptySrcDirs": true, "_config": ["IgnoreExisting": true]], timeout: nil)
+        } else if !fm.fileExists(atPath: destination.path) {
+            _ = try await download(path, to: destination, from: backend, expectedRemote: expected, expectedLocal: nil)
+        }
     }
 
     func isUploaded(_ path: String) throws -> Bool {

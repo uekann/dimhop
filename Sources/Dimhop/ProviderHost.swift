@@ -52,18 +52,9 @@ final class ProviderHost {
                 }
                 sync.providerRoots = sync.providerRoots.filter { wanted.contains($0.key) }
                 sync.providerIssues = sync.providerIssues.filter { wanted.contains($0.key) }
-                for remote in active {
-                    let domain = NSFileProviderDomain(identifier: .init(rawValue: remote.id), displayName: remote.title)
-                    do {
-                        if !existing.contains(where: { $0.identifier == domain.identifier && $0.displayName == domain.displayName }) {
-                            try await NSFileProviderManager.add(domain)
-                        }
-                        domains[remote.id] = domain
-                        try await makeAvailable(domain)
-                        sync.providerIssues[remote.id] = nil
-                    } catch {
-                        sync.providerIssues[remote.id] = error.localizedDescription
-                        reconnect(remote.id)
+                await withTaskGroup(of: Void.self) { group in
+                    for remote in active {
+                        group.addTask { await self.register(remote, existing: existing) }
                     }
                 }
                 await updateAvailability()
@@ -71,6 +62,24 @@ final class ProviderHost {
             } catch {
                 for remote in active { sync.providerIssues[remote.id] = error.localizedDescription }
             }
+        }
+    }
+
+    private func register(_ remote: Configuration.Remote, existing: [NSFileProviderDomain]) async {
+        let domain = NSFileProviderDomain(identifier: .init(rawValue: remote.id), displayName: remote.title)
+        guard profiles.contains(remote) else { return }
+        do {
+            if !existing.contains(where: { $0.identifier == domain.identifier && $0.displayName == domain.displayName }) {
+                try await NSFileProviderManager.add(domain)
+            }
+            guard profiles.contains(remote) else { return }
+            domains[remote.id] = domain
+            try await makeAvailable(domain)
+            sync.providerIssues[remote.id] = nil
+        } catch {
+            sync.providerIssues[remote.id] = error.localizedDescription
+            sync.logProvider(remote.id, level: "ERROR", "registration · " + error.localizedDescription)
+            reconnect(remote.id)
         }
     }
 
@@ -116,12 +125,20 @@ final class ProviderHost {
         guard profiles.contains(where: { $0.id == id }) else { connection.invalidate(); throw CancellationError() }
         connections[id] = connection
         connection.resume()
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(8))
+            connection.invalidate()
+        }
+        defer { timeout.cancel() }
         do {
             try await withCheckedThrowingContinuation { (wait: CheckedContinuation<Void, Error>) in
                 let remote = connection.remoteObjectProxyWithErrorHandler { wait.resume(throwing: $0) }
                 guard let peer = remote as? ProviderPeer else { wait.resume(throwing: ProviderBridge.Failure.unavailable); return }
-                peer.attach { wait.resume() }
+                peer.attach { ready in
+                    if ready { wait.resume() } else { wait.resume(throwing: ProviderBridge.Failure.unavailable) }
+                }
             }
+            sync.logProvider(id, level: "INFO", "XPC attached")
         } catch { connection.invalidate(); throw error }
     }
 
@@ -138,7 +155,11 @@ final class ProviderHost {
                     sync.providerIssues[id] = nil
                     await updateAvailability()
                     return
-                } catch { sync.providerIssues[id] = error.localizedDescription; delay = min(delay * 2, 60) }
+                } catch {
+                    sync.providerIssues[id] = error.localizedDescription
+                    sync.logProvider(id, level: "ERROR", "XPC reconnect · " + error.localizedDescription)
+                    delay = min(delay * 2, 60)
+                }
             }
         }
     }
@@ -181,6 +202,7 @@ private final class Backend: NSObject, ProviderBackend {
                         }.valueCancellable()
                     }
                     response = try await sync.providerRequest(message, transaction: dir)
+                    if message.operation == .list { sync.logProvider(domain, level: "INFO", "list · " + String(response.entries.count) + " items") }
                     if let output {
                         try await Task.detached {
                             let file = try FileHandle(forReadingFrom: dir.appending(path: "output"))
@@ -191,8 +213,7 @@ private final class Backend: NSObject, ProviderBackend {
                     reply(try JSONEncoder().encode(response))
                 } catch {
                     if !(error is CancellationError) {
-                        RemoteLog(stateDirectory: sync.logsDirectory.deletingLastPathComponent().appending(path: "Sync"),
-                                  profileID: domain).write("ERROR", operation: "file-provider", messages: [error.localizedDescription])
+                        sync.logProvider(domain, level: "ERROR", error.localizedDescription)
                     }
                     let failure = ProviderBridge.Reply(failure: error as? ProviderBridge.Failure ?? .unavailable)
                     reply((try? JSONEncoder().encode(failure)) ?? Data())
