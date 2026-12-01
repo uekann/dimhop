@@ -59,7 +59,7 @@ final class TextPrompt: NSWindowController, NSTextFieldDelegate {
         callback(input)
     }
 
-    @objc private func closeSheet() {
+    @objc func closeSheet() {
         if let window { window.sheetParent?.endSheet(window) }
     }
 }

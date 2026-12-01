@@ -4,7 +4,7 @@ import Darwin
 import Foundation
 
 struct BrowserItem: Identifiable, Equatable, Sendable {
-    enum Storage: Sendable { case localOnly, remoteOnly, available, downloading, uploading }
+    enum Storage: Sendable { case localOnly, remoteOnly, available, downloading, uploading, checking }
     let url: URL
     var directory: Bool
     var size: Int64?
@@ -30,11 +30,12 @@ struct BrowserItem: Identifiable, Equatable, Sendable {
         if let syncStorage { return syncStorage }
         return unavailable ? .remoteOnly : .available
     }
-    var needsDownload: Bool { unavailable || (directory && syncStorage == .remoteOnly) }
+    var needsDownload: Bool { unavailable || (directory && (syncStorage == .remoteOnly || syncStorage == .checking)) }
     var canRemoveLocalCopy: Bool { !directory && !nativeCloud && storage == .available }
 
     var storageLabel: String {
         switch storage {
+        case .checking: return tr("フォルダ内の保存状態を確認中", "Checking folder availability")
         case .localOnly: return tr("この Mac のみ", "On This Mac Only")
         case .remoteOnly: return directory && !unavailable ? tr("未取得の項目があります", "Contains Undownloaded Items") : tr("クラウド上のみ", "Cloud Only")
         case .available: return tr("同期先とこの Mac にあります", "Available Locally and Remotely")
@@ -143,6 +144,22 @@ final class BrowserModel: ObservableObject {
 
     private var settings = Configuration()
     private weak var sync: SyncCoordinator?
+    private var prefetch: Task<Void, Never>?
+    private var thumbnailItems: [BrowserItem] = []
+    var showsThumbnails = true { didSet { if oldValue != showsThumbnails { prefetchThumbnails(items) } } }
+    func thumbnail(_ item: BrowserItem) async -> NSImage? { await sync?.thumbnail(for: item) }
+    private func prefetchThumbnails(_ items: [BrowserItem]) {
+        let next = showsThumbnails ? items.filter { !$0.directory && $0.remoteOnly && [.image, .video].contains(MediaSelection.Kind($0.url)) } : []
+        guard next != thumbnailItems else { return }
+        thumbnailItems = next
+        prefetch?.cancel()
+        prefetch = Task { [weak sync] in
+            for item in next {
+                if Task.isCancelled { return }
+                _ = await sync?.thumbnail(for: item)
+            }
+        }
+    }
     private var scan: Task<Void, Never>?
     private var watch: DispatchSourceFileSystemObject?
     private var debounce: Task<Void, Never>?
@@ -156,10 +173,40 @@ final class BrowserModel: ObservableObject {
         let directory: Bool
         let remoteOnly: Bool
         let iCloudOnly: Bool
+        let nativeCloud: Bool
     }
     private static let remoteClipboard = NSPasteboard.PasteboardType("app.dimhop.remote-items")
+    private static let mirrorClipboard = NSPasteboard.PasteboardType("app.dimhop.mirror-url")
+
+    private final class CutSelection {
+        var files: [BrowserItem]
+        let board: NSPasteboard.Name
+        let generation: Int
+        var moving = false
+        var copied: [URL: URL] = [:]
+        init(_ files: [BrowserItem], board: NSPasteboard) {
+            self.files = files
+            self.board = board.name
+            generation = board.changeCount
+        }
+        func matches(_ pasteboard: NSPasteboard) -> Bool { board == pasteboard.name && generation == pasteboard.changeCount }
+    }
+    private static var cutSelections: [NSPasteboard.Name: CutSelection] = [:]
+
+    func cut(_ files: [BrowserItem], to board: NSPasteboard = .general) {
+        guard !files.isEmpty else { return }
+        copy(files, to: board)
+        Self.cutSelections[board.name] = CutSelection(files, board: board)
+        NotificationCenter.default.post(name: .dimhopCutChanged, object: nil)
+    }
+
+    static func isCut(_ file: URL) -> Bool {
+        guard let selection = cutSelections[NSPasteboard.general.name], selection.matches(.general) else { return false }
+        return selection.files.contains { $0.url == file }
+    }
 
     var directory: URL { navigation?.directory ?? .dimhopHome }
+    var visibleDirectory: URL { sync?.visibleURL(directory) ?? directory }
     var query: String { navigation?.search ?? "" }
     var canGoBack: Bool { (navigation?.index ?? 0) > 0 }
     var canGoForward: Bool { navigation.map { $0.index + 1 < $0.history.count } ?? false }
@@ -177,6 +224,7 @@ final class BrowserModel: ObservableObject {
     deinit {
         let owner = cloudObserver
         Task { @MainActor [weak sync] in sync?.iCloud.observe([], in: owner) }
+        prefetch?.cancel()
         scan?.cancel()
         watch?.cancel()
         debounce?.cancel()
@@ -192,7 +240,7 @@ final class BrowserModel: ObservableObject {
         self.sync = sync
         if navigation == nil {
             showHidden = config.general?.show_hidden ?? false
-            let start = initialDirectory ?? URL.local(config.general?.start_directory ?? "~")
+            let start = sync.backingURL(initialDirectory ?? URL.local(config.general?.start_directory ?? "~"))
             let directory = Self.isDirectory(start) || virtualDirectory(start) ? start : .dimhopHome
             navigation = BrowserNavigation(directory.standardizedFileURL)
             locationChanged()
@@ -207,7 +255,7 @@ final class BrowserModel: ObservableObject {
     func visit(_ url: URL, selecting item: URL? = nil) {
         jump?.cancel()
         leaveVisual()
-        let destination = url.standardizedFileURL
+        let destination = sync?.backingURL(url.standardizedFileURL) ?? url.standardizedFileURL
         guard Self.isDirectory(destination) || virtualDirectory(destination) else {
             error = tr("フォルダを開けません", "Could not open folder") + " · " + destination.path
             return
@@ -306,6 +354,7 @@ final class BrowserModel: ObservableObject {
     }
 
     func refresh() {
+        if items.contains(where: \.nativeCloud) { sync?.iCloud.invalidateFolders() }
         browseRemote(force: true)
         reload()
     }
@@ -401,41 +450,60 @@ final class BrowserModel: ObservableObject {
     }
 
     func localURLsForPreview(_ items: [BrowserItem]) async throws -> [URL] {
-        try await withLocalURLs(for: items) { files, _ in files }
+        try await withLocalURLs(for: items, priority: .preview) { files, _ in files }
     }
 
     private func withLocalURLs<T>(for items: [BrowserItem], title: String? = nil, copyCount: Int = 0,
+                                  priority: DownloadPriority = .normal,
                                   use: @escaping @MainActor ([URL], DownloadOperation?) async throws -> T) async throws -> T {
+        let items = if items.contains(where: \.nativeCloud) {
+            await Task.detached(priority: .userInitiated) {
+                items.map { item in
+                    var item = item
+                    if item.nativeCloud && !item.directory && !item.iCloudOnly {
+                        item.iCloudOnly = ICloudTransfers.requiresMaterialization(item.url)
+                    }
+                    return item
+                }
+            }.value
+        } else { items }
+        try Task.checkCancellation()
         let needed = items.filter(\.needsDownload)
         guard let first = needed.first else { return try await use(items.map(\.url), nil) }
         guard let sync else { throw DimhopError(tr("同期先に接続できません", "Remote storage unavailable")) }
-        let label = title ?? (needed.count == 1 ? tr("ダウンロード \(first.name)", "Downloading \(first.name)") :
+        let label = title ?? (needed.count == 1 && first.iCloudOnly ? ICloudTransfers.Direction.download.title(for: first.url) :
+            needed.count == 1 ? tr("ダウンロード \(first.name)", "Downloading \(first.name)") :
             tr("\(needed.count) 項目をダウンロード", "Downloading \(needed.count) items"))
-        return try await sync.withDownload(title: label, count: needed.count + copyCount) { [self] operation in
-            let urls = try await localURLs(for: items, sync: sync, operation: operation)
+        return try await sync.withDownload(title: label, count: needed.count + copyCount, priority: priority) { [self] operation in
+            let urls = try await localURLs(for: items, sync: sync, operation: operation, priority: priority)
             try Task.checkCancellation()
             return try await use(urls, operation)
         }
     }
 
-    private func resolve(_ item: BrowserItem, sync: SyncCoordinator, operation: DownloadOperation) async throws -> URL {
+    private func resolve(_ item: BrowserItem, sync: SyncCoordinator, operation: DownloadOperation,
+                         priority: DownloadPriority) async throws -> URL {
         try Task.checkCancellation()
         guard item.needsDownload else { return item.url }
+        if item.directory && item.nativeCloud { return try await sync.iCloud.downloadFolder(item.url, operation: operation) }
         if item.directory && !item.iCloudOnly {
             return try await sync.materializeFolder(item.url, operation: operation)
         }
         let url: URL
         if item.iCloudOnly { url = try await sync.iCloud.download(item.url, operation: operation) }
-        else { url = try await sync.materialize(item.url) }
+        else { url = try await sync.materialize(item.url, priority: priority) }
         operation.finishFile()
         return url
     }
 
-    private func localURLs(for items: [BrowserItem], sync: SyncCoordinator, operation: DownloadOperation) async throws -> [URL] {
+    private func localURLs(for items: [BrowserItem], sync: SyncCoordinator, operation: DownloadOperation,
+                           priority: DownloadPriority = .normal) async throws -> [URL] {
         try await withThrowingTaskGroup(of: (Int, URL).self) { group in
             var remaining = items.enumerated().makeIterator()
             func add(_ entry: (offset: Int, element: BrowserItem)) {
-                group.addTask { [self] in (entry.offset, try await resolve(entry.element, sync: sync, operation: operation)) }
+                group.addTask { [self] in
+                    (entry.offset, try await resolve(entry.element, sync: sync, operation: operation, priority: priority))
+                }
             }
             for _ in 0..<4 { if let next = remaining.next() { add(next) } }
             var urls: [(Int, URL)] = []
@@ -587,7 +655,7 @@ final class BrowserModel: ObservableObject {
     }
 
     func copyPaths(_ files: [BrowserItem]) {
-        let paths = files.isEmpty ? [directory.path] : files.map { $0.url.path }
+        let paths = files.isEmpty ? [visibleDirectory.path] : files.map { (sync?.visibleURL($0.url) ?? $0.url).path }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(paths.joined(separator: "\n"), forType: .string)
     }
@@ -626,6 +694,7 @@ final class BrowserModel: ObservableObject {
                             try Self.copyOrMove([file], to: choice.folder, move: true) {}
                         }.value
                         selected.formUnion(moved)
+                        sync.prioritizeUploads(moved.map(URL.local), force: false)
                     })
                 }
                 try await sync.relocate(files, to: destinations, title: title, remaining: remaining)
@@ -642,15 +711,20 @@ final class BrowserModel: ObservableObject {
 
     func copy(_ files: [BrowserItem], to board: NSPasteboard = .general) {
         guard !files.isEmpty else { return }
+        if Self.cutSelections.removeValue(forKey: board.name) != nil {
+            NotificationCenter.default.post(name: .dimhopCutChanged, object: nil)
+        }
         board.clearContents()
         let objects: [NSPasteboardItem] = files.map { file in
             let item = NSPasteboardItem()
+            let visible = sync?.remotePath(file.url) == true ? sync?.visibleURL(file.url) : nil
             if file.needsDownload {
-                let deferred = ClipboardItem(url: file.url, directory: file.directory, remoteOnly: file.remoteOnly, iCloudOnly: file.iCloudOnly)
+                let deferred = ClipboardItem(url: file.url, directory: file.directory, remoteOnly: file.remoteOnly, iCloudOnly: file.iCloudOnly, nativeCloud: file.nativeCloud)
                 if let data = try? JSONEncoder().encode(deferred) { item.setData(data, forType: Self.remoteClipboard) }
-            } else {
-                item.setString(file.url.absoluteString, forType: .fileURL)
+            } else if visible != nil {
+                item.setString(file.url.absoluteString, forType: Self.mirrorClipboard)
             }
+            if let url = visible ?? (file.needsDownload ? nil : file.url) { item.setString(url.absoluteString, forType: .fileURL) }
             return item
         }
         board.writeObjects(objects)
@@ -664,7 +738,20 @@ final class BrowserModel: ObservableObject {
 
     func paste(move: Bool = false, from board: NSPasteboard = .general) {
         let folder = directory
-        let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        if let register = Self.cutSelections[board.name], register.matches(board) {
+            moveCut(register, to: folder, from: board)
+            return
+        }
+        let urls = (board.pasteboardItems ?? []).compactMap { entry -> URL? in
+            guard entry.data(forType: Self.remoteClipboard) == nil, let raw = entry.string(forType: .fileURL),
+                  let url = URL(string: raw), url.isFileURL else { return nil }
+            if let rawMirror = entry.string(forType: Self.mirrorClipboard), let mirror = URL(string: rawMirror),
+               mirror.isFileURL, remoteProfile(for: mirror) != nil, sync?.visibleURL(mirror)?.standardizedFileURL == url.standardizedFileURL {
+                return mirror
+            }
+            // External File Provider URLs can be dataless. Read their visible URLs so macOS can materialize them.
+            return url
+        }
         let requested = (board.pasteboardItems ?? []).compactMap { item in
             item.data(forType: Self.remoteClipboard).flatMap { try? JSONDecoder().decode(ClipboardItem.self, from: $0) }
         }.filter { $0.url.isFileURL }
@@ -679,15 +766,18 @@ final class BrowserModel: ObservableObject {
             receive(urls + requested.map(\.url), at: folder, move: true)
             return
         }
-        let items = requested.map { item in
-            BrowserItem(url: item.url, directory: item.directory, remoteOnly: item.remoteOnly, iCloudOnly: item.iCloudOnly,
-                        managed: true, syncStorage: .remoteOnly)
+        let items = requested.compactMap { item -> BrowserItem? in
+            let ownCloud = item.url.canonicalDirectory.relativePath(in: settings.iCloud.canonicalDirectory) != nil &&
+                item.url.canonicalDirectory.relativePath(in: URL.fileProviderStorage.canonicalDirectory) == nil
+            guard remoteProfile(for: item.url) != nil || ownCloud else { return nil }
+            return BrowserItem(url: item.url, directory: item.directory, remoteOnly: item.remoteOnly, iCloudOnly: ownCloud && item.iCloudOnly,
+                        nativeCloud: ownCloud && item.nativeCloud, managed: true, syncStorage: .remoteOnly)
         }
         let previous = fileOperation
         fileOperation = Task { [weak self] in
             await previous?.value
             guard let self else { return }
-            defer { reload(); sync?.requestSync() }
+            defer { reload() }
             do {
                 try await withLocalURLs(for: items, title: tr("ダウンロードしてコピー", "Downloading and Copying"),
                                         copyCount: urls.count + items.count) { resolved, operation in
@@ -697,11 +787,97 @@ final class BrowserModel: ObservableObject {
                             Task { @MainActor in operation?.finishFile() }
                         }
                     }.valueCancellable()
+                    self.sync?.prioritizeUploads(selected.map(URL.local), force: false)
                     if self.directory == folder { self.selection = selected }
                 }
             }
             catch is CancellationError { return }
             catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func moveCut(_ register: CutSelection, to folder: URL, from board: NSPasteboard) {
+        guard !register.moving, let sync else { return }
+        register.moving = true
+        let previous = fileOperation
+        fileOperation = Task {
+            await previous?.value
+            defer {
+                register.moving = false
+                if register.files.isEmpty, register.matches(board) {
+                    board.clearContents()
+                    Self.cutSelections[board.name] = nil
+                }
+                NotificationCenter.default.post(name: .dimhopCutChanged, object: nil)
+                reload()
+            }
+            do {
+                try await sync.withDownload(title: tr("移動中", "Moving"), count: register.files.count) { operation in
+                    var selected = Set<String>()
+                    for item in register.files {
+                        try Task.checkCancellation()
+                        let target = folder.appending(path: item.name)
+                        if target.standardizedFileURL.path != item.url.standardizedFileURL.path {
+                            guard folder.canonicalDirectory.relativePath(in: item.url.canonicalDirectory) == nil else {
+                                throw DimhopError(tr("フォルダを自分の中に移動できません。", "Cannot move a folder into itself."))
+                            }
+                            let onServer = sync.remotePath(item.url)
+                            if onServer, self.remoteProfile(for: item.url)?.id == self.remoteProfile(for: folder)?.id {
+                                try await sync.relocate([item.url], to: [target], title: Action.moveHere.title, showsProgress: false)
+                            } else {
+                                if item.needsDownload { operation.addFiles(1) }
+                                let local = try await self.resolve(item, sync: sync, operation: operation, priority: .normal)
+                                if register.copied[item.url] == target {
+                                    let matches = await Task.detached {
+                                        FileManager.default.contentsEqual(atPath: local.path, andPath: target.path)
+                                    }.value
+                                    guard matches else { throw CocoaError(.fileWriteFileExists) }
+                                } else {
+                                    if self.remoteProfile(for: target) != nil, sync.remotePath(target) { throw CocoaError(.fileWriteFileExists) }
+                                    _ = try await Task.detached(priority: .userInitiated) {
+                                        try Self.copyOrMove([local], to: folder, move: !onServer) {}
+                                    }.valueCancellable()
+                                    if onServer { register.copied[item.url] = target }
+                                }
+                                if onServer {
+                                    try await sync.confirmDestination(target)
+                                    try await sync.relocate([item.url], to: [nil], title: Action.moveHere.title,
+                                                            showsProgress: false, copies: [item.url: target])
+                                    register.copied[item.url] = nil
+                                } else {
+                                    sync.prioritizeUploads([target], force: false)
+                                }
+                            }
+                            selected.insert(target.path)
+                        }
+                        register.files.removeAll { $0.id == item.id }
+                        operation.finishFile()
+                    }
+                    if self.directory == folder { self.selection = selected }
+                }
+            } catch is CancellationError {} catch { self.error = error.localizedDescription }
+        }
+    }
+
+    func extract(_ files: [BrowserItem]) {
+        guard !files.isEmpty, files.allSatisfy({ !$0.directory && Archive.supports($0.url) }) else { return }
+        let folder = directory
+        let previous = fileOperation
+        fileOperation = Task {
+            await previous?.value
+            defer { reload() }
+            do {
+                try await withLocalURLs(for: files, title: Action.extract.title, copyCount: files.count) { urls, operation in
+                    var extracted = Set<String>()
+                    for file in urls {
+                        let target = try await Archive.extract(file, in: folder)
+                        self.sync?.prioritizeUploads([target], force: false)
+                        extracted.insert(target.path)
+                        operation?.finishFile()
+                    }
+                    if self.directory == folder { self.selection = extracted }
+                }
+            } catch is CancellationError {} catch { self.error = error.localizedDescription }
         }
     }
 
@@ -794,15 +970,13 @@ final class BrowserModel: ObservableObject {
                 }
             }
             switch result {
-            case .success(let selected) where directory == start:
-                selection = selected
-            case .success:
-                break
+            case .success(let selected):
+                sync?.prioritizeUploads(selected.map(URL.local), force: false)
+                if directory == start { selection = selected }
             case .failure(let error):
                 self.error = error.localizedDescription
             }
             reload()
-            sync?.requestSync()
         }
     }
 
@@ -837,7 +1011,23 @@ final class BrowserModel: ObservableObject {
         let hidden = showHidden
         let sort = self.sort
         let key = DirectoryListingCache.Key(directory: active.directory, query: active.search, hidden: hidden)
-        let snapshot = sync?.directoryCache.items(for: key)
+        var snapshot = sync?.directoryCache.items(for: key)
+        if clear, snapshot == nil, let profile, sync?.hasListing(for: active.directory, in: profile) == true,
+           let path = active.directory.relativePath(in: profile.root) {
+            let prefix = path.isEmpty ? "" : path + "/"
+            snapshot = inventory.compactMap { key, stamp -> BrowserItem? in
+                guard key.hasPrefix(prefix) else { return nil }
+                let name = String(key.dropFirst(prefix.count))
+                guard !name.isEmpty, !name.contains("/"), (hidden || !name.hasPrefix(".")),
+                      active.search.isEmpty || name.localizedStandardContains(active.search) else { return nil }
+                let url = active.directory.appending(path: name)
+                let resident = FileManager.default.fileExists(atPath: url.path)
+                let folder = stamp.isDirectory == true
+                return BrowserItem(url: url, directory: folder, size: folder ? nil : stamp.size,
+                                   modified: folder ? nil : stamp.date, remoteOnly: !resident, managed: true,
+                                   syncStorage: !resident ? .remoteOnly : (folder ? .checking : .available))
+            }
+        }
         let iCloud = settings.iCloud
         if clear {
             items = snapshot?.sorted(by: sort.precedes).map(applyTransferState) ?? []
@@ -858,6 +1048,7 @@ final class BrowserModel: ObservableObject {
                 try Task.checkCancellation()
                 guard let self else { return }
                 self.items = items.map(self.applyTransferState)
+                self.prefetchThumbnails(items)
                 self.observeICloudItems()
                 self.loading = false
                 let known = profile.map { self.sync?.hasListing(for: active.directory, in: $0) == true } ?? true
@@ -892,6 +1083,9 @@ final class BrowserModel: ObservableObject {
     private func applyTransferState(_ item: BrowserItem) -> BrowserItem {
         var item = item
         if item.nativeCloud {
+            if item.directory && !item.iCloudOnly {
+                item.syncStorage = sync?.iCloud.folderStorage[item.url] ?? .checking
+            }
             let direction = sync?.iCloud.directions[item.url]
             item.downloading = direction == .download
             item.uploading = direction == .upload
@@ -903,7 +1097,8 @@ final class BrowserModel: ObservableObject {
     }
 
     private func observeICloudItems() {
-        sync?.iCloud.observe(Set(items.filter(\.nativeCloud).map(\.url)), in: cloudObserver)
+        let native = items.filter(\.nativeCloud)
+        sync?.iCloud.observe(Set(native.map(\.url)), folders: Set(native.filter { $0.directory && !$0.iCloudOnly }.map(\.url)), in: cloudObserver)
     }
 
     func ancestorRead(_ directory: URL) -> Task<[BrowserItem], Error> {
@@ -927,30 +1122,34 @@ final class BrowserModel: ObservableObject {
     nonisolated static func list(_ directory: URL, search: String, hidden: Bool, order: Column, ascending: Bool,
                                  mirror: URL?, inventory: [String: FileStamp], knownTrees: Set<String> = [], iCloud: URL? = nil) throws -> [BrowserItem] {
         let fm = FileManager.default
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey, .fileSizeKey,
-                                         .contentModificationDateKey, .addedToDirectoryDateKey, .creationDateKey, .localizedTypeDescriptionKey,
-                                         .ubiquitousItemDownloadingStatusKey, .ubiquitousItemIsUploadedKey, .isUbiquitousItemKey]
+        var keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey, .fileSizeKey,
+                                         .contentModificationDateKey, .addedToDirectoryDateKey, .creationDateKey, .localizedTypeDescriptionKey]
+        let cloudRoot = iCloud?.canonicalDirectory
+        let path = directory.canonicalDirectory
+        let readsICloud = mirror == nil && path.relativePath(in: URL.fileProviderStorage.canonicalDirectory) == nil &&
+            cloudRoot.map { path.relativePath(in: $0) != nil } == true
+        if readsICloud { keys.formUnion([.ubiquitousItemDownloadingStatusKey, .ubiquitousItemIsUploadedKey]) }
         let options: FileManager.DirectoryEnumerationOptions = hidden ? [] : [.skipsHiddenFiles]
         var found: [String: BrowserItem] = [:]
         func matches(_ name: String) -> Bool {
             search.isEmpty || name.localizedStandardContains(search)
         }
         if isDirectory(directory) {
-            for url in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys), options: options) {
+            for url in try fm.contentsOfDirectory(at: path, includingPropertiesForKeys: Array(keys), options: options) {
                 try Task.checkCancellation()
                 let name = url.lastPathComponent
                 guard !SyncEngine.ignored(name) || name == ".DS_Store",
                       (hidden || !name.hasPrefix(".")), matches(name) else { continue }
                 let values = try? url.resourceValues(forKeys: keys)
                 let folder = values?.isPackage != true && (values?.isSymbolicLink == true ? isDirectory(url) : values?.isDirectory == true)
-                let inICloud = mirror == nil && (values?.isUbiquitousItem == true || iCloud.flatMap { url.relativePath(in: $0) } != nil)
+                let inICloud = readsICloud && values?.isSymbolicLink != true
                 let notDownloaded = inICloud && (values?.ubiquitousItemDownloadingStatus == .notDownloaded || ICloudTransfers.isDataless(url))
                 let localOnly = mirror != nil || (inICloud && !notDownloaded && values?.ubiquitousItemIsUploaded == false)
                 found[name] = BrowserItem(url: directory.appending(path: name), directory: folder, size: values?.fileSize.map(Int64.init),
                     modified: values?.contentModificationDate, kind: values?.localizedTypeDescription,
                     added: values?.addedToDirectoryDate, created: values?.creationDate,
                     iCloudOnly: notDownloaded, nativeCloud: inICloud, managed: mirror != nil || inICloud,
-                    syncStorage: localOnly ? .localOnly : nil)
+                    syncStorage: inICloud && folder && !notDownloaded ? .checking : (localOnly ? .localOnly : nil))
             }
         } else if mirror == nil {
             throw DimhopError(tr("フォルダが見つかりません", "Folder not found") + " · " + directory.path)
@@ -992,3 +1191,5 @@ final class BrowserModel: ObservableObject {
         return found.values.sorted(by: BrowserSort(column: order, ascending: ascending).precedes)
     }
 }
+
+extension Notification.Name { static let dimhopCutChanged = Self("app.dimhop.cut.changed") }

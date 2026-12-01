@@ -2,22 +2,21 @@ import AppKit
 
 @MainActor
 final class TransferHoverView: NSView {
-    var hoverChanged: ((Bool) -> Void)?
-    var tracksInactiveWindow = false
+    var hoverChanged: ((Bool, NSEvent) -> Void)?
     private var area: NSTrackingArea?
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let area { removeTrackingArea(area) }
-        let activation: NSTrackingArea.Options = tracksInactiveWindow ? .activeAlways : .activeInKeyWindow
-        let tracking = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, activation, .inVisibleRect],
+        guard area == nil else { return }
+        let tracking = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
                                      owner: self, userInfo: nil)
         addTrackingArea(tracking)
         area = tracking
     }
 
-    override func mouseEntered(with event: NSEvent) { hoverChanged?(true) }
-    override func mouseExited(with event: NSEvent) { hoverChanged?(false) }
+    override func mouseEntered(with event: NSEvent) { hoverChanged?(true, event) }
+    override func mouseExited(with event: NSEvent) { hoverChanged?(false, event) }
+    override func mouseMoved(with event: NSEvent) { hoverChanged?(true, event) }
 }
 
 @MainActor
@@ -26,13 +25,12 @@ final class TransferListController: NSViewController {
     private let scroll = NSScrollView()
     private var views: [UUID: TransferRow] = [:]
     private var order: [UUID] = []
-    var hoverChanged: ((Bool) -> Void)?
+    var hoverChanged: ((Bool, NSEvent) -> Void)?
     var cancelTransfer: ((UUID) -> Void)?
 
     override func loadView() {
         let surface = TransferHoverView()
-        surface.tracksInactiveWindow = true
-        surface.hoverChanged = { [weak self] inside in self?.hoverChanged?(inside) }
+        surface.hoverChanged = { [weak self] inside, event in self?.hoverChanged?(inside, event) }
         rows.orientation = .vertical
         rows.alignment = .leading
         rows.spacing = 12
@@ -62,16 +60,27 @@ final class TransferListController: NSViewController {
             views = views.filter { visible.contains($0.key) }
             for row in rows.arrangedSubviews { row.removeFromSuperview() }
             for id in ids {
-                let row = views[id] ?? TransferRow { [weak self] in self?.cancelTransfer?(id) }
-                views[id] = row
+                let existing = views[id]
+                let row = existing ?? TransferRow { [weak self] in self?.cancelTransfer?(id) }
                 rows.addArrangedSubview(row)
+                // Removing the row also removes its constraints to the stack.
                 row.widthAnchor.constraint(equalTo: rows.widthAnchor, constant: -28).isActive = true
+                views[id] = row
             }
         }
         for operation in operations { views[operation.id]?.update(operation) }
-        let height = CGFloat(operations.count * 42 + 14)
-        scroll.documentView?.frame.size = NSSize(width: 320, height: height)
-        preferredContentSize = NSSize(width: 320, height: min(height, 275))
+        let height = CGFloat(operations.count * 45 + 12)
+        let canvasSize = NSSize(width: max(1, view.bounds.width), height: height)
+        if scroll.documentView?.frame.size != canvasSize { scroll.documentView?.frame.size = canvasSize }
+        let popoverSize = NSSize(width: 320, height: min(height, 275))
+        if preferredContentSize != popoverSize { preferredContentSize = popoverSize }
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        if let document = scroll.documentView, document.frame.width != scroll.contentSize.width {
+            document.frame.size.width = scroll.contentSize.width
+        }
     }
 
     private final class FlippedView: NSView {
@@ -86,7 +95,7 @@ final class TransferCancelButton: NSButton {
     init(action: @escaping () -> Void) {
         invoke = action
         super.init(frame: .zero)
-        let title = tr("ダウンロードを停止", "Cancel Download")
+        let title = tr("転送を停止", "Stop Transfer")
         image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: title)
         setAccessibilityLabel(title)
         toolTip = title

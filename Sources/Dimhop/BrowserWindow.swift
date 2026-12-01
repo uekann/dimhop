@@ -10,17 +10,20 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         (.newTab, "plus.rectangle.on.rectangle"), (.newWindow, "macwindow.badge.plus"),
         (.newFolder, "folder.badge.plus"), (.newFile, "doc.badge.plus"),
         (.splitRight, "rectangle.split.2x1"), (.splitDown, "rectangle.split.1x2"), (.closePane, "rectangle.split.2x1.slash"),
-        (.viewList, "list.bullet"), (.viewColumns, "rectangle.split.3x1"), (.toggleHidden, "eye"),
+        (.toggleFileIcons, "photo.on.rectangle"), (.togglePathBar, "point.topleft.down.curvedto.point.bottomright.up"),
+        (.toggleStatusBar, "rectangle.bottomthird.inset.filled"), (.viewList, "list.bullet"), (.viewColumns, "rectangle.split.3x1"), (.toggleHidden, "eye"),
         (.preview, "eye.circle"), (.info, "info.circle"), (.refresh, "arrow.clockwise"),
         (.copyPath, "link"), (.download, "arrow.down.circle"), (.uploadNow, "arrow.up.circle")
     ]
 
+    private static let toggleTools: Set<Action> = [.viewList, .viewColumns, .toggleHidden, .toggleFileIcons, .togglePathBar, .toggleStatusBar]
     private unowned let application: DimhopApplication
     private let container = NSSplitViewController()
     private let workspace = WorkspaceHost()
     private var tabs: [PaneWorkspace] = []
     private var tabIndex = 0
-    private var savedSidebarCollapse: Bool?
+    private var fullScreenChrome: (sidebarCollapsed: Bool, toolbar: NSToolbar?)?
+    private var isNativeFullScreen = false
     private let sidebar = SidebarController()
     private let sidebarItem: NSSplitViewItem
     private let searchItem = NSSearchToolbarItem(itemIdentifier: searchID)
@@ -29,6 +32,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     private var deleteAlert: NSAlert?
     private var deleteSelected = false
     private var input: TextPrompt?
+    private weak var searchPrompt: TextPrompt?
     private var chooser: OpenWithController?
     private var panePicker: PanePicker?
     private var previewPanel: NSPanel?
@@ -37,6 +41,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     private var infoPanel: NSPanel?
     private var pendingKey: (key: String, timestamp: TimeInterval)?
     private var shownError: String?
+    private let fileOpening = FileOpeningPreferences()
     private(set) var pathBarVisible = true
     private(set) var statusBarVisible = true
 
@@ -56,15 +61,19 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         super.init(window: browser)
         browser.minSize = NSSize(width: 560, height: 345)
         browser.delegate = self
+        browser.acceptsMouseMovedEvents = true
         browser.isReleasedWhenClosed = false
         browser.tabbingMode = .disallowed
         browser.collectionBehavior.insert(.fullScreenPrimary)
+        browser.titlebarAppearsTransparent = false
         browser.toolbarStyle = .unifiedCompact
         browser.title = "dimhop"
         browser.titleVisibility = .hidden
-        browser.setFrameAutosaveName("DimhopBrowser")
+        browser.setFrameAutosaveName("dimhopBrowser")
 
-        sidebarItem.minimumThickness = 148
+        sidebarItem.minimumThickness = 178
+        sidebarItem.preferredThicknessFraction = 0.23
+        sidebarItem.automaticMaximumThickness = 300
         sidebarItem.maximumThickness = 335
         sidebarItem.isCollapsed = application.configuration.value.sidebar?.visible == false
         sidebarItem.canCollapse = true
@@ -74,7 +83,20 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         container.addSplitViewItem(main)
         container.splitView.isVertical = true
         container.splitView.dividerStyle = .thin
-        browser.contentViewController = container
+        let frame = NSViewController()
+        frame.view = NSView()
+        frame.addChild(container)
+        browser.contentViewController = frame
+        let split = container.view
+        split.translatesAutoresizingMaskIntoConstraints = false
+        frame.view.addSubview(split)
+        let guide = browser.contentLayoutGuide as! NSLayoutGuide
+        NSLayoutConstraint.activate([
+            split.topAnchor.constraint(equalTo: guide.topAnchor),
+            split.leadingAnchor.constraint(equalTo: frame.view.leadingAnchor),
+            split.trailingAnchor.constraint(equalTo: frame.view.trailingAnchor),
+            split.bottomAnchor.constraint(equalTo: frame.view.bottomAnchor)
+        ])
 
         sidebar.onVisit = { [weak self] url in self?.visit(url) }
         sidebar.onDrop = { [weak self] urls, destination in self?.model.receive(urls, at: destination) }
@@ -86,7 +108,8 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         updateConfiguration(application.configuration.value, previous: nil)
         setupToolbar(browser)
         browser.initialFirstResponder = activePane.table
-        container.splitView.setPosition(178, ofDividerAt: 0)
+        sidebarItem.minimumThickness = sidebar.initialWidth
+        browser.minSize.width = max(browser.minSize.width, sidebar.initialWidth + main.minimumThickness + 1)
         updateChrome()
     }
 
@@ -108,6 +131,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         searchItem.searchField.action = #selector(submitSearch)
         searchItem.searchField.setAccessibilityLabel(searchItem.toolTip ?? searchItem.label)
         window.toolbar = toolbar
+        toolbar.isVisible = true
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -162,6 +186,15 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             item.toolTip = action.title
             item.target = self
             item.action = #selector(performToolbarAction(_:))
+            if Self.toggleTools.contains(action) {
+                let button = NSButton(image: item.image ?? NSImage(), target: self, action: #selector(toggleTool(_:)))
+                button.bezelStyle = .texturedRounded
+                button.setButtonType(.pushOnPushOff)
+                button.identifier = .init(action.rawValue)
+                button.setAccessibilityLabel(action.title)
+                item.view = button
+                updateTool(item, action)
+            }
         } else {
             return nil
         }
@@ -177,8 +210,25 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         if let action = Action(rawValue: sender.itemIdentifier.rawValue), canPerform(action) { perform(action) }
     }
 
+    @objc private func toggleTool(_ sender: NSButton) {
+        guard let raw = sender.identifier?.rawValue, let action = Action(rawValue: raw), canPerform(action) else { return }
+        perform(action)
+    }
+
+    private func updateTool(_ item: NSToolbarItem, _ action: Action) {
+        guard !tabs.isEmpty, let button = item.view as? NSButton else { return }
+        button.state = state(for: action)
+        let on = button.state == .on
+        button.contentTintColor = on ? .controlAccentColor : nil
+        button.toolTip = action.title + (on ? tr("（オン）", " (On)") : tr("（オフ）", " (Off)"))
+        button.setAccessibilityValue(on ? 1 : 0)
+        button.isEnabled = canPerform(action)
+    }
+
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
-        Action(rawValue: item.itemIdentifier.rawValue).map(canPerform) ?? true
+        guard let action = Action(rawValue: item.itemIdentifier.rawValue) else { return true }
+        updateTool(item, action)
+        return canPerform(action)
     }
 
     private func makePane(at directory: URL?) -> FilePane {
@@ -220,29 +270,31 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
 
     private func showTab(_ index: Int) {
         guard tabs.indices.contains(index) else { return }
+        if fullScreenChrome != nil { setMediaFullScreen(false) }
         if index != tabIndex { currentTab.media?.pause() }
         pendingKey = nil
         tabIndex = index
         workspace.show(currentTab)
-        if currentTab.displaysOnlyMedia {
-            if savedSidebarCollapse == nil { savedSidebarCollapse = sidebarItem.isCollapsed }
-            sidebarItem.isCollapsed = true
-        } else if let saved = savedSidebarCollapse {
-            savedSidebarCollapse = nil
-            sidebarItem.isCollapsed = saved
-        }
         if let media = currentTab.media { media.focus() }
         else { activePane.focus() }
         updateChrome()
     }
 
     private func closeTab() {
+        if fullScreenChrome != nil { window?.toggleFullScreen(nil); return }
+        closeTab(at: tabIndex)
+    }
+
+    private func closeTab(at index: Int) {
         guard tabs.count > 1 else { window?.performClose(nil); return }
-        let closed = tabs.remove(at: tabIndex)
+        let wasSelected = index == tabIndex
+        let closed = tabs.remove(at: index)
         closed.closeMedia()
         workspace.remove(closed)
+        if index < tabIndex { tabIndex -= 1 }
         tabIndex = min(tabIndex, tabs.count - 1)
-        showTab(min(tabIndex, tabs.count - 1))
+        if wasSelected { showTab(tabIndex) }
+        else { updateChrome() }
     }
 
     private func split(_ mode: Configuration.Layout, at directory: URL?) {
@@ -254,6 +306,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     }
 
     private func closePane() {
+        if fullScreenChrome != nil { window?.toggleFullScreen(nil); return }
         if currentTab.displaysOnlyMedia { closeTab(); return }
         if currentTab.media?.hasFocus == true || (panes.count == 1 && currentTab.media != nil) {
             currentTab.closeMedia()
@@ -310,7 +363,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         }
         if let previous, previous.sidebar?.visible != config.sidebar?.visible {
             let collapsed = config.sidebar?.visible == false
-            if savedSidebarCollapse != nil { savedSidebarCollapse = collapsed }
+            if fullScreenChrome != nil { fullScreenChrome?.sidebarCollapsed = collapsed }
             else { sidebarItem.isCollapsed = collapsed }
         }
         if previous?.sidebar != config.sidebar || previous?.remotes != config.remotes || previous?.iCloud != config.iCloud || previous == nil {
@@ -340,12 +393,52 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     }
 
     func present() {
+        let opening = window?.isVisible == false
         showWindow(nil)
+        if opening, !sidebarItem.isCollapsed {
+            container.view.layoutSubtreeIfNeeded()
+            container.splitView.setPosition(sidebar.initialWidth, ofDividerAt: 0)
+        }
         window?.makeKeyAndOrderFront(nil)
         activePane.focus()
     }
 
     func windowDidBecomeKey(_ notification: Notification) { updateChrome() }
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        isNativeFullScreen = true
+        setMediaFullScreen(true)
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) { updateChrome() }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { restoreWindowedChrome(); updateChrome() }
+    func windowWillExitFullScreen(_ notification: Notification) { restoreWindowedChrome() }
+    func windowDidExitFullScreen(_ notification: Notification) { restoreWindowedChrome(); updateChrome() }
+    func windowDidFailToExitFullScreen(_ window: NSWindow) { isNativeFullScreen = true; updateChrome() }
+
+    private func restoreWindowedChrome() {
+        isNativeFullScreen = false
+        setMediaFullScreen(false)
+    }
+
+    private func setMediaFullScreen(_ enabled: Bool) {
+        guard !tabs.isEmpty, let window else { return }
+        if enabled {
+            guard fullScreenChrome == nil, let media = currentTab.media else { return }
+            fullScreenChrome = (sidebarItem.isCollapsed, window.toolbar)
+            sidebarItem.isCollapsed = true
+            window.toolbar = nil
+            currentTab.setMediaFullScreen(true)
+            workspace.updateTabs(titles: [], selected: 0)
+            workspace.updateTransfers([])
+            media.focus()
+        } else if let chrome = fullScreenChrome {
+            currentTab.setMediaFullScreen(false)
+            sidebarItem.isCollapsed = chrome.sidebarCollapsed
+            window.toolbar = chrome.toolbar
+            fullScreenChrome = nil
+            currentTab.media?.focus()
+        }
+    }
 
     func windowWillClose(_ notification: Notification) {
         for tab in tabs { tab.closeMedia() }
@@ -364,6 +457,8 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
 
     private func updateChrome() {
         guard !tabs.isEmpty, let window else { return }
+        if isNativeFullScreen { setMediaFullScreen(true) }
+        if fullScreenChrome != nil { return }
         let model = activePane.model
         let all = panes
         for pane in all { pane.updateFocus(isActive: pane === activePane, isSplit: all.count > 1) }
@@ -371,6 +466,9 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         if window.title != name { window.title = name }
         directoryLabel?.stringValue = name
         directoryLabel?.toolTip = currentTab.displaysOnlyMedia ? name : model.directory.path
+        for item in window.toolbar?.items ?? [] {
+            if let action = Action(rawValue: item.itemIdentifier.rawValue) { updateTool(item, action) }
+        }
         window.toolbar?.validateVisibleItems()
         workspace.updateTabs(titles: tabs.map { $0.media?.titleText ?? tabTitle(for: $0.activePane.model.directory) }, selected: tabIndex)
         updateTransfers()
@@ -384,6 +482,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     }
 
     func updateTransfers() {
+        guard fullScreenChrome == nil else { return }
         let local = tabs.flatMap(\.panes).compactMap { $0.model.transferProgress }
         workspace.updateTransfers(local + application.sync.transfers.values + application.sync.iCloud.windowProgress)
     }
@@ -400,13 +499,15 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     }
 
     private func startSearch() {
-        guard window?.toolbar?.items.contains(where: { $0.itemIdentifier == Self.searchID }) == true else {
-            ask(.search, label: tr("このフォルダを検索", "Search This Folder"), value: model.query,
-                button: tr("検索", "Find")) { [weak self] in self?.model.search($0) }
-            return
+        if let toolbar = window?.toolbar, toolbar.isVisible,
+           toolbar.visibleItems?.contains(where: { $0.itemIdentifier == Self.searchID }) == true {
+            searchItem.beginSearchInteraction()
+            searchItem.searchField.selectText(nil)
+            if searchItem.searchField.currentEditor() != nil { return }
+            searchItem.endSearchInteraction()
         }
-        searchItem.beginSearchInteraction()
-        searchItem.searchField.selectText(nil)
+        ask(.search, label: tr("このフォルダを検索", "Search This Folder"), value: model.query,
+            button: tr("検索", "Find")) { [weak self] in self?.model.search($0) }
     }
 
     private func clearSearch() {
@@ -416,8 +517,37 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         activePane.focus()
     }
 
+    func handleSearchSheet(_ event: NSEvent) -> Bool {
+        guard let prompt = searchPrompt, prompt.window === event.window,
+              let key = KeyMonitor.name(event), application.configuration.value.bindings[key] == .clearSearch else { return false }
+        prompt.closeSheet()
+        clearSearch()
+        return true
+    }
+
     func handle(_ event: NSEvent) -> Bool {
         guard let rawKey = KeyMonitor.name(event), !tabs.isEmpty else { pendingKey = nil; return false }
+        if let editor = currentTab.media, editor.editorHasInput {
+            pendingKey = nil
+            switch rawKey {
+            case "Cmd+C": editor.copyEditorSelection(); return true
+            case "Cmd+V": editor.pasteIntoEditor(); return true
+            default: break
+            }
+            if let action = application.configuration.value.bindings[rawKey],
+               event.modifierFlags.contains(.command) || ["Ctrl+Tab", "Ctrl+Shift+Tab"].contains(rawKey),
+               [.newWindow, .newTab, .closePane, .closeTab, .nextTab, .previousTab, .firstTab, .lastTab, .focusNextPane].contains(action),
+               canPerform(action) {
+                perform(action)
+                return true
+            }
+            return false
+        }
+        if fullScreenChrome != nil {
+            if rawKey == "Escape" || rawKey == "Ctrl+[" { window?.toggleFullScreen(nil); return true }
+            if currentTab.media?.handle(rawKey) == true { return true }
+            return event.modifierFlags.intersection([.command, .control]).isEmpty
+        }
         if let media = currentTab.media, currentTab.displaysOnlyMedia || media.hasFocus {
             if rawKey == "Escape", window?.styleMask.contains(.fullScreen) == true {
                 window?.toggleFullScreen(nil)
@@ -426,6 +556,13 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             if rawKey == "Escape" || rawKey == "Ctrl+[" { closePane(); return true }
             if rawKey == "H", !currentTab.displaysOnlyMedia { activePane.focus(); return true }
             if media.handle(rawKey) { return true }
+            if event.modifierFlags.intersection([.command, .control]).isEmpty, rawKey != "Tab" {
+                switch application.configuration.value.bindings[rawKey] {
+                case .closePane: closePane(); return true
+                case .focusNextPane where !currentTab.displaysOnlyMedia: activePane.focus(); return true
+                default: return false
+                }
+            }
         }
         let config = application.configuration.value
         let inSidebar = sidebar.hasFocus
@@ -447,11 +584,12 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
                 return true
             }
             if key == "Return" || action == .open { sidebarOpen(); return true }
-        } else if rawKey == "Escape" && action == nil {
+        } else if action == .clearSearch || (searchItem.searchField.currentEditor() != nil && config.bindings[key] == .clearSearch) {
             if searchItem.searchField.currentEditor() != nil || (!isTextEditing && !model.query.isEmpty) {
                 clearSearch()
                 return true
             }
+            return false
         }
 
         guard !isTextEditing else { return false }
@@ -492,7 +630,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     func canPerform(_ action: Action) -> Bool {
         if currentTab.displaysOnlyMedia {
             switch action {
-            case .newTab, .newWindow, .newTabSplitRight, .newTabSplitDown, .closeTab, .closePane, .help: return true
+            case .newTab, .newWindow, .newTabSplitRight, .newTabSplitDown, .closeTab, .closePane, .toggleSidebar, .help: return true
             case .nextTab, .previousTab, .firstTab, .lastTab: return tabs.count > 1
             default: return false
             }
@@ -500,14 +638,17 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         let selected = model.selected
         switch action {
         case .none: return false
+        case .clearSearch: return !model.query.isEmpty || searchItem.searchField.currentEditor() != nil
         case .open: return !selected.isEmpty
         case .rename: return selected.count == 1
         case .trash: return !selected.isEmpty
-        case .copy: return !selected.isEmpty
+        case .cut, .copy: return !selected.isEmpty
+        case .extract: return !selected.isEmpty && selected.allSatisfy { !$0.directory && Archive.supports($0.url) }
         case .download: return selected.contains(where: \.needsDownload)
         case .uploadNow: return selected.contains(where: model.canUpload)
         case .removeLocalCopy: return !selected.isEmpty && selected.allSatisfy(\.canRemoveLocalCopy)
-        case .duplicate, .revealInFinder:
+        case .revealInFinder: return selected.contains { !$0.remoteOnly || application.sync.visibleURL($0.url) != nil }
+        case .duplicate:
             return selected.contains { !$0.remoteOnly }
         case .openWith: return !selected.isEmpty && selected.allSatisfy { !$0.directory }
         case .preview: return previewPanel?.isVisible == true || selected.contains { !$0.directory || !$0.remoteOnly }
@@ -535,7 +676,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     }
 
     func perform(_ action: Action) {
-        if [.open, .copy, .duplicate, .trash, .rename, .copyPath, .copyToOtherPane, .moveToOtherPane,
+        if [.open, .cut, .copy, .extract, .duplicate, .trash, .rename, .copyPath, .copyToOtherPane, .moveToOtherPane,
             .selectAll, .deselectAll].contains(action) { model.leaveVisual() }
         let files = model.selected
         switch action {
@@ -547,6 +688,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         case .parent: model.parent()
         case .open: openItems(files)
         case .search: startSearch()
+        case .clearSearch: clearSearch()
         case .command: ask(.command, label: ":", button: tr("実行", "Run")) { [weak self] in self?.command($0) }
         case .jump: ask(.jump, label: "zoxide", button: tr("移動", "Go")) { [weak self] in self?.model.zoxide($0) }
         case .location:
@@ -575,6 +717,8 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
                 else { source?.createFile(name) }
             }
         case .toggleHidden: model.toggleHidden()
+        case .cut: model.cut(files)
+        case .extract: model.extract(files)
         case .copy: model.copy(files)
         case .paste: model.paste()
         case .moveHere: model.paste(move: true)
@@ -622,8 +766,10 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             }
         case .copyToOtherPane, .moveToOtherPane:
             choosePane(panes.filter { $0 !== activePane }, for: action.title) {
-                let sources = action == .moveToOtherPane ? files : files.filter { !$0.remoteOnly }
-                $0.model.receive(sources.map(\.url), at: $0.model.directory, move: action == .moveToOtherPane)
+                let board = NSPasteboard.withUniqueName()
+                defer { board.releaseGlobally() }
+                self.model.copy(files, to: board)
+                $0.model.paste(move: action == .moveToOtherPane, from: board)
             }
         case .toggleSidebar: container.toggleSidebar(nil)
         case .togglePathBar:
@@ -633,21 +779,46 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             statusBarVisible.toggle()
             for tab in tabs { for pane in tab.panes { pane.showBars(path: pathBarVisible, status: statusBarVisible) } }
         case .revealInFinder:
-            NSWorkspace.shared.activateFileViewerSelecting(files.filter { !$0.remoteOnly }.map(\.url))
+            NSWorkspace.shared.activateFileViewerSelecting(files.compactMap { application.sync.visibleURL($0.url) ?? ($0.remoteOnly ? nil : $0.url) })
         }
     }
 
     private func openItems(_ files: [BrowserItem]) {
-        guard let selection = MediaSelection(files) else {
-            let regular = files.filter { !$0.directory }
-            if !regular.isEmpty { model.openFiles(regular) }
-            else if let folder = files.first { model.open(folder) }
+        let source = activePane
+        let regular = files.filter { !$0.directory }
+        guard !regular.isEmpty else {
+            if let folder = files.first { source.model.open(folder) }
             return
         }
-        let source = activePane
-        let controller = MediaPreviewController(title: selection.title)
+        let targets = regular.map { (item: $0, handler: fileOpening.handler(for: $0.url)) }
+        let groups = Dictionary(grouping: targets, by: \.handler)
+        var used = Set<FileOpening>()
+        let config = application.configuration.value
+        for target in targets where used.insert(target.handler).inserted {
+            let items = groups[target.handler]?.map(\.item) ?? []
+            switch target.handler {
+            case .extract: source.model.extract(items)
+            case .system: source.model.openFiles(items)
+            case .application(let app): source.model.openFiles(items, with: app)
+            case .editor:
+                for (index, item) in items.enumerated() {
+                    let controller = MediaPreviewController(title: item.name, isEditor: true)
+                    display(controller, from: source, inNewTab: index > 0)
+                    controller.loadEditor(item, using: source.model, settings: config.editor)
+                }
+            case .preview:
+                for (selection, newTab) in MediaSelection.presentations(for: items) {
+                    let controller = MediaPreviewController(title: selection.title)
+                    display(controller, from: source, inNewTab: newTab)
+                    controller.load(selection, using: source.model, sync: application.sync, settings: config.preview)
+                }
+            }
+        }
+    }
+
+    private func display(_ controller: MediaPreviewController, from source: FilePane, inNewTab: Bool) {
         let tab: PaneWorkspace
-        if selection.isVideo || panes.count > 1 || currentTab.view.bounds.width < 650 {
+        if inNewTab || currentTab.media != nil || panes.count > 1 || currentTab.view.bounds.width < 650 {
             tab = PaneWorkspace(media: controller, from: source)
             tabs.append(tab)
             showTab(tabs.count - 1)
@@ -655,11 +826,17 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             tab = currentTab
             tab.showMedia(controller)
         }
-        controller.onClose = { [weak self, weak tab] in
-            guard let self, let tab, self.currentTab === tab else { return }
-            self.closePane()
+        controller.onClose = { [weak self, weak tab, weak controller] in
+            guard let self, let tab, let controller, tab.media === controller,
+                  let index = tabs.firstIndex(where: { $0 === tab }) else { return }
+            if currentTab === tab, fullScreenChrome != nil { setMediaFullScreen(false) }
+            if tab.displaysOnlyMedia { closeTab(at: index) }
+            else {
+                tab.closeMedia()
+                if currentTab === tab { activePane.focus() }
+                updateChrome()
+            }
         }
-        controller.load(selection, using: source.model, sync: application.sync)
         controller.focus()
         updateChrome()
     }
@@ -669,6 +846,8 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         model.visit(directory)
         activePane.focus()
     }
+
+    func openTab(at directory: URL) { newTab(at: directory, layout: .single) }
     private func selectTab(offset: Int) {
         showTab((tabIndex + offset + tabs.count) % tabs.count)
     }
@@ -686,7 +865,8 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         if let item {
             add(item.directory ? [.open, .openInNewTab, .openInOtherPane] : [.open, .openWith, .preview])
             menu.addItem(.separator())
-            add([.info, .rename, .duplicate, .copy, .copyPath])
+            if !item.directory && Archive.supports(item.url) { add([.extract]) }
+            add([.info, .rename, .duplicate, .cut, .copy, .copyPath])
             if panes.count > 1 { add([.copyToOtherPane, .moveToOtherPane]) }
             if item.needsDownload {
                 add([.download])
@@ -713,6 +893,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         guard let window, window.attachedSheet == nil else { return }
         let prompt = TextPrompt(title: action.title, label: label, value: value, button: button, completion: completion)
         input = prompt
+        if action == .search { searchPrompt = prompt }
         prompt.show(attachedTo: window)
     }
 
@@ -735,16 +916,17 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         case "new", "window": application.newWindow(directory: folderURL(argument))
         case "vsplit": split(.right, at: folderURL(argument))
         case "split": split(.down, at: folderURL(argument))
+        case "extract": perform(.extract)
         case "mkdir": model.createFolder(argument)
         case "touch": model.createFile(argument)
-        case "q": perform(panes.count > 1 ? .closePane : .closeTab)
+        case "q": perform(panes.count > 1 || currentTab.media != nil ? .closePane : .closeTab)
         case "tabclose": perform(.closeTab)
         case "sort":
             if let choice = BrowserSort.parse(argument) { model.changeSort(choice) }
             else {
                 presentError("sort name|type|size|date|date modify|date create [asc|desc]")
             }
-        case "sync": application.sync.requestSync()
+        case "sync": application.sync.syncNow()
         case "reload": application.configuration.reload(); model.reload()
         case "help", "h": application.showShortcuts()
         default:
@@ -799,14 +981,14 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             return
         }
         panel.title = item.unavailable ? item.name + " — " + tr("ダウンロード中…", "Downloading…") : item.name
-        if !item.unavailable {
+        if !item.unavailable && !item.nativeCloud {
             preview.previewItem = item.url as NSURL
             return
         }
         let source = model
         previewRequest = Task { [weak self, weak panel, weak preview] in
             do {
-                let file = try await source.localURL(for: item)
+                let file = try await source.localURLsForPreview([item])[0]
                 try Task.checkCancellation()
                 guard panel?.isVisible == true else { return }
                 panel?.title = item.name
@@ -855,7 +1037,17 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         })
         grid.columnSpacing = 16
         grid.rowSpacing = 8
-        let content = NSStackView(views: [header, grid])
+        var sections: [NSView] = [header, grid]
+        if files.count == 1, !first.directory {
+            let picker = FileOpeningPicker(file: first.url, preferences: fileOpening)
+            let key = FileOpeningPreferences.typeKey(first.url)
+            let label = NSTextField(labelWithString: tr("\(key) を開くアプリ", "Open \(key) Files With"))
+            let choice = NSStackView(views: [label, picker])
+            choice.orientation = .horizontal
+            choice.spacing = 10
+            sections.append(choice)
+        }
+        let content = NSStackView(views: sections)
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = 16
@@ -865,13 +1057,16 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         NSLayoutConstraint.activate([
             content.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 18),
             content.topAnchor.constraint(equalTo: view.topAnchor, constant: 16),
-            content.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -18)
+            content.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -18),
+            content.bottomAnchor.constraint(lessThanOrEqualTo: view.bottomAnchor, constant: -16)
         ])
         let panel = infoPanel ?? NSPanel(contentRect: NSRect(x: 0, y: 0, width: 450, height: 220),
                                         styleMask: [.titled, .closable, .resizable, .utilityWindow], backing: .buffered, defer: false)
         panel.title = Action.info.title
         panel.minSize = NSSize(width: 290, height: 180)
         panel.contentView = view
+        panel.setContentSize(NSSize(width: max(450, content.fittingSize.width + 36),
+                                    height: max(180, content.fittingSize.height + 32)))
         panel.isReleasedWhenClosed = false
         if infoPanel == nil { panel.center() }
         infoPanel = panel

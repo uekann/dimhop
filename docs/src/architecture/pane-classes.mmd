@@ -1,0 +1,48 @@
+classDiagram
+    direction TB
+
+    class PaneWorkspace {
+        <<NSViewController>>
+        -root: Slot
+        +activePane: FilePane
+        +media: MediaPreviewController?
+        -fullScreenSplit: PaneSplit?
+        +split(pane, next, vertical)
+        +setMediaFullScreen(enabled)
+    }
+    class Slot {
+        <<PaneWorkspace nested>>
+        +node: Node?
+        +show(next)
+    }
+    class Node {
+        <<Swift enum>>
+        pane(FilePane)
+        split(PaneSplit)
+        media(MediaPreviewController)
+    }
+    class PaneSplit {
+        <<NSSplitView>>
+        +first: Slot
+        +second: Slot
+    }
+    class FilePane {
+        <<NSViewController>>
+        +model: BrowserModel
+        +connect(configuration, sync, directory)
+    }
+    class MediaPreviewController {
+        <<NSViewController>>
+        -loader: RemoteVideoLoader?
+        -isFullScreen: Bool
+        +load(selection, model, sync)
+        +setFullScreenAppearance(enabled)
+        +stop()
+    }
+
+    PaneWorkspace *-- "1" Slot : root
+    Slot *-- "0..1" Node : node
+    Node --> "0..1" PaneSplit : split case
+    PaneSplit *-- "2" Slot : first / second
+    Node --> "0..1" FilePane : pane case
+    Node --> "0..1" MediaPreviewController : media case

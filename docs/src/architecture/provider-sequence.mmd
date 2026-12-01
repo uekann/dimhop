@@ -1,0 +1,29 @@
+sequenceDiagram
+    participant F as Finder / macOS
+    participant X as FileProviderExtension
+    participant H as Backend (dimhop)
+    participant C as SyncCoordinator
+    participant E as SyncEngine
+    participant R as rclone rcd
+    F->>X: enumerateItems(folder)
+    X->>H: XPC perform(list, folderID)
+    H->>C: providerRequest
+    C-->>H: ProviderCatalog の識別子と属性
+    H-->>X: Reply(entries)
+    X-->>F: didEnumerate / finishEnumerating
+    F->>X: fetchContents(itemID, version)
+    X->>H: XPC perform(fetch, output FD)
+    H->>C: providerRequest
+    C->>E: providerFetch(path, version)
+    E->>R: operations/stat, operations/copyfile
+    R-->>E: 一時ファイル
+    H-->>X: FD に内容を書き込み、Reply
+    X-->>F: 完成したファイルの URL
+    F->>X: createItem / modifyItem
+    X->>H: XPC perform(create / modify, input FD)
+    H->>C: providerRequest
+    C->>E: providerWrite(path, input, expected)
+    E->>R: operations/mkdir / operations/copyfile
+    R-->>E: 更新後の属性
+    H-->>X: Reply(entry)
+    X-->>F: 項目と新しいバージョン

@@ -10,7 +10,7 @@ final class ICloudTransfers {
         func title(for url: URL) -> String {
             switch self {
             case .download: return tr("iCloud からダウンロード \(url.lastPathComponent)", "Downloading \(url.lastPathComponent) from iCloud")
-            case .upload: return tr("iCloud へアップロード \(url.lastPathComponent)", "Uploading \(url.lastPathComponent) to iCloud")
+            case .upload: return tr("iCloud へアップロード \(url.lastPathComponent)（macOS）", "Uploading \(url.lastPathComponent) to iCloud (macOS)")
             }
         }
     }
@@ -30,6 +30,10 @@ final class ICloudTransfers {
     private var grouped: [URL: [UUID: DownloadOperation]] = [:]
     private var hiddenDownloads = Set<URL>()
     private var observed: [UUID: Set<URL>] = [:]
+    private var observedFolders: [UUID: Set<URL>] = [:]
+    private(set) var folderStorage: [URL: BrowserItem.Storage] = [:]
+    private var measured: [URL: Date] = [:]
+    private var folderSampler: Task<Void, Never>?
     private var availability: [URL: Bool] = [:]
     private var sampleOffset = 0
     private var sampler: Task<Void, Never>?
@@ -44,6 +48,7 @@ final class ICloudTransfers {
 
     deinit {
         sampler?.cancel()
+        folderSampler?.cancel()
     }
 
     var windowProgress: [FileTransferProgress] {
@@ -52,23 +57,124 @@ final class ICloudTransfers {
         }
     }
 
-    func observe(_ urls: Set<URL>, in pane: UUID) {
+    func observe(_ urls: Set<URL>, folders: Set<URL> = [], in pane: UUID) {
+        observedFolders[pane] = folders.isEmpty ? nil : folders
+        let visible = observedFolders.values.reduce(into: Set<URL>()) { $0.formUnion($1) }
+        folderStorage = folderStorage.filter { visible.contains($0.key) }
+        measured = measured.filter { visible.contains($0.key) }
+        if visible.isEmpty { folderSampler?.cancel(); folderSampler = nil }
+        else { sampleFolders() }
         if urls.isEmpty { observed[pane] = nil }
         else if observed[pane] != urls { observed[pane] = urls }
-        if observed.isEmpty {
+        if observed.isEmpty && directions.isEmpty {
             sampler?.cancel()
             sampler = nil
             availability.removeAll()
             hiddenDownloads.formIntersection(requests.keys)
-            for url in Array(directions.keys) where !requests.contains(url) { update(nil, for: url) }
         } else if sampler == nil {
             sampler = Task { [weak self] in
                 while !Task.isCancelled {
+                    self?.sampleFolders()
                     await self?.sampleObservedItems()
+                    guard self.map({ !$0.observed.isEmpty || !$0.directions.isEmpty }) == true else {
+                        self?.sampler = nil
+                        return
+                    }
                     do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 }
             }
         }
+    }
+
+    func invalidateFolders() {
+        measured.removeAll()
+        sampleFolders()
+    }
+
+    private func sampleFolders() {
+        guard folderSampler == nil else { return }
+        let visible = observedFolders.values.reduce(into: Set<URL>()) { $0.formUnion($1) }
+        let due = visible.filter { Date().timeIntervalSince(measured[$0] ?? .distantPast) >= 15 }
+        guard !due.isEmpty else { return }
+        folderSampler = Task { [weak self] in
+            for url in due {
+                let value = try? await Task.detached(priority: .utility) {
+                    try Self.storageOfFolder(url)
+                }.valueCancellable()
+                guard !Task.isCancelled else { return }
+                guard let self, observedFolders.values.contains(where: { $0.contains(url) }) else { continue }
+                measured[url] = Date()
+                let storage = value ?? .checking
+                if folderStorage.updateValue(storage, forKey: url) != storage { revision += 1 }
+            }
+            self?.folderSampler = nil
+        }
+    }
+
+    nonisolated static func storageOfFolder(_ folder: URL, probe: (URL) throws -> BrowserItem.Storage = metadataStorage) throws -> BrowserItem.Storage {
+        let root = try probe(folder)
+        if root == .remoteOnly { return root }
+        var result = root
+        var failure: Error?
+        guard let entries = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isSymbolicLinkKey],
+                                                            options: [], errorHandler: { _, error in failure = error; return false })
+        else { throw CocoaError(.fileReadUnknown) }
+        for case let url as URL in entries {
+            try Task.checkCancellation()
+            if SyncEngine.ignored(url.lastPathComponent) {
+                entries.skipDescendants()
+                continue
+            }
+            if try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true {
+                entries.skipDescendants()
+                continue
+            }
+            switch try probe(url) {
+            case .remoteOnly: return .remoteOnly
+            case .localOnly: result = .localOnly
+            default: break
+            }
+        }
+        if let failure { throw failure }
+        return result
+    }
+
+    nonisolated private static func metadataStorage(_ url: URL) throws -> BrowserItem.Storage {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        if info.st_flags & UInt32(SF_DATALESS) != 0 { return .remoteOnly }
+        let values = try url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey, .ubiquitousItemIsUploadedKey])
+        if values.ubiquitousItemDownloadingStatus == .notDownloaded { return .remoteOnly }
+        return values.ubiquitousItemIsUploaded == false ? .localOnly : .available
+    }
+
+    func downloadFolder(_ folder: URL, operation: DownloadOperation) async throws -> URL {
+        var directories = [folder]
+        while let dir = directories.popLast() {
+            try Task.checkCancellation()
+            if Self.requiresMaterialization(dir) { _ = try await download(dir, operation: operation) }
+            let children = try await Task.detached(priority: .utility) {
+                let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+                return try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys)).compactMap { url -> (URL, Bool)? in
+                    guard !SyncEngine.ignored(url.lastPathComponent) else { return nil }
+                    let metadata = try url.resourceValues(forKeys: keys)
+                    guard metadata.isSymbolicLink != true else { return nil }
+                    if metadata.isDirectory == true { return (url, true) }
+                    return try Self.metadataStorage(url) == .remoteOnly ? (url, false) : nil
+                }
+            }.valueCancellable()
+            for (child, directory) in children {
+                if directory { directories.append(child) }
+                else {
+                    operation.addFiles(1)
+                    _ = try await download(child, operation: operation)
+                    operation.finishFile()
+                }
+            }
+        }
+        invalidateFolders()
+        operation.finishFile()
+        return folder
     }
 
     private func sampleObservedItems() async {
@@ -76,21 +182,20 @@ final class ICloudTransfers {
         let ordered = all.sorted { $0.path < $1.path }
         if sampleOffset >= ordered.count { sampleOffset = 0 }
         let end = min(sampleOffset + 256, ordered.count)
-        let urls = Set(ordered[sampleOffset..<end]).union(all.intersection(directions.keys))
+        let urls = Set(ordered[sampleOffset..<end]).union(directions.keys).subtracting(requests.keys)
         sampleOffset = end
         let samples = await Task.detached(priority: .utility) { [read] in
-            urls.compactMap { url in (try? read(url)).map { (url, $0) } }
+            urls.map { url in (url, try? read(url)) }
         }.value
         guard !Task.isCancelled else { return }
         let visible = observed.values.reduce(into: Set<URL>()) { $0.formUnion($1) }
         availability = availability.filter { visible.contains($0.key) }
-        hiddenDownloads.formIntersection(visible.union(requests.keys))
-        for url in Array(directions.keys) where !requests.contains(url) && !visible.contains(url) {
-            update(nil, for: url)
-        }
+        hiddenDownloads.formIntersection(visible.union(directions.keys).union(requests.keys))
         var presenceChanged = false
-        for (url, status) in samples where visible.contains(url) && !requests.contains(url) {
-            if let prior = availability.updateValue(status.available, forKey: url), prior != status.available { presenceChanged = true }
+        for (url, status) in samples where !requests.contains(url) && (visible.contains(url) || directions[url] != nil) {
+            guard let status else { update(nil, for: url); continue }
+            if visible.contains(url), let prior = availability.updateValue(status.available, forKey: url),
+               prior != status.available { presenceChanged = true }
             update(status.direction, for: url, percent: status.percent)
         }
         if presenceChanged { revision += 1 }
@@ -162,11 +267,9 @@ final class ICloudTransfers {
             let next = FileTransferProgress(id: existing?.id ?? UUID(), title: direction.title(for: url),
                                             total: percent == nil ? 1 : 100, completed: percent ?? 0,
                                             priority: 2, percentage: percent != nil, started: existing?.started ?? .now)
-            if progress[url] != next {
-                progress[url] = next
-                if direction == .download {
-                    for operation in grouped[url, default: [:]].values { operation.reportPercent(percent) }
-                }
+            if progress[url] != next { progress[url] = next }
+            if direction == .download {
+                for operation in grouped[url, default: [:]].values { operation.reportPercent(percent) }
             }
         } else if previous != nil {
             progress[url] = nil
@@ -182,20 +285,40 @@ final class ICloudTransfers {
         return lstat(url.path, &stat) == 0 && stat.st_flags & UInt32(SF_DATALESS) != 0
     }
 
+    nonisolated static func requiresMaterialization(_ url: URL) -> Bool {
+        if isDataless(url) { return true }
+        return (try? readStatus(url).available) == false
+    }
+
     nonisolated private static func readStatus(_ url: URL) throws -> Status {
         var fresh = url
         fresh.removeAllCachedResourceValues()
         let values = try fresh.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey, .ubiquitousItemIsDownloadingKey,
-                                                        .ubiquitousItemIsUploadingKey, .ubiquitousItemDownloadingErrorKey])
-        let direction: Direction? = values.ubiquitousItemIsDownloading == true ? .download
-            : (values.ubiquitousItemIsUploading == true ? .upload : nil)
-        let available = values.ubiquitousItemDownloadingStatus != .notDownloaded && !isDataless(url)
-        let attribute = direction == .upload ? NSMetadataUbiquitousItemPercentUploadedKey : NSMetadataUbiquitousItemPercentDownloadedKey
-        let value = direction != nil ? NSMetadataItem(url: fresh)?.value(forAttribute: attribute) as? NSNumber : nil
-        let percent = value.flatMap { number -> Int? in
-            let percent = number.doubleValue
-            return percent.isFinite && (0...100).contains(percent) ? Int(percent) : nil
+                                                        .ubiquitousItemIsUploadingKey, .ubiquitousItemIsUploadedKey,
+                                                        .ubiquitousItemDownloadingErrorKey])
+        let dataless = isDataless(url)
+        let mayBeTransferring = dataless || values.ubiquitousItemDownloadingStatus != .current ||
+            values.ubiquitousItemIsUploaded != true || values.ubiquitousItemIsUploading == true ||
+            values.ubiquitousItemIsDownloading == true
+        let metadata = mayBeTransferring ? NSMetadataItem(url: fresh) : nil
+        func flag(_ key: String) -> Bool { (metadata?.value(forAttribute: key) as? NSNumber)?.boolValue == true }
+        func fraction(_ key: String) -> Int? {
+            guard let percent = (metadata?.value(forAttribute: key) as? NSNumber)?.doubleValue,
+                  percent.isFinite, (0...100).contains(percent) else { return nil }
+            return Int(percent)
         }
+        let indexedStatus = metadata?.value(forAttribute: NSMetadataUbiquitousItemDownloadingStatusKey) as? String
+        let notDownloaded = values.ubiquitousItemDownloadingStatus == .notDownloaded ||
+            (values.ubiquitousItemDownloadingStatus == nil && indexedStatus == NSMetadataUbiquitousItemDownloadingStatusNotDownloaded)
+        let available = !notDownloaded && !dataless
+        let downloadPercent = fraction(NSMetadataUbiquitousItemPercentDownloadedKey)
+        let uploadPercent = fraction(NSMetadataUbiquitousItemPercentUploadedKey)
+        let downloading = values.ubiquitousItemIsDownloading == true || flag(NSMetadataUbiquitousItemIsDownloadingKey)
+            || (!available && (1..<100).contains(downloadPercent ?? 0))
+        let uploading = values.ubiquitousItemIsUploading == true || flag(NSMetadataUbiquitousItemIsUploadingKey)
+            || (values.ubiquitousItemIsUploaded == false && (1..<100).contains(uploadPercent ?? 0))
+        let direction: Direction? = downloading ? .download : (uploading ? .upload : nil)
+        let percent = direction == .upload ? uploadPercent : downloadPercent
         return Status(available: available, direction: direction, percent: percent,
                       error: values.ubiquitousItemDownloadingError?.localizedDescription)
     }

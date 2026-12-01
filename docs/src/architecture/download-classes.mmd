@@ -1,0 +1,72 @@
+classDiagram
+    direction LR
+
+    class SyncCoordinator {
+        <<MainActor>>
+        +transfers: [String: FileTransferProgress]
+        -videos: [Directory: VideoCache]
+        +withDownload(title, count, priority, perform)
+        +materialize(file, priority) URL
+        +videoSource(file) RemoteVideoSource
+        +releaseVideo(source)
+        -startVideoCompletion()
+    }
+    class DownloadReadQueue {
+        <<MainActor>>
+        -waiting: [Waiter]
+        -active: [UUID: DownloadPriority]
+        +run(priority, id, read)
+        +promoteToPreview(id)
+    }
+    class DownloadRequests~Key~ {
+        <<MainActor>>
+        -requests: [Key: Request]
+        +request(key, start) URL
+        +cancelAll(error)
+    }
+    class ICloudTransfers {
+        <<MainActor>>
+        -requests: DownloadRequests~URL~
+        +download(url, operation) URL
+        +observe(urls, pane)
+    }
+    class DownloadOperation {
+        <<MainActor>>
+        +id: UUID
+        -progress: FileTransferProgress
+        +finishFile()
+        +reportPercent(percent)
+        +finish()
+    }
+    class VideoCache {
+        <<SyncCoordinator nested>>
+        +source: RemoteVideoSource
+        +viewers: Int
+        +completion: Task?
+        +retryAfter: Date
+    }
+    class RemoteVideoSource {
+        <<Swift actor>>
+        +length: Int64
+        -temporary: URL
+        -handle: FileHandle
+        -chunks: Set~Int64~
+        +bytes(offset, end) Data
+        +complete(report) URL
+    }
+    class RemoteVideoLoader {
+        <<AVAssetResourceLoaderDelegate>>
+        -source: RemoteVideoSource
+        -requests: [ObjectIdentifier: Task]
+        +asset(file) AVURLAsset
+        +stop()
+    }
+
+    SyncCoordinator *-- "1" DownloadReadQueue : reads
+    SyncCoordinator *-- "1" DownloadRequests : downloads - Key is Directory
+    SyncCoordinator *-- "1" ICloudTransfers : iCloud
+    SyncCoordinator ..> DownloadOperation : creates in withDownload
+    SyncCoordinator *-- "0..*" VideoCache : videos
+    ICloudTransfers *-- "1" DownloadRequests : requests - Key is URL
+    VideoCache --> "1" RemoteVideoSource : source
+    RemoteVideoLoader --> "1" RemoteVideoSource : source

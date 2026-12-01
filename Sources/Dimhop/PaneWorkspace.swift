@@ -139,10 +139,12 @@ final class PaneWorkspace: NSViewController {
     private(set) var activePane: FilePane
     private(set) var media: MediaPreviewController?
     var displaysOnlyMedia: Bool {
+        if fullScreenSplit != nil { return false }
         if case .media = root.node { return true }
         return false
     }
-    var panes: [FilePane] { root.panes }
+    private var fullScreenSplit: PaneSplit?
+    var panes: [FilePane] { fullScreenSplit?.first.panes ?? root.panes }
 
     init(first pane: FilePane) {
         activePane = pane
@@ -174,6 +176,7 @@ final class PaneWorkspace: NSViewController {
 
     func closeMedia() {
         guard let media else { return }
+        setMediaFullScreen(false)
         media.stop()
         switch root.node {
         case .split(let split):
@@ -187,6 +190,21 @@ final class PaneWorkspace: NSViewController {
         }
         media.removeFromParent()
         self.media = nil
+    }
+
+    func setMediaFullScreen(_ enabled: Bool) {
+        guard let media else { return }
+        media.setFullScreenAppearance(enabled)
+        if enabled, fullScreenSplit == nil, case .split(let split) = root.node {
+            split.second.show(nil)
+            fullScreenSplit = split
+            root.show(.media(media))
+        } else if !enabled, let split = fullScreenSplit {
+            root.show(nil)
+            split.second.show(.media(media))
+            root.show(.split(split))
+            fullScreenSplit = nil
+        }
     }
 
     func setActive(_ pane: FilePane) {
@@ -235,7 +253,7 @@ final class WorkspaceHost: NSViewController {
     private lazy var paneBottom = area.bottomAnchor.constraint(equalTo: surface.bottomAnchor)
     private lazy var paneBottomAboveProgress = area.bottomAnchor.constraint(equalTo: transferStrip.topAnchor)
     private let segments = NSSegmentedControl()
-    private let strip = NSView()
+    private let strip = TabStripSurface()
     private let tabScroll = NSScrollView()
     private let tabPosition = NSTextField(labelWithString: "")
     private let transferStrip = TransferHoverView()
@@ -246,9 +264,14 @@ final class WorkspaceHost: NSViewController {
         onCancelTransfer?(transfer.id)
     }
     private let transferList = TransferListController()
-    private let transferPopover = NSPopover()
+    private let transferPanel = NSVisualEffectView()
+    private lazy var panelHeight = transferPanel.heightAnchor.constraint(equalToConstant: 1)
     private var transfers: [FileTransferProgress] = []
-    private var closePopover: Task<Void, Never>?
+    private var transferNotice: Task<Void, Never>?
+    private var pendingHide: Task<Void, Never>?
+    private var overBar = false
+    private var overList = false
+    private var pointerAtReveal: NSPoint?
     private var mounted: PaneWorkspace?
     private var constraintsForWorkspace: [NSLayoutConstraint] = []
     var onSelect: ((Int) -> Void)?
@@ -257,14 +280,16 @@ final class WorkspaceHost: NSViewController {
 
     override func loadView() {
         segments.trackingMode = .selectOne
-        segments.segmentStyle = .rounded
+        segments.segmentStyle = .smallSquare
         segments.controlSize = .small
         segments.target = self
         segments.action = #selector(selectTab)
         segments.setAccessibilityLabel(tr("タブ", "Tabs"))
+        tabScroll.automaticallyAdjustsContentInsets = false
+        tabScroll.contentInsets = .init()
         tabScroll.drawsBackground = false
         tabScroll.autohidesScrollers = true
-        tabScroll.hasHorizontalScroller = true
+        tabScroll.hasHorizontalScroller = false
         tabScroll.documentView = segments
         tabScroll.scrollerStyle = .overlay
 
@@ -299,10 +324,21 @@ final class WorkspaceHost: NSViewController {
         transferBar.style = .bar
         transferBar.controlSize = .small
         transferBar.setAccessibilityLabel(tr("ファイル転送の進捗", "File Transfer Progress"))
-        transferPopover.behavior = .transient
-        transferPopover.contentViewController = transferList
-        transferStrip.hoverChanged = { [weak self] inside in self?.hoverTransfers(inside) }
-        transferList.hoverChanged = { [weak self] inside in self?.hoverTransfers(inside) }
+        transferStrip.hoverChanged = { [weak self] inside, _ in
+            guard let self, overBar != inside else { return }
+            overBar = inside
+            if inside { pointerAtReveal = nil }
+            updateTransferPanel()
+        }
+        transferList.hoverChanged = { [weak self] inside, event in
+            guard let self else { return }
+            let point = event.window?.convertPoint(toScreen: event.locationInWindow)
+            let entered = inside && (pointerAtReveal == nil || point != pointerAtReveal)
+            guard overList != entered else { return }
+            overList = entered
+            if overList { pointerAtReveal = nil }
+            updateTransferPanel()
+        }
         transferList.cancelTransfer = { [weak self] id in self?.onCancelTransfer?(id) }
         for child in [transferLabel, transferBar, cancelDownload] {
             child.translatesAutoresizingMaskIntoConstraints = false
@@ -311,7 +347,7 @@ final class WorkspaceHost: NSViewController {
         }
         NSLayoutConstraint.activate([
             transferStrip.heightAnchor.constraint(equalToConstant: 27),
-            transferLabel.leadingAnchor.constraint(greaterThanOrEqualTo: transferStrip.leadingAnchor, constant: 11),
+            transferLabel.leadingAnchor.constraint(equalTo: transferStrip.leadingAnchor, constant: 11),
             transferLabel.trailingAnchor.constraint(equalTo: transferBar.leadingAnchor, constant: -10),
             transferBar.widthAnchor.constraint(equalToConstant: 120),
             transferBar.heightAnchor.constraint(equalToConstant: 14),
@@ -325,15 +361,39 @@ final class WorkspaceHost: NSViewController {
         for child in [strip, area, transferStrip] {
             child.translatesAutoresizingMaskIntoConstraints = false
             surface.addSubview(child)
-            NSLayoutConstraint.activate([
-                child.leadingAnchor.constraint(equalTo: surface.leadingAnchor),
-                child.trailingAnchor.constraint(equalTo: surface.trailingAnchor)
-            ])
+            child.trailingAnchor.constraint(equalTo: surface.trailingAnchor).isActive = true
+            if child === transferStrip {
+                child.leadingAnchor.constraint(greaterThanOrEqualTo: surface.leadingAnchor).isActive = true
+            } else {
+                child.leadingAnchor.constraint(equalTo: surface.leadingAnchor).isActive = true
+            }
         }
         NSLayoutConstraint.activate([
-            strip.topAnchor.constraint(equalTo: surface.safeAreaLayoutGuide.topAnchor),
+            strip.topAnchor.constraint(equalTo: surface.topAnchor),
             transferStrip.bottomAnchor.constraint(equalTo: surface.bottomAnchor),
             paneTop, paneBottom
+        ])
+        addChild(transferList)
+        transferPanel.material = .popover
+        transferPanel.blendingMode = .withinWindow
+        transferPanel.wantsLayer = true
+        transferPanel.layer?.cornerRadius = 10
+        transferPanel.layer?.borderWidth = 1
+        transferPanel.layer?.borderColor = NSColor.separatorColor.cgColor
+        transferPanel.pin(transferList.view)
+        transferPanel.setAccessibilityElement(true)
+        transferPanel.setAccessibilityRole(.group)
+        transferPanel.setAccessibilityLabel(tr("転送一覧", "Transfers"))
+        transferPanel.translatesAutoresizingMaskIntoConstraints = false
+        transferPanel.isHidden = true
+        surface.addSubview(transferPanel)
+        let idealWidth = transferPanel.widthAnchor.constraint(equalToConstant: 320)
+        idealWidth.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            transferPanel.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -6),
+            transferPanel.leadingAnchor.constraint(greaterThanOrEqualTo: surface.leadingAnchor, constant: 4),
+            transferPanel.bottomAnchor.constraint(equalTo: transferStrip.topAnchor),
+            panelHeight, idealWidth
         ])
         view = surface
     }
@@ -394,38 +454,57 @@ final class WorkspaceHost: NSViewController {
         _ = view
         let ordered = operations.sorted(by: FileTransferProgress.precedes)
         guard transfers != ordered else { return }
+        let previous = Set(transfers.map(\.id))
+        let added = ordered.contains { !previous.contains($0.id) }
         transfers = ordered
         if operations.isEmpty != transferStrip.isHidden {
             (operations.isEmpty ? paneBottomAboveProgress : paneBottom).isActive = false
             (operations.isEmpty ? paneBottom : paneBottomAboveProgress).isActive = true
             transferStrip.isHidden = operations.isEmpty
         }
-        guard let current = ordered.first else { transferBar.stopAnimation(nil); transferPopover.close(); return }
+        guard let current = ordered.first else {
+            transferBar.stopAnimation(nil)
+            transferNotice?.cancel()
+            transferNotice = nil
+            pendingHide?.cancel()
+            pendingHide = nil
+            overBar = false
+            overList = false
+            transferPanel.isHidden = true
+            return
+        }
         let more = ordered.count > 1 ? "  (+\(ordered.count - 1))" : ""
         transferLabel.stringValue = current.summary + more
         cancelDownload.isHidden = !current.cancellable
         current.display(on: transferBar)
-        if transferPopover.isShown {
-            if ordered.count == 1 { transferPopover.close() }
-            else { updateTransferList() }
+        if added {
+            pointerAtReveal = NSEvent.mouseLocation
+            transferNotice?.cancel()
+            let deadline = ContinuousClock.now + .seconds(1)
+            transferNotice = Task { [weak self] in
+                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+                guard let self else { return }
+                transferNotice = nil
+                if !overBar && !overList { transferPanel.isHidden = true }
+            }
         }
+        if added || !transferPanel.isHidden { updateTransferPanel() }
     }
 
-    private func updateTransferList() {
-        transferList.update(transfers)
-        transferPopover.contentSize = transferList.preferredContentSize
-    }
-
-    private func hoverTransfers(_ inside: Bool) {
-        closePopover?.cancel()
-        if inside {
-            guard transfers.count > 1, !transferPopover.isShown, transferBar.window != nil else { return }
-            updateTransferList()
-            transferPopover.show(relativeTo: transferBar.bounds, of: transferBar, preferredEdge: .maxY)
-        } else {
-            closePopover = Task { [weak self] in
-                do { try await Task.sleep(for: .milliseconds(260)) } catch { return }
-                self?.transferPopover.close()
+    private func updateTransferPanel() {
+        guard !transfers.isEmpty else { return }
+        if overBar || overList || transferNotice != nil {
+            pendingHide?.cancel()
+            pendingHide = nil
+            transferList.update(transfers)
+            panelHeight.constant = transferList.preferredContentSize.height
+            transferPanel.isHidden = false
+        } else if !transferPanel.isHidden, pendingHide == nil {
+            // Allow moving between the bar and the list in either tracking-event order.
+            pendingHide = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                self?.transferPanel.isHidden = true
+                self?.pendingHide = nil
             }
         }
     }
@@ -444,5 +523,16 @@ extension NSView {
         ]
         NSLayoutConstraint.activate(edges)
         return edges
+    }
+}
+
+
+private final class TabStripSurface: NSView {
+    override var isOpaque: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.windowBackgroundColor.setFill()
+        dirtyRect.fill()
+        NSColor.separatorColor.setFill()
+        NSRect(x: 0, y: 0, width: bounds.width, height: 1 / (window?.backingScaleFactor ?? 1)).fill()
     }
 }

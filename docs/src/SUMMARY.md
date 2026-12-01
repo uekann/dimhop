@@ -1,8 +1,11 @@
 # 目次
 
-- [はじめに](index.md)
-- [ファイル操作と画面の使い方](usage.md)
-- [TOML の書き方](configuration.md)
-- [キーバインドに割り当てられる操作](keybindings.md)
-- [SFTP・SMB・iCloud と同期する](sync.md)
+- [目的から探す](index.md)
+- [最初の5分](start.md)
+- [ファイル操作・表示・プレビュー](usage.md)
+- [TOML リファレンス](configuration.md)
+- [キーの書き方と全操作](keybindings.md)
+- [接続と転送](sync.md)
+- [トラブルシューティング](troubleshooting.md)
+- [構成と UML](architecture.md)
 - [既定の設定ファイル](defaults.md)

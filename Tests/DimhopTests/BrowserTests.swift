@@ -1,5 +1,8 @@
 import AppKit
+import AVKit
+import CoreText
 import Foundation
+import PDFKit
 import Testing
 import TOMLDecoder
 @testable import Dimhop
@@ -66,7 +69,7 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     file_icons = false
 
     [sidebar]
-    default_places = ["home", "icloud"]
+    groups = ["Workspaces"]
     [[sidebar.place]]
     name = "Work"
     path = "~/Projects"
@@ -78,8 +81,7 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     [keybindings]
     "Cmd+T" = "new_tab_split_down"
     """
-    let settings = try TOMLDecoder().decode(Configuration.self, from: Data(template.utf8))
-    try settings.validate()
+    let settings = try Configuration.decode(Data(template.utf8))
     #expect(settings.appearance?.font_size == 14)
     #expect(settings.tabs?.new_tab_layout == .right)
     #expect(settings.tabs?.new_window_layout == .down)
@@ -145,11 +147,32 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     try settings.validate()
     #expect(settings.appearance?.file_icons == true)
     #expect(settings.appearance?.default_view == .list)
+    #expect(settings.app_icon == .standard)
+    #expect(settings.preview?.image_layout == .paged)
+    #expect(settings.preview?.pdf_layout == .paged)
+    #expect(settings.editor?.command == "vim")
     #expect(settings.sidebarPlaces.count == 9)
     #expect(settings.sidebarPlaces.prefix(7).allSatisfy { $0.icon != nil })
     #expect(settings.sidebarPlaces.suffix(2).map(\.source) == [.remotes, .volumes])
     let guide = try String(contentsOf: root.appending(path: "docs/src/keybindings.md"), encoding: .utf8)
     #expect(Action.allCases.allSatisfy { guide.contains("| `\($0.rawValue)` |") })
+    let configGuide = try String(contentsOf: root.appending(path: "docs/src/configuration.md"), encoding: .utf8)
+    func checkKeys<K: CodingKey & CaseIterable>(_ keys: K.Type) {
+        for key in K.allCases.map(\.stringValue) {
+            #expect(template.contains(key), "Template is missing \(key)")
+            #expect(configGuide.contains(key), "Configuration guide is missing \(key)")
+        }
+    }
+    checkKeys(Configuration.CodingKeys.self)
+    checkKeys(Configuration.General.CodingKeys.self)
+    checkKeys(Configuration.Sync.CodingKeys.self)
+    checkKeys(Configuration.Sidebar.CodingKeys.self)
+    checkKeys(Configuration.Sidebar.Place.CodingKeys.self)
+    checkKeys(Configuration.Appearance.CodingKeys.self)
+    checkKeys(Configuration.Preview.CodingKeys.self)
+    checkKeys(Configuration.Editor.CodingKeys.self)
+    checkKeys(Configuration.Tabs.CodingKeys.self)
+    checkKeys(Configuration.Remote.CodingKeys.self)
 
     let keys = try #require(template.components(separatedBy: "[keybindings]\n").last?.components(separatedBy: "# 既定キーのないアクション").first)
     let assignments = keys.split(separator: "\n").filter { $0.range(of: #"^# ("[^"]+"|\w+) = "[a-z_]+""#, options: .regularExpression) != nil }
@@ -159,6 +182,106 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     #expect(settings.visualBindings["Space"] == .visualMark)
     #expect(settings.visualBindings["Escape"] == .leaveVisual)
     #expect(settings.visualBindings["Ctrl+["] == .leaveVisual)
+    #expect(settings.bindings["Ctrl+["] == .clearSearch)
+}
+
+@Test @MainActor func defaultOpeningIsStoredPerFileType() throws {
+    let suite = "DimhopTests." + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let preferences = FileOpeningPreferences(defaults: defaults)
+    let png = URL.local("/tmp/chart.png")
+    let svg = URL.local("/tmp/diagram.svg")
+    let app = URL.local("/tmp/External Editor.app")
+    #expect(preferences.handler(for: png) == .preview)
+    #expect(preferences.handler(for: svg) == .preview)
+    #expect(preferences.handler(for: .local("/tmp/config.toml")) == .editor)
+    #expect(preferences.handler(for: .local("/tmp/config.json")) == .editor)
+    preferences.set(.application(app), for: png)
+    #expect(FileOpeningPreferences(defaults: defaults).handler(for: .local("/tmp/other.PNG")) == .application(app))
+    #expect(preferences.handler(for: svg) == .preview)
+    preferences.set(.system, for: svg)
+    #expect(preferences.handler(for: svg) == .system)
+    preferences.set(.preview, for: svg)
+    #expect(preferences.handler(for: svg) == .preview)
+}
+
+@Test func previewFitsAndUsesLayoutSpecificKeys() {
+    let viewport = CGSize(width: 600, height: 400)
+    #expect(PreviewNavigation.fit(CGSize(width: 400, height: 800), in: viewport) == 376.0 / 800)
+    #expect(PreviewNavigation.fit(CGSize(width: 1200, height: 400), in: viewport) == 576.0 / 1200)
+    #expect(PreviewNavigation.step(for: "h", layout: .paged) == -1)
+    #expect(PreviewNavigation.step(for: "j", layout: .paged) == 1)
+    #expect(PreviewNavigation.step(for: "k", layout: .paged) == -1)
+    #expect(PreviewNavigation.step(for: "l", layout: .paged) == 1)
+    #expect(PreviewNavigation.step(for: "j", layout: .continuous) == 1)
+    #expect(PreviewNavigation.step(for: "k", layout: .continuous) == -1)
+    #expect(PreviewNavigation.zoom(1, key: "+") == 1.25)
+    #expect(PreviewNavigation.zoom(1.25, key: "-") == 1)
+}
+
+@Test func previewReadsLooseSVGFiles() throws {
+    try withDirectory { root in
+        let file = root.appending(path: "portrait.svg")
+        try """
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 45 120">
+          <rect width="45" height="120" fill="#225588"/>
+        </svg>
+        """.write(to: file, atomically: true, encoding: .utf8)
+        let image = try PreviewImage.load(file)
+        #expect(image.size == CGSize(width: 45, height: 120))
+    }
+}
+
+@Test @MainActor func editorFontSupportsPowerlineAndJapaneseFallback() throws {
+    let editor = try EditorSession(settings: .init(command: "/usr/bin/vim", font_name: "Menlo", font_size: 15))
+    let primary = editor.terminal.font as CTFont
+    #expect(CTFontGetSize(primary) == 15)
+    for character: UniChar in [0xe0b0, 0x65e5] {
+        let text = String(UnicodeScalar(character)!) as CFString
+        let fallback = CTFontCreateForString(primary, text, CFRange(location: 0, length: 1))
+        var code = character
+        var glyph: CGGlyph = 0
+        #expect(CTFontGetGlyphsForCharacters(fallback, &code, &glyph, 1))
+        #expect(glyph != 0)
+    }
+}
+
+@Test @MainActor func appIconSelectionPreservesTOMLAndPersists() throws {
+    try withDirectory { root in
+        let file = root.appending(path: "config.toml")
+        let original = "# Keep this comment\r\n[appearance]\r\nfont_size = 14 # keep me\r\n"
+        try original.write(to: file, atomically: true, encoding: .utf8)
+
+        let store = ConfigurationStore(file: file)
+        #expect(store.value.appIcon == .standard)
+        let first = AppIcon(palette: .blueGray, background: .white)
+        try store.setAppIcon(first)
+        #expect(store.value.appIcon == first)
+        #expect(try String(contentsOf: file, encoding: .utf8) == "app_icon = \"blue-gray-white\"\r\n" + original)
+
+        let quoted = #""app\u005ficon""#
+        let otherSettings = "\r\n[jumps]\r\napp_icon = '~/rose-black'\r\n"
+        let source = quoted + " = \"\"\"\r\nblue-gray-white\"\"\" # keep this\r\n" + original + otherSettings
+        try source.write(to: file, atomically: true, encoding: .utf8)
+        let second = AppIcon(palette: .sage, background: .black)
+        try store.setAppIcon(second)
+        #expect(try String(contentsOf: file, encoding: .utf8)
+            == quoted + " = \"sage-black\" # keep this\r\n" + original + otherSettings)
+        #expect(ConfigurationStore(file: file).value.appIcon == second)
+    }
+}
+
+@Test @MainActor func allAppIconsLoadFromTheBundle() throws {
+    for palette in AppIcon.Palette.allCases {
+        for background in AppIcon.Background.allCases {
+            let icon = AppIcon(palette: palette, background: background)
+            let decoded = try TOMLDecoder().decode(Configuration.self, from: "app_icon = \"\(icon.rawValue)\"")
+            #expect(decoded.appIcon == icon)
+            let image = try #require(icon.image)
+            #expect(image.representations.contains { $0.pixelsWide == 1024 && $0.pixelsHigh == 1024 })
+        }
+    }
 }
 
 @Test @MainActor func workspaceUsesFullWidthWhenTabsAreHiddenOrVisible() throws {
@@ -217,6 +340,12 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     #expect(tab.media === media)
     #expect(tab.panes.count == 1)
     #expect(tab.activePane === pane)
+    tab.setMediaFullScreen(true)
+    #expect(tab.view.subviews.first === media.view)
+    #expect(!pane.view.isDescendant(of: tab.view))
+    tab.setMediaFullScreen(false)
+    #expect(media.view.isDescendant(of: tab.view))
+    #expect(pane.view.isDescendant(of: tab.view))
     tab.closeMedia()
     #expect(tab.media == nil)
     #expect(tab.activePane === pane)
@@ -262,5 +391,316 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
         #expect(abs(b.width - r.width) <= 2)
         #expect(abs(r.height - b.height) <= 2)
         #expect(abs(l.height - (r.height + b.height)) <= 2)
+    }
+}
+
+@Test func eachPDFAndVideoGetsItsOwnTabWhileImagesStayTogether() {
+    func files(_ names: [String]) -> [BrowserItem] {
+        names.map { BrowserItem(url: URL(fileURLWithPath: "/fixture/" + $0), directory: false) }
+    }
+    let pdf = MediaSelection.presentations(for: files(["A.pdf", "B.pdf", "C.pdf"]))
+    #expect(pdf.map { $0.selection.title } == ["A.pdf", "B.pdf", "C.pdf"])
+    #expect(pdf.map(\.newTab) == [true, true, true])
+    #expect(MediaSelection.presentations(for: files(["A.pdf"])).first?.newTab == false)
+    let videos = MediaSelection.presentations(for: files(["A.mov", "B.mp4"]))
+    #expect(videos.map(\.newTab) == [true, true])
+    let images = MediaSelection.presentations(for: files(["A.png", "B.svg"]))
+    #expect(images.count == 1)
+    #expect(images.first?.newTab == false)
+}
+
+@Test @MainActor func editorDeliversRepeatedKeyDownsToVim() async throws {
+    DimhopMain.configureKeyboardRepeat()
+    #expect(UserDefaults.standard.object(forKey: "ApplePressAndHoldEnabled") as? Bool == false)
+    let file = FileManager.default.temporaryDirectory.appending(path: "dimhop-repeat-\(UUID()).txt")
+    try Data("\n".utf8).write(to: file)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let editor = try EditorSession(settings: .init(command: "/usr/bin/vim", args: ["-u", "NONE", "-n", "-i", "NONE"]))
+    let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 640, height: 400), styleMask: .titled, backing: .buffered, defer: false)
+    window.contentView = editor.terminal
+    window.makeFirstResponder(editor.terminal)
+    editor.start(file)
+    defer { editor.stop() }
+    func press(_ char: String, code: UInt16, repeated: Bool = false) throws {
+        let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            characters: char, charactersIgnoringModifiers: char, isARepeat: repeated, keyCode: code))
+        editor.terminal.keyDown(with: event)
+    }
+    try press("i", code: 34)
+    try press("l", code: 37)
+    for _ in 0..<5 { try press("l", code: 37, repeated: true) }
+    editor.terminal.send(txt: "\u{1b}:wq\r")
+    let deadline = ContinuousClock.now + .seconds(4)
+    while (try? String(contentsOf: file, encoding: .utf8)) != "llllll\n", ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(try String(contentsOf: file, encoding: .utf8) == "llllll\n")
+}
+
+@Test @MainActor func previewReportsPositionZoomAndRevealsChromeOnlyAtFullScreenEdge() throws {
+    let preview = MediaPreviewController(title: "Fixture")
+    let document = PDFDocument()
+    for index in 0..<3 {
+        let page = PDFPage()
+        page.setBounds(NSRect(x: 0, y: 0, width: 400, height: 600), for: .mediaBox)
+        document.insert(page, at: index)
+    }
+    for layout in [Configuration.PreviewLayout.paged, .continuous] {
+        let reader = PDFDocumentPreview(document, layout: layout)
+        var page = 0, count = 0
+        var zoom: CGFloat = 0
+        reader.onPosition = { page = $0; count = $1; zoom = $2 }
+        reader.frame = NSRect(x: 0, y: 0, width: 550, height: 520)
+        reader.layoutSubtreeIfNeeded()
+        reader.reportPosition()
+        #expect(page == 1 && count == 3 && zoom == 1)
+        #expect(reader.handle("j"))
+        reader.reportPosition()
+        #expect(page == 2)
+        #expect(reader.handle("k"))
+        #expect(reader.handle("+"))
+        #expect(page == 1 && zoom == 1.25)
+        #expect(reader.handle("Cmd+0"))
+        #expect(zoom == 1)
+    }
+    let chrome = try #require(preview.view.subviews.first { $0 is NSVisualEffectView })
+    preview.setFullScreenAppearance(true)
+    #expect(chrome.isHidden)
+    preview.view.mouseEntered(with: NSEvent())
+    #expect(!chrome.isHidden)
+    preview.view.mouseExited(with: NSEvent())
+    #expect(chrome.isHidden)
+    preview.setFullScreenAppearance(false)
+    #expect(!chrome.isHidden)
+}
+
+@Test @MainActor func continuousImagesCanReachBothEndsWithShortPanoramas() {
+    let items = ["A", "B", "C"].map { (URL.local("/" + $0), PreviewImage.svg(NSImage(size: .init(width: 600, height: 45)))) }
+    let view = ImageDocumentPreview(items, layout: .continuous)
+    var position = 0
+    view.onPosition = { current, _, _ in position = current }
+    view.frame = .init(x: 0, y: 0, width: 800, height: 600)
+    view.layoutSubtreeIfNeeded()
+    view.reportPosition()
+    #expect(position == 1)
+    for (key, expected) in [("j", 2), ("j", 3), ("k", 2), ("k", 1)] {
+        #expect(view.handle(key))
+        view.reportPosition()
+        #expect(position == expected)
+    }
+}
+
+@Test @MainActor func toolbarReflectsTheCurrentPaneAndStaysAboveTheSplit() throws {
+    try withDirectory { root in
+        let settings = root.appending(path: "config.toml")
+        try """
+        [sidebar]
+        [[sidebar.place]]
+        name = "日本語のフォルダ名表示テスト"
+        path = "\(root.path)"
+        """.write(to: settings, atomically: true, encoding: .utf8)
+        let app = DimhopApplication(configuration: .init(file: settings), sync: .init(stateDirectory: root))
+        let browser = BrowserWindow(application: app, directory: root, layout: .single)
+        let window = try #require(browser.window)
+        let toolbar = try #require(window.toolbar)
+        let controller = try #require(window.contentViewController)
+        let split = try #require(controller.children.first as? NSSplitViewController)
+        window.setContentSize(.init(width: 900, height: 540))
+        @MainActor func button(_ action: Action) throws -> (NSToolbarItem, NSButton) {
+            let built = browser.toolbar(toolbar, itemForItemIdentifier: .init(action.rawValue), willBeInsertedIntoToolbar: true)
+            let item = try #require(built)
+            let control = item.view as? NSButton
+            return (item, try #require(control))
+        }
+        let (hiddenItem, hiddenButton) = try button(.toggleHidden)
+        let (listItem, listButton) = try button(.viewList)
+        let (columnsItem, columnsButton) = try button(.viewColumns)
+        #expect(toolbar.isVisible && hiddenButton.state == .off && listButton.state == .on && columnsButton.state == .off)
+        browser.perform(.toggleHidden)
+        browser.perform(.viewColumns)
+        for item in [hiddenItem, listItem, columnsItem] { _ = browser.validateToolbarItem(item) }
+        #expect(hiddenButton.state == .on && listButton.state == .off && columnsButton.state == .on)
+        browser.perform(.splitRight)
+        controller.view.layoutSubtreeIfNeeded()
+        #expect(window.toolbar === toolbar)
+        #expect(split.splitViewItems[0].minimumThickness >= 220)
+        #expect(abs(split.view.convert(split.view.bounds, to: nil).maxY - window.contentLayoutRect.maxY) < 1)
+        withExtendedLifetime(app) {}
+    }
+}
+
+@Test @MainActor func transferDetailsExpireAndFollowThePointerWithOneOrMoreJobs() async throws {
+    let host = WorkspaceHost()
+    host.view.frame = .init(x: 0, y: 0, width: 900, height: 500)
+    let bar = try #require(host.view.subviews.compactMap { $0 as? TransferHoverView }.first)
+    let panel = try #require(host.view.subviews.compactMap { $0 as? NSVisualEffectView }.first)
+    let list = try #require(host.children.compactMap { $0 as? TransferListController }.first?.view as? TransferHoverView)
+    var first = FileTransferProgress(id: UUID(), title: "First", total: 100)
+    let second = FileTransferProgress(id: UUID(), title: "Second", total: 3)
+    host.updateTransfers([first])
+    #expect(!panel.isHidden)
+    let deadline = ContinuousClock.now + .milliseconds(1700)
+    while !panel.isHidden, ContinuousClock.now < deadline {
+        first.completed += 1
+        host.updateTransfers([first])
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    #expect(panel.isHidden)
+    let event = try #require(NSEvent.mouseEvent(with: .mouseMoved, location: .zero, modifierFlags: [],
+        timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 0, pressure: 0))
+    bar.mouseEntered(with: event)
+    #expect(!panel.isHidden)
+    bar.mouseExited(with: event)
+    list.mouseEntered(with: event)
+    try await Task.sleep(for: .milliseconds(180))
+    #expect(!panel.isHidden)
+    list.mouseExited(with: event)
+    try await Task.sleep(for: .milliseconds(180))
+    #expect(panel.isHidden)
+    host.updateTransfers([first, second])
+    #expect(!panel.isHidden)
+    try await Task.sleep(for: .milliseconds(1300))
+    #expect(panel.isHidden)
+    bar.mouseEntered(with: event)
+    #expect(!panel.isHidden)
+    host.updateTransfers([])
+    #expect(panel.isHidden && bar.isHidden)
+}
+
+@Test @MainActor func cuttingAcrossPanesDefersMovingAndKeepsFailedItems() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appending(path: "dimhop-cut-\(UUID())")
+    let dest = root.appending(path: "out")
+    try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+    let sync = SyncCoordinator(stateDirectory: root.appending(path: "state"))
+    let from = BrowserModel(), to = BrowserModel()
+    from.connect(Configuration(), sync: sync, at: root)
+    to.connect(Configuration(), sync: sync, at: dest)
+    let board = NSPasteboard(name: .init("dimhop.cut.\(UUID())"))
+    defer { board.releaseGlobally() }
+    let a = root.appending(path: "a"), b = root.appending(path: "b")
+    let copy = dest.appending(path: "b")
+    try Data("A".utf8).write(to: a)
+    try Data("B".utf8).write(to: b)
+    try Data("existing".utf8).write(to: copy)
+    let ino = try fm.attributesOfItem(atPath: a.path)[.systemFileNumber] as? NSNumber
+    from.cut([a, b].map { BrowserItem(url: $0, directory: false) }, to: board)
+    #expect(fm.fileExists(atPath: a.path))
+    to.paste(from: board)
+    for _ in 0..<100 where to.error == nil { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(to.error != nil)
+    #expect(!fm.fileExists(atPath: a.path))
+    #expect(try fm.attributesOfItem(atPath: dest.appending(path: "a").path)[.systemFileNumber] as? NSNumber == ino)
+    #expect(try Data(contentsOf: copy) == Data("existing".utf8))
+    #expect(fm.fileExists(atPath: b.path))
+    try fm.removeItem(at: copy)
+    to.paste(from: board)
+    for _ in 0..<100 where board.pasteboardItems?.isEmpty == false { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(!fm.fileExists(atPath: b.path))
+    #expect(try Data(contentsOf: copy) == Data("B".utf8))
+    #expect(board.pasteboardItems?.isEmpty != false)
+    #expect(Action.defaults["d"] == .cut && Action.defaults["p"] == .paste && Action.defaults["x"] == nil)
+}
+
+@Test func expandsZipAndCompressedTarWithoutOverwritingOrEscaping() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appending(path: "dimhop-extract-\(UUID())")
+    let src = root.appending(path: "src")
+    try fm.createDirectory(at: src, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+    try Data("hello".utf8).write(to: src.appending(path: "image name.txt"))
+    let tar = URL(fileURLWithPath: "/usr/bin/tar")
+    for (name, args) in [("test.zip", ["--format", "zip", "-cf"]), ("test.tar.gz", ["-czf"])] {
+        let file = root.appending(path: name)
+        _ = try await Subprocess.run(tar, args + [file.path, "-C", src.path, "image name.txt"]).checked("tar")
+        let output = try await Archive.extract(file, in: root)
+        #expect(FileOpening.internalHandler(for: file) == .extract)
+        #expect(output.lastPathComponent == (name == "test.zip" ? "test" : "test 2"))
+        #expect(try Data(contentsOf: output.appending(path: "image name.txt")) == Data("hello".utf8))
+    }
+    let invalid = root.appending(path: "unsafe.tar")
+    try fm.createSymbolicLink(atPath: src.appending(path: "bad-link").path, withDestinationPath: "../../outside")
+    _ = try await Subprocess.run(tar, ["-cf", invalid.path, "-C", src.path, "bad-link"]).checked("tar")
+    await #expect(throws: (any Error).self) { try await Archive.extract(invalid, in: root) }
+    #expect(!fm.fileExists(atPath: root.appending(path: "unsafe").path))
+    #expect(try !fm.contentsOfDirectory(atPath: root.path).contains { $0.hasPrefix(".dimhop-partial-") })
+}
+
+@Test @MainActor func sidebarVisibilitySurvivesStandaloneMediaTabs() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "dimhop-tab-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let config = root.appending(path: "config.toml")
+    try Data("[sidebar]\nvisible = true".utf8).write(to: config)
+    for name in ["a.pdf", "b.pdf"] {
+        let pdf = PDFDocument()
+        pdf.insert(PDFPage(), at: 0)
+        try #require(pdf.write(to: root.appending(path: name)))
+    }
+    let app = DimhopApplication(configuration: .init(file: config), sync: .init(stateDirectory: root.appending(path: "state")))
+    let browser = BrowserWindow(application: app, directory: root, layout: .single)
+    for _ in 0..<100 where browser.model.items.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+    browser.model.selection = Set(browser.model.items.filter { $0.url.pathExtension == "pdf" }.map(\.id))
+    browser.perform(.open)
+    #expect(browser.sidebarVisible)
+    #expect(browser.canPerform(.nextTab) && browser.canPerform(.toggleSidebar))
+    browser.perform(.toggleSidebar)
+    browser.perform(.firstTab)
+    #expect(!browser.sidebarVisible)
+    browser.perform(.lastTab)
+    #expect(!browser.sidebarVisible)
+    browser.perform(.toggleSidebar)
+    browser.perform(.firstTab)
+    #expect(browser.sidebarVisible)
+    browser.window?.orderOut(nil)
+}
+
+
+@Test @MainActor func videoKeysUseOneNativeAVKitTransportInWindowAndFullScreen() async throws {
+    guard let sample = ProcessInfo.processInfo.environment["DIMHOP_TEST_THUMBNAIL_VIDEO"] else { return }
+    let sync = SyncCoordinator(stateDirectory: FileManager.default.temporaryDirectory.appending(path: "dimhop-player-test-" + UUID().uuidString))
+    let model = BrowserModel()
+    let file = URL(fileURLWithPath: sample)
+    let controller = MediaPreviewController(title: "Movie")
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
+    window.contentViewController = controller
+    defer { window.orderOut(nil) }
+    controller.load(.video(.init(url: file, directory: false)), using: model, sync: sync, settings: nil)
+    func player(in view: NSView) -> AVPlayerView? {
+        if let p = view as? AVPlayerView { return p }
+        for child in view.subviews { if let p = player(in: child) { return p } }
+        return nil
+    }
+    for _ in 0..<75 where player(in: controller.view) == nil { try await Task.sleep(for: .milliseconds(20)) }
+    let native = try #require(player(in: controller.view))
+    #expect(controller.handle("Space"))
+    #expect(controller.handle("l"))
+    #expect(native.controlsStyle == .inline)
+    controller.setFullScreenAppearance(true)
+    #expect(controller.handle("h"))
+    #expect(native.controlsStyle == .floating)
+    #expect(player(in: controller.view) === native)
+}
+
+@Test func browsingSiblingCloudProvidersDoesNotEnqueueICloudActivity() throws {
+    try withDirectory { root in
+        let actualCloud = root.appending(path: "Mobile Documents/iCloud")
+        let providers = root.appending(path: "CloudStorage")
+        let nextcloud = providers.appending(path: "Nextcloud")
+        try FileManager.default.createDirectory(at: actualCloud, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: nextcloud, withIntermediateDirectories: true)
+        try Data("third party".utf8).write(to: nextcloud.appending(path: "file.txt"))
+        try FileManager.default.createSymbolicLink(at: actualCloud.appending(path: "alias"), withDestinationURL: nextcloud)
+        for folder in [providers, nextcloud, actualCloud.appending(path: "alias")] {
+            let rows = try BrowserModel.list(folder, search: "", hidden: true, order: .name, ascending: true,
+                                             mirror: nil, inventory: [:], iCloud: actualCloud)
+            #expect(!rows.isEmpty)
+            #expect(rows.allSatisfy { !$0.nativeCloud && !$0.managed && !$0.uploading })
+        }
+        let linked = try BrowserModel.list(actualCloud, search: "", hidden: true, order: .name, ascending: true,
+                                           mirror: nil, inventory: [:], iCloud: actualCloud)
+        #expect(linked.first(where: { $0.name == "alias" })?.nativeCloud == false)
     }
 }

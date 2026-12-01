@@ -1,0 +1,85 @@
+classDiagram
+    direction TB
+
+    class SyncCoordinator {
+        <<MainActor>>
+        +gate: Gate
+        +phases: [String: Phase]
+        +transfers: [String: FileTransferProgress]
+        -workers: [String: Task]
+        -inventories: [String: [String: FileStamp]]
+        -videos: [Directory: VideoCache]
+        +syncNow(id)
+        +stopSync(id)
+        +browse(folder, profile, force)
+        +materialize(file, priority) URL
+        +videoSource(file) RemoteVideoSource
+        -startSyncWorkers()
+    }
+    class SyncEngine {
+        <<Swift struct>>
+        +profile: Configuration.Remote
+        +executable: URL
+        +journalFile: URL
+        +run(inventory, ..., callbacks) SyncOutcome
+        +listDirectory(path) [String: FileStamp]
+        +fetch(path) URL
+        +removeLocalCopy(path, expectedRemote)
+        +videoSource(path, reads) RemoteVideoSource
+    }
+    class Remote["Configuration.Remote"] {
+        <<Swift struct>>
+        +id: String
+        +type: Kind
+        +host: String?
+        +remote_path: String
+        +root: URL
+        +identity(icloud) String
+    }
+    class SyncJournal {
+        <<Codable struct>>
+        +identity: String
+        +entries: [String: Entry]
+        +inventoried: Date?
+        +read(file, identity) SyncJournal
+        +save(file)
+    }
+    class Entry {
+        <<SyncJournal nested>>
+        +local: FileStamp?
+        +remote: FileStamp?
+        +downloaded: Date?
+        +conflict: Bool
+    }
+    class FileStamp {
+        <<Codable struct>>
+        +size: Int64
+        +date: Date
+        +isDirectory: Bool?
+        +matchesCopy(other) Bool
+    }
+    class RcloneSession {
+        <<actor>>
+        +connect(start) RcloneServing
+    }
+    class RcloneDaemon {
+        +job(method, parameters, timeout)
+        +bytes(fs, path, offset, count) Data
+    }
+    class RemoteInventory {
+        <<Codable struct>>
+        +files
+        +directories
+        +trees
+        +read(url, identity)
+        +save(url)
+    }
+
+    SyncCoordinator --> "0..*" SyncEngine : engines
+    SyncCoordinator ..> RemoteInventory : persist browse results
+    SyncEngine *-- "1" Remote : profile
+    SyncEngine --> RcloneSession : session
+    RcloneSession --> RcloneDaemon : per remote
+    SyncEngine ..> SyncJournal : read / save
+    SyncJournal *-- "0..*" Entry : entries
+    Entry --> "0..2" FileStamp : local / remote

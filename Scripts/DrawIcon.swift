@@ -160,6 +160,7 @@ private func render(_ width: Int, _ height: Int, to url: URL, draw: (CGContext) 
           let context = NSGraphicsContext(bitmapImageRep: bitmap) else { throw CocoaError(.fileWriteUnknown) }
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = context
+    context.imageInterpolation = .high
     draw(context.cgContext)
     NSGraphicsContext.restoreGraphicsState()
     guard let data = bitmap.representation(using: .png, properties: [:]) else { throw CocoaError(.fileWriteUnknown) }
@@ -170,7 +171,7 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--variants" {
     try render(1200, 370, to: URL(fileURLWithPath: CommandLine.arguments[2])) { context in
         context.setFillColor(color(0xF1EFF5))
         context.fill(CGRect(x: 0, y: 0, width: 1200, height: 370))
-        for (index, label) in ["A  現行", "B  折り耳", "C  跳躍", "D  キーキャップ"].enumerated() {
+        for (index, label) in ["A  旧アイコン", "B  折り耳", "C  跳躍", "D  キーキャップ"].enumerated() {
             let base = CGFloat(index * 300)
             for (x, y, size) in [(base + 31, 96.0, 238.0), (base + 34, 27.0, 48.0)] {
                 context.saveGState()
@@ -193,14 +194,19 @@ guard CommandLine.arguments.count == 2 else {
     exit(2)
 }
 let destination = URL(fileURLWithPath: CommandLine.arguments[1]).appending(path: "dimhop.iconset")
+let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+    .appending(path: "Sources/Dimhop/Resources/AppIcons/app-icon-amber-black.png")
+guard let icon = NSImage(contentsOf: source) else {
+    fputs("Could not load the default icon from \(source.path)\n", stderr)
+    exit(1)
+}
 try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
 for points in [16, 32, 128, 256, 512] {
     for scale in [1, 2] {
         let pixels = points * scale
         let suffix = scale == 2 ? "@2x" : ""
-        try render(pixels, pixels, to: destination.appending(path: "icon_\(points)x\(points)\(suffix).png")) { context in
-            context.scaleBy(x: CGFloat(pixels) / 1024, y: CGFloat(pixels) / 1024)
-            drawIcon(in: context)
+        try render(pixels, pixels, to: destination.appending(path: "icon_\(points)x\(points)\(suffix).png")) { _ in
+            icon.draw(in: CGRect(x: 0, y: 0, width: pixels, height: pixels))
         }
     }
 }

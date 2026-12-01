@@ -1,12 +1,14 @@
+import AppKit
 import Combine
 import CoreServices
 import Foundation
 import Network
+import ProviderBridge
 
 @MainActor
 final class SyncCoordinator: ObservableObject {
     enum Phase: Equatable {
-        case idle, syncing, ready(Date), failed(String)
+        case idle, queued, paused, syncing, ready(Date), failed(String)
     }
 
     enum Gate: Equatable {
@@ -33,6 +35,8 @@ final class SyncCoordinator: ObservableObject {
     @Published private(set) var conflicts: [String: Int] = [:]
     @Published private(set) var revision = 0
     @Published private(set) var transfers: [String: FileTransferProgress] = [:]
+    @Published var providerRoots: [String: URL] = [:]
+    @Published var providerIssues: [String: String] = [:]
     let iCloud = ICloudTransfers()
     let directoryCache = DirectoryListingCache()
 
@@ -40,20 +44,27 @@ final class SyncCoordinator: ObservableObject {
     private var config = Configuration()
     private var configured = false
     private let monitor = NWPathMonitor()
-    private var addresses = IPv4Subnet.connectedAddresses()
+    private var engines: [String: SyncEngine] = [:]
+    private let makeSession: () -> RcloneSession
+    private let thumbnails = NSCache<NSString, NSImage>()
+    private var thumbnailTasks: [URL: Task<NSImage?, Never>] = [:]
+    private var thumbnailMisses: [URL: Date] = [:]
     private var online: Bool?
     private var power: NSObjectProtocol?
     private var ticker: Task<Void, Never>?
-    private var worker: Task<Void, Never>?
-    private var needsPass = false
-    private var pendingUploads: [String: Set<String>] = [:]
+    private var workers: [String: Task<Void, Never>] = [:]
+    private var queued: Set<String> = []
+    private var requested: [String] = []
+    private var paused: Set<String> = []
+    private static let syncLimit = 3
+    private var activeUploadSelections: [String: Set<String>] = [:]
     private struct UploadRequest {
         var paths: Set<String> = []
-        let progress: FileTransferProgress
+        var progress: FileTransferProgress
         var key: String { "upload-now/" + progress.id.uuidString }
     }
     private var manualUploads: [String: UploadRequest] = [:]
-    private var runningManualUpload = false
+    private var manualWorkers: [String: String] = [:]
     private struct Directory: Hashable {
         let profile: String
         let path: String
@@ -65,28 +76,44 @@ final class SyncCoordinator: ObservableObject {
     private static let listingLifetime: TimeInterval = 600
     private lazy var downloads = DownloadRequests<Directory> { [weak self] in self?.revision += 1 }
     private var folderDownloads: [Directory: Int] = [:]
+    private let reads = DownloadReadQueue()
+    private struct FileRead {
+        let id = UUID()
+        var priority: DownloadPriority
+    }
+    private var fileReads: [Directory: FileRead] = [:]
+    private struct VideoCache {
+        let source: RemoteVideoSource
+        let file: URL
+        var viewers = 1
+        var completion: Task<Void, Never>?
+        var retryAfter = Date.distantPast
+    }
+    private var videos: [Directory: VideoCache] = [:]
+    private var videoOperations: [UUID: Directory] = [:]
     private struct ActiveDownload {
         let cancel: () -> Void
         let wait: () async -> Void
     }
     private var activeDownloads: [UUID: ActiveDownload] = [:]
+    private var providerUploads: [String: UUID] = [:]
     private var uploadPaths: [String: String] = [:]
     private var backgroundReads: [String: String] = [:]
     private var pinnedPaths: [Directory: Date] = [:]
-    private var mutatingProfile: String?
-    private var localCopyRemoval: Task<(path: String, stamp: FileStamp), Error>?
+    private var mutatingProfiles: Set<String> = []
     private var localWatcher: FSEventStreamRef?
     private let stateDirectory: URL
     private var mountCleanup: Task<Void, Never>?
 
-    init(stateDirectory: URL = URL.dimhopSupport.appending(path: "Sync")) {
+    init(stateDirectory: URL = URL.dimhopSupport.appending(path: "Sync"), makeSession: @escaping () -> RcloneSession = { RcloneSession() }) {
+        thumbnails.countLimit = 1024
+        self.makeSession = makeSession
         self.stateDirectory = stateDirectory
         monitor.pathUpdateHandler = { [weak self] path in
             let available = path.status == .satisfied
             Task { @MainActor in
                 self?.online = available
                 self?.updateGate()
-                self?.updateNetworkLocation()
             }
         }
         monitor.start(queue: DispatchQueue(label: "app.dimhop.network"))
@@ -100,27 +127,43 @@ final class SyncCoordinator: ObservableObject {
         monitor.cancel()
         if let power { NotificationCenter.default.removeObserver(power) }
         ticker?.cancel()
-        worker?.cancel()
-        localCopyRemoval?.cancel()
+        for worker in workers.values { worker.cancel() }
         for job in listings.values { job.cancel() }
         for job in activeDownloads.values { job.cancel() }
+        for video in videos.values { video.completion?.cancel() }
         if let localWatcher { Self.stopWatching(localWatcher) }
         mountCleanup?.cancel()
     }
 
-    func configure(_ config: Configuration) {
+    func configure(_ settings: Configuration) {
+        let config = Configuration(general: .init(rclone_path: settings.general?.rclone_path, icloud_path: settings.general?.icloud_path),
+                                   sync: settings.sync, remote: settings.remote)
         guard !configured || config != self.config else { return }
         configured = true
         let old = self.config
         if old.remotes != config.remotes || old.iCloud != config.iCloud { directoryCache.clear() }
+        for task in thumbnailTasks.values { task.cancel() }
+        thumbnails.removeAllObjects()
+        thumbnailMisses.removeAll()
         let closing = Array(downloads.jobs.values)
         let closingOperations = activeDownloads.values.map(\.wait)
-        let closingSync = worker
+        let closingSync = Array(workers.values)
+        let changed = engines.filter { id, engine in
+            !config.remotes.contains(where: { $0.id == id && $0.active && $0 == engine.profile }) ||
+                config.general?.rclone_path != old.general?.rclone_path || config.iCloud != old.iCloud
+        }
+        let shutdown = changed.values.map { engine in Task { await engine.session.shutdown() } }
+        for id in changed.keys { engines[id] = nil }
+        let closingLists = Array(listings.values)
+        let closingVideo = videos.values.compactMap(\.completion)
         self.config = config
-        pendingUploads = [:]
+        activeUploadSelections = [:]
+        requested.removeAll()
+        queued = Set(config.remotes.filter(\.active).map(\.id))
+        paused.formIntersection(config.remotes.filter(\.active).map(\.id))
         for request in manualUploads.values { transfers[request.key] = nil }
         manualUploads = [:]
-        phases = [:]
+        phases = Dictionary(uniqueKeysWithValues: paused.map { ($0, .paused) })
         for profile in config.remotes where profile.active {
             do {
                 try FileManager.default.createDirectory(at: profile.root, withIntermediateDirectories: true)
@@ -129,9 +172,9 @@ final class SyncCoordinator: ObservableObject {
             }
         }
         configureLocalWatch(config.remotes.filter(\.active).map(\.root))
-        worker?.cancel()
-        localCopyRemoval?.cancel()
+        for worker in workers.values { worker.cancel() }
         cancelListings()
+        discardVideoCaches()
         cancelDownloads(DimhopError(tr("同期設定が変更されました。", "Sync settings changed.")))
         inventories = [:]
         conflicts = [:]
@@ -142,8 +185,14 @@ final class SyncCoordinator: ObservableObject {
                 conflicts[profile.id] = journal.entries.values.filter(\.conflict).count
                 listedTrees[Directory(profile: profile.id, path: "")] = journal.inventoried
             }
+            if let index = RemoteInventory.read(indexFile(profile.id), identity: profile.identity(icloud: config.iCloud)) {
+                inventories[profile.id] = index.files
+                listedTrees[Directory(profile: profile.id, path: "")] = nil
+                for (path, date) in index.directories { listed[Directory(profile: profile.id, path: path)] = date }
+                for (path, date) in index.trees { listedTrees[Directory(profile: profile.id, path: path)] = date }
+            }
         }
-        reconcileMounts(config, previous: old, sync: closingSync, downloads: closing, operations: closingOperations)
+        reconcileMounts(config, previous: old, sync: closingSync + shutdown + closingLists + closingVideo, downloads: closing, operations: closingOperations)
         revision += 1
         if old.interval != config.interval || ticker == nil {
             ticker?.cancel()
@@ -151,66 +200,68 @@ final class SyncCoordinator: ObservableObject {
             ticker = Task { [weak self] in
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(interval)) } catch { return }
-                    self?.updateNetworkLocation()
-                    self?.requestSync()
+                        self?.requestSync()
                 }
             }
         }
         requestSync()
     }
 
-    func updateNetworkLocation() {
-        let current = IPv4Subnet.connectedAddresses()
-        guard current != addresses else { return }
-        let old = addresses
-        addresses = current
-        guard config.remotes.contains(where: { $0.active && $0.endpoint(on: old) != $0.endpoint(on: current) }) else { return }
-        worker?.cancel()
-        localCopyRemoval?.cancel()
-        cancelListings(clearCache: false)
-        cancelDownloads(DimhopError(tr("接続先のネットワークが変わりました。", "The network location changed.")))
-        revision += 1
-        requestSync()
+    func credentialsChanged(for id: String) {
+        if let session = engines.removeValue(forKey: id)?.session { Task { await session.shutdown() } }
+        workers[id]?.cancel()
+        syncNow(id)
     }
 
-    private func reconcileMounts(_ settings: Configuration, previous: Configuration, sync: Task<Void, Never>?,
+    private func reconcileMounts(_ settings: Configuration, previous: Configuration, sync: [Task<Void, Never>],
                                  downloads: [Task<Void, Never>], operations: [() async -> Void]) {
-        let registry = stateDirectory.appending(path: "Mirrors.json")
-        let saved = (try? Data(contentsOf: registry)).flatMap { try? JSONDecoder().decode([URL].self, from: $0) } ?? []
-        let prior = Set(saved + previous.remotes.filter(\.active).map(\.root))
-        let current = settings.remotes.map(\.root)
-        let pending = prior.filter { root in
-            !current.contains { isSameOrOverlapping(root, $0) }
+        // Persist identifiers, never user-supplied paths, so an offline configuration edit can be reconciled safely.
+        let registry = stateDirectory.appending(path: "ManagedRemotes.json")
+        let saved = (try? Data(contentsOf: registry)).flatMap { try? JSONDecoder().decode(Set<String>.self, from: $0) } ?? []
+        let current = Set(settings.remotes.map(\.id))
+        let prior = saved.union(previous.remotes.map(\.id))
+        let pending = prior.subtracting(current)
+        func record(_ ids: Set<String>) {
+            do {
+                try FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
+                try JSONEncoder().encode(ids.sorted()).write(to: registry, options: .atomic)
+            } catch { NSLog("dimhop: %@", error.localizedDescription) }
         }
-        let managed = Set(settings.remotes.filter(\.active).map(\.root)).union(prior.filter { !pending.contains($0) })
-        saveMounts(managed.union(pending), at: registry)
+        record(current.union(pending))
         let priorCleanup = mountCleanup
         mountCleanup = Task { [weak self] in
             await priorCleanup?.value
-            await sync?.value
+            for worker in sync { await worker.value }
             for download in downloads { await download.value }
             for operation in operations { await operation() }
-            guard let self, !Task.isCancelled, config == settings else { return }
-            var retry = Set<URL>()
-            for root in pending {
-                do { try removeMirror(root) }
-                catch { retry.insert(root); NSLog("Dimhop: %@", error.localizedDescription) }
+            guard let self, !Task.isCancelled, self.config == settings else { return }
+            RemoteInventory.finishPendingWrites()
+            var retry = Set<String>()
+            for id in pending where id.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"#, options: .regularExpression) != nil {
+                while mutatingProfiles.contains(id) {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    if Task.isCancelled || self.config != settings { return }
+                }
+                do {
+                    let root = previous.remotes.first { $0.id == id }?.root ?? Configuration.Remote.mirrors.appending(path: id)
+                    if previous.remotes.first(where: { $0.id == id })?.backingRoot == nil {
+                        let expected = Configuration.Remote.mirrors.appending(path: id)
+                        guard root.standardizedFileURL.path == expected.standardizedFileURL.path,
+                              root.canonicalDirectory.path == URL.dimhopHome.canonicalDirectory
+                                .appending(path: "Library/Application Support/dimhop/Mirrors").appending(path: id).path else {
+                            throw DimhopError(tr("同期フォルダがリンクに置き換わっています。", "The mirror location is a symbolic link."))
+                        }
+                    }
+                    try removeMirror(root)
+                    for file in [stateDirectory.appending(path: id + ".json"), indexFile(id),
+                                 stateDirectory.appending(path: "Downloads/" + id), stateDirectory.appending(path: "Provider/" + id + ".json"),
+                                 stateDirectory.appending(path: "Thumbnails/" + id)] where FileManager.default.fileExists(atPath: file.path) {
+                        try FileManager.default.removeItem(at: file)
+                    }
+                } catch { retry.insert(id); log(id, "remove", [error.localizedDescription]) }
             }
-            saveMounts(managed.union(retry), at: registry)
+            record(current.union(retry))
         }
-    }
-
-    private func isSameOrOverlapping(_ lhs: URL, _ rhs: URL) -> Bool {
-        lhs.relativePath(in: rhs) != nil || rhs.relativePath(in: lhs) != nil
-            || lhs.canonicalDirectory.relativePath(in: rhs.canonicalDirectory) != nil
-            || rhs.canonicalDirectory.relativePath(in: lhs.canonicalDirectory) != nil
-    }
-
-    private func saveMounts(_ roots: Set<URL>, at file: URL) {
-        do {
-            try FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
-            try JSONEncoder().encode(roots.sorted { $0.path < $1.path }).write(to: file, options: .atomic)
-        } catch { NSLog("Dimhop: %@", error.localizedDescription) }
     }
 
     private func removeMirror(_ root: URL) throws {
@@ -239,8 +290,8 @@ final class SyncCoordinator: ObservableObject {
         if gate == .open {
             requestSync()
         } else {
-            worker?.cancel()
-            localCopyRemoval?.cancel()
+            queued.formUnion(workers.keys)
+            for worker in workers.values { worker.cancel() }
             cancelListings(clearCache: false)
             for (id, phase) in phases where phase == .syncing { phases[id] = .idle }
             cancelDownloads(DimhopError(gate.message))
@@ -265,10 +316,14 @@ final class SyncCoordinator: ObservableObject {
         let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents |
                                            kFSEventStreamCreateFlagIgnoreSelf | kFSEventStreamCreateFlagWatchRoot |
                                            kFSEventStreamCreateFlagNoDefer)
-        guard let stream = FSEventStreamCreate(nil, { _, context, _, eventPaths, _, _ in
+        guard let stream = FSEventStreamCreate(nil, { _, context, count, eventPaths, flags, _ in
             guard let context else { return }
-            let paths = (Unmanaged<NSArray>.fromOpaque(eventPaths).takeUnretainedValue() as? [String] ?? [])
-                .filter { !SyncEngine.ignored($0) }
+            let events = Unmanaged<NSArray>.fromOpaque(eventPaths).takeUnretainedValue() as? [String] ?? []
+            let changes = UInt32(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRenamed |
+                                 kFSEventStreamEventFlagItemModified | kFSEventStreamEventFlagMustScanSubDirs)
+            let paths = events.prefix(count).enumerated().compactMap { index, path in
+                flags[index] & changes != 0 && !SyncEngine.ignored(path) ? path : nil
+            }
             guard !paths.isEmpty else { return }
             let owner = Unmanaged<SyncCoordinator>.fromOpaque(context).takeUnretainedValue()
             Task { @MainActor [weak owner] in owner?.prioritizeUploads(paths.map(URL.local), force: false) }
@@ -285,109 +340,169 @@ final class SyncCoordinator: ObservableObject {
     }
 
     func prioritizeUploads(_ files: [URL], force: Bool) {
-        var queued = false
+        var changes: [String: Set<String>] = [:]
         for file in files {
-            guard let match = profile(for: file) ?? config.remotes.first(where: {
+            guard let profile = profile(for: file) ?? config.remotes.first(where: {
                 $0.active && file.relativePath(in: $0.root.canonicalDirectory) != nil
-            }), let path = file.relativePath(in: match.root) ?? file.relativePath(in: match.root.canonicalDirectory) else { continue }
-            if force {
-                let title = tr("\(match.title) にアップロード", "Uploading to \(match.title)")
-                var request = manualUploads[match.id] ?? UploadRequest(progress: FileTransferProgress(id: UUID(), title: title, total: 1))
-                request.paths.insert(path)
-                manualUploads[match.id] = request
-                publishTransfer(request.progress, for: request.key)
-                queued = true
-            } else {
-                pendingUploads[match.id, default: []].insert(path)
+            }), let path = file.relativePath(in: profile.root) ?? file.relativePath(in: profile.root.canonicalDirectory),
+                  (force || !paused.contains(profile.id)), !SyncEngine.ignored(path),
+                  FileManager.default.fileExists(atPath: file.path) else { continue }
+            changes[profile.id, default: []].insert(path)
+        }
+        for (id, paths) in changes {
+            guard let profile = config.remotes.first(where: { $0.id == id }) else { continue }
+            let title = tr("\(profile.title) にアップロード", "Uploading to \(profile.title)")
+            var request = manualUploads[id] ?? UploadRequest(progress: FileTransferProgress(id: UUID(), title: title, total: 1, cancellable: true))
+            request.paths.formUnion(paths)
+            request.progress.total = request.paths.count
+            manualUploads[id] = request
+            publishTransfer(request.progress, for: request.key)
+            if force { paused.remove(id) }
+            if manualWorkers[id] == nil && uploadPaths[id] == nil && backgroundReads[id] == nil, let worker = workers[id] {
+                queued.insert(id)
+                worker.cancel()
             }
         }
-        // A recursive scan can be stopped immediately. Let an in-flight copy finish first.
-        if queued && !runningManualUpload && uploadPaths.isEmpty && backgroundReads.isEmpty { worker?.cancel() }
-        requestSync()
+        if !changes.isEmpty { revision += 1; startSyncWorkers() }
+    }
+
+    var logsDirectory: URL { RemoteLog.directory(for: stateDirectory) }
+
+    func openLogsDirectory() throws -> URL {
+        try FileManager.default.createDirectory(at: logsDirectory, withIntermediateDirectories: true)
+        return logsDirectory
+    }
+
+    private func log(_ id: String, _ operation: String, _ errors: [String]) {
+        RemoteLog(stateDirectory: stateDirectory, profileID: id).write("ERROR", operation: operation, messages: errors)
+    }
+
+    func syncNow(_ id: String? = nil) {
+        let ids = config.remotes.filter { $0.active && (id == nil || $0.id == id) }.map(\.id)
+        for id in ids {
+            paused.remove(id)
+            if !requested.contains(id) { requested.append(id) }
+            queued.insert(id)
+        }
+        startSyncWorkers()
+    }
+
+    func stopSync(_ id: String) {
+        paused.insert(id)
+        if let token = providerUploads[id] { activeDownloads[token]?.cancel() }
+        requested.removeAll { $0 == id }
+        queued.remove(id)
+        if let request = manualUploads.removeValue(forKey: id) { transfers[request.key] = nil }
+        phases[id] = .paused
+        workers[id]?.cancel()
+        startSyncWorkers()
     }
 
     func requestSync() {
-        needsPass = true
-        let profiles = config.remotes.filter(\.active)
-        guard worker == nil, mutatingProfile == nil, gate == .open, !ProcessInfo.processInfo.isLowPowerModeEnabled, !profiles.isEmpty else { return }
-        let nextManual = manualUploads.min { $0.value.progress.started < $1.value.progress.started }
-        let request = nextManual.flatMap { manualUploads.removeValue(forKey: $0.key) }
-        let pending = request == nil ? pendingUploads : [:]
-        if request == nil { pendingUploads = [:] }
-        needsPass = !manualUploads.isEmpty || !pendingUploads.isEmpty
-        runningManualUpload = request != nil
-        let order: [Configuration.Remote]
-        if let nextManual { order = profiles.filter { $0.id == nextManual.key } }
-        else { order = profiles.filter { pending[$0.id] != nil } + profiles.filter { pending[$0.id] == nil } }
-        pinnedPaths = pinnedPaths.filter { $0.value > Date() }
-        let current = config
-        worker = Task { [weak self] in
-            guard let self else { return }
-            await self.perform(order, config: current, prioritized: pending, manual: request)
-            self.runningManualUpload = false
-            self.worker = nil
-            if self.needsPass { self.requestSync() }
+        for profile in config.remotes where profile.active && !paused.contains(profile.id) && workers[profile.id] == nil {
+            queued.insert(profile.id)
+        }
+        startSyncWorkers()
+        startVideoCompletion()
+    }
+
+    private func startSyncWorkers() {
+        guard gate == .open, !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+        let available = config.remotes.filter {
+            $0.active && !paused.contains($0.id) && !mutatingProfiles.contains($0.id) && workers[$0.id] == nil &&
+                (queued.contains($0.id) || manualUploads[$0.id] != nil)
+        }
+        let manual = available.filter { manualUploads[$0.id] != nil }.sorted {
+            manualUploads[$0.id]!.progress.started < manualUploads[$1.id]!.progress.started
+        }
+        let explicit = requested.compactMap { id in available.first { $0.id == id && manualUploads[id] == nil } }
+        let automatic = available.filter { manualUploads[$0.id] == nil && !requested.contains($0.id) }
+        let ordered = manual + explicit + automatic
+        for profile in ordered {
+            let id = profile.id
+            guard workers.count < Self.syncLimit else {
+                phases[id] = .queued
+                continue
+            }
+            let upload = manualUploads.removeValue(forKey: id)
+            let refresh = upload == nil && requested.contains(id)
+            if upload == nil {
+                queued.remove(id)
+                requested.removeAll { $0 == id }
+            } else if let upload {
+                activeUploadSelections[id] = upload.paths
+                manualWorkers[id] = upload.key
+            }
+            let current = config
+            phases[id] = .syncing
+            workers[id] = Task { [weak self] in
+                guard let self else { return }
+                await perform(profile, config: current, manual: upload, refresh: refresh)
+                workers[id] = nil
+                activeUploadSelections[id] = nil
+                manualWorkers[id] = nil
+                if upload != nil { revision += 1 }
+                startSyncWorkers()
+            }
         }
     }
 
-    private func perform(_ profiles: [Configuration.Remote], config: Configuration,
-                         prioritized: [String: Set<String>], manual: UploadRequest?) async {
-        defer { if let manual { retireTransfer(manual.key) } }
-        for profile in profiles {
-            guard !Task.isCancelled, gate == .open, !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
-            let id = profile.id
-            let root = Directory(profile: id, path: "")
-            let cached = manual != nil || fresh(listedTrees[root]) ? files(for: profile) : nil
-            let progressKey = manual?.key ?? "sync/" + id
-            let protected = Set(pinnedPaths.compactMap { key, time in key.profile == id && time > Date() ? key.path : nil })
-            phases[id] = .syncing
-            do {
-                let engine = try makeEngine(profile, config: config)
-                let began = Date()
-                let outcome = try await Task.detached(priority: .utility) {
-                    try await engine.run(inventory: cached, protectedPaths: protected,
-                                         priorityPaths: prioritized[id] ?? [], uploadSelection: manual?.paths) { [weak self] inventory in
-                        guard !Task.isCancelled else { return }
-                        await self?.publishTree(inventory, under: root, began: began, config: config)
-                    } didTransfer: { [weak self] progress in
-                        guard !Task.isCancelled else { return }
-                        var display = manual?.progress ?? progress
-                        display.total = progress.total
-                        display.completed = progress.completed
-                        await self?.publishTransfer(display, for: progressKey)
-                    } beforeUpload: { [weak self] path in
-                        try await self?.beginUpload(path, for: id, manual: manual != nil)
-                    } didUpload: { [weak self] path, stamp in
-                        await self?.endUpload(path, stamp: stamp, for: id)
-                    } didRead: { [weak self] path, started in
-                        await self?.backgroundDownload(path, for: id, started: started)
-                    }
-                }.valueCancellable()
-                try Task.checkCancellation()
-                guard self.config == config, gate == .open else { return }
-                conflicts[id] = outcome.conflicts
-                phases[id] = outcome.errors.first.map(Phase.failed) ?? .ready(Date())
-                revision += 1
-            } catch is CancellationError {
+    private func perform(_ profile: Configuration.Remote, config: Configuration,
+                         manual: UploadRequest?, refresh: Bool) async {
+        let id = profile.id
+        let root = Directory(profile: id, path: "")
+        let cached = manual != nil || (!refresh && fresh(listedTrees[root])) ? files(for: profile) : nil
+        let progressKey = manual?.key ?? "sync/" + id
+        let protected = Set(pinnedPaths.compactMap { key, time in key.profile == id && time > Date() ? key.path : nil })
+        defer { retireTransfer(progressKey); saveInventory(id) }
+        do {
+            try Task.checkCancellation()
+            let engine = try makeEngine(profile, config: config)
+            let began = Date()
+            let outcome = try await Task.detached(priority: .utility) {
+                try await engine.run(inventory: cached, protectedPaths: protected,
+                                     uploadSelection: manual?.paths) { [weak self] inventory in
+                    guard !Task.isCancelled else { return }
+                    await self?.publishTree(inventory, under: root, began: began, config: config)
+                } didTransfer: { [weak self] progress in
+                    guard !Task.isCancelled else { return }
+                    var display = manual?.progress ?? progress
+                    display.cancellable = true
+                    display.total = progress.total
+                    display.completed = progress.completed
+                    await self?.publishTransfer(display, for: progressKey)
+                } beforeUpload: { [weak self] path in
+                    try await self?.beginUpload(path, for: id, manual: manual != nil)
+                } didUpload: { [weak self] path, stamp in
+                    await self?.endUpload(path, stamp: stamp, for: id)
+                } didRead: { [weak self] path, started in
+                    await self?.backgroundDownload(path, for: id, started: started)
+                }
+            }.valueCancellable()
+            try Task.checkCancellation()
+            guard self.config == config, gate == .open else { return }
+            conflicts[id] = outcome.conflicts
+            phases[id] = outcome.errors.first.map(Phase.failed) ?? .ready(Date())
+            log(id, manual == nil ? "sync" : "upload", outcome.errors)
+            revision += 1
+        } catch {
+            if Task.isCancelled || error is CancellationError {
                 transfers[progressKey] = nil
                 if self.config == config, phases[id] == .syncing { phases[id] = .idle }
-                revision += 1
-                return
-            } catch {
-                guard self.config == config, gate == .open else { return }
+            } else if self.config == config, gate == .open {
                 phases[id] = .failed(error.localizedDescription)
-                revision += 1
+                log(id, manual == nil ? "sync" : "upload", [error.localizedDescription])
             }
-            if manual == nil { retireTransfer(progressKey) }
+            revision += 1
         }
     }
 
     private func beginUpload(_ path: String, for id: String, manual: Bool) async throws {
-        while !downloads.isEmpty || !folderDownloads.isEmpty {
+        while reads.hasForeground || !downloads.isEmpty || !folderDownloads.isEmpty {
             try await Task.sleep(for: .milliseconds(60))
         }
         try Task.checkCancellation()
-        if !manual && !manualUploads.isEmpty { throw CancellationError() }
+        if !manual && manualUploads[id] != nil { throw CancellationError() }
         uploadPaths[id] = path
         revision += 1
     }
@@ -407,6 +522,10 @@ final class SyncCoordinator: ObservableObject {
         transfers[key] = progress
     }
 
+    func progress(for id: String) -> FileTransferProgress? {
+        transfers[manualWorkers[id] ?? "sync/" + id] ?? manualUploads[id]?.progress
+    }
+
     private func retireTransfer(_ key: String) {
         guard let id = transfers[key]?.id else { return }
         Task { [weak self] in
@@ -420,8 +539,11 @@ final class SyncCoordinator: ObservableObject {
     }
 
     private func makeEngine(_ profile: Configuration.Remote, config: Configuration) throws -> SyncEngine {
+        if let engine = engines[profile.id] { return engine }
         let binary = try Executable.locate("rclone", configured: config.general?.rclone_path)
-        return SyncEngine(profile: profile, iCloud: config.iCloud, executable: binary, stateDirectory: stateDirectory, addresses: addresses)
+        let engine = SyncEngine(profile: profile, iCloud: config.iCloud, executable: binary, stateDirectory: stateDirectory, session: makeSession())
+        engines[profile.id] = engine
+        return engine
     }
 
     private func fresh(_ date: Date?) -> Bool {
@@ -439,6 +561,17 @@ final class SyncCoordinator: ObservableObject {
 
     func treePaths(for profile: Configuration.Remote) -> Set<String> {
         Set(listedTrees.keys.compactMap { $0.profile == profile.id ? $0.path : nil })
+    }
+
+    private func indexFile(_ id: String) -> URL { stateDirectory.appending(path: "Listings/").appending(path: id + ".json") }
+
+    private func saveInventory(_ id: String) {
+        guard let profile = config.remotes.first(where: { $0.id == id }) else { return }
+        func timestamps(_ source: [Directory: Date]) -> [String: Date] {
+            Dictionary(uniqueKeysWithValues: source.compactMap { key, date in key.profile == id ? (key.path, date) : nil })
+        }
+        RemoteInventory(identity: profile.identity(icloud: config.iCloud), files: files(for: profile),
+                        directories: timestamps(listed), trees: timestamps(listedTrees)).save(indexFile(id))
     }
 
     private func publishTree(_ entries: [String: FileStamp], under key: Directory, began: Date, config: Configuration) {
@@ -460,11 +593,12 @@ final class SyncCoordinator: ObservableObject {
         }
         inventories[key.profile] = result
         listedTrees[key] = complete ? Date() : nil
+        saveInventory(key.profile)
         revision += 1
     }
 
     func browse(_ folder: URL, in profile: Configuration.Remote, force: Bool = false) {
-        guard gate == .open, mutatingProfile != profile.id, let relative = folder.relativePath(in: profile.root) else { return }
+        guard gate == .open, !mutatingProfiles.contains(profile.id), let relative = folder.relativePath(in: profile.root) else { return }
         let path = files(for: profile).remoteSpelling(of: relative)
         let key = Directory(profile: profile.id, path: path)
         if !force {
@@ -492,6 +626,11 @@ final class SyncCoordinator: ObservableObject {
                     return entries[entry] == nil ? entry : nil
                 })
                 if !removed.isEmpty {
+                    func retained(_ key: Directory) -> Bool {
+                        key.profile != profile.id || !removed.contains { key.path == $0 || key.path.hasPrefix($0 + "/") }
+                    }
+                    listed = listed.filter { retained($0.key) }
+                    listedTrees = listedTrees.filter { retained($0.key) }
                     inventory = inventory.filter { item, _ in
                         guard item.hasPrefix(prefix), let child = item.dropFirst(prefix.count).split(separator: "/").first else { return true }
                         return !removed.contains(prefix + child)
@@ -507,15 +646,16 @@ final class SyncCoordinator: ObservableObject {
                 inventories[profile.id] = inventory
                 listingErrors[key] = nil
                 listed[key] = Date()
+                saveInventory(profile.id)
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
                 listingErrors[key] = error.localizedDescription
+                log(profile.id, "list", [error.localizedDescription])
             }
             listings[key] = nil
             revision += 1
-            if force && listingErrors[key] == nil { requestSync() }
         }
     }
 
@@ -537,10 +677,10 @@ final class SyncCoordinator: ObservableObject {
         return nil
     }
 
-    func withDownload<T>(title: String, count: Int,
+    func withDownload<T>(title: String, count: Int, priority: DownloadPriority = .normal,
                          perform: @escaping @MainActor (DownloadOperation) async throws -> T) async throws -> T {
         try Task.checkCancellation()
-        let operation = DownloadOperation(title: title, count: count) { [weak self] progress in
+        let operation = DownloadOperation(title: title, count: count, priority: priority) { [weak self] progress in
             guard let self, activeDownloads[progress.id] != nil else { return }
             publishTransfer(progress, for: "download/" + progress.id.uuidString)
         }
@@ -565,44 +705,148 @@ final class SyncCoordinator: ObservableObject {
         }
     }
 
-    func cancelTransfer(_ id: UUID) { activeDownloads[id]?.cancel() }
+    func cancelTransfer(_ id: UUID) {
+        if let profile = manualUploads.first(where: { $0.value.progress.id == id })?.key ??
+            config.remotes.first(where: { profile in
+                let key = manualWorkers[profile.id] ?? "sync/" + profile.id
+                return transfers[key]?.id == id && workers[profile.id] != nil
+            })?.id {
+            stopSync(profile)
+            return
+        }
+        if let key = videoOperations[id] { videos.removeValue(forKey: key)?.completion?.cancel() }
+        activeDownloads[id]?.cancel()
+    }
 
-    func materialize(_ file: URL) async throws -> URL {
+    func materialize(_ file: URL, priority: DownloadPriority = .normal) async throws -> URL {
+        try Task.checkCancellation()
         guard gate == .open else { throw DimhopError(gate.message) }
         guard let profile = profile(for: file), let relative = file.relativePath(in: profile.root),
               let remote = inventories[profile.id]?[relative], remote.isDirectory != true else {
             throw DimhopError(tr("同期先にファイルがありません。", "The remote file is unavailable."))
         }
-        guard mutatingProfile != profile.id else {
+        guard !mutatingProfiles.contains(profile.id) else {
             throw DimhopError(tr("リモートの項目を変更中です。", "A remote change is in progress."))
         }
         let path = files(for: profile).remoteSpelling(of: relative)
         let key = Directory(profile: profile.id, path: path)
+        if !downloads.contains(key) || fileReads[key] == nil {
+            fileReads[key] = FileRead(priority: priority)
+        } else if priority == .preview, let read = fileReads[key] {
+            fileReads[key]?.priority = .preview
+            reads.promoteToPreview(read.id)
+        }
+        let readID = fileReads[key]?.id ?? UUID()
+        defer { if !downloads.contains(key), fileReads[key]?.id == readID { fileReads[key] = nil } }
         return try await downloads.request(key) { [self] in
-            let engine = try makeEngine(profile, config: config)
-            let url = try await Task.detached(priority: .userInitiated) { try await engine.fetch(path) }.valueCancellable()
-            try Task.checkCancellation()
-            pinnedPaths[key] = Date().addingTimeInterval(120)
-            requestSync()
-            return url
+            defer { if fileReads[key]?.id == readID { fileReads[key] = nil } }
+            do {
+                let engine = try makeEngine(profile, config: config)
+                let url = try await reads.run(fileReads[key]?.priority ?? priority, id: readID) {
+                    try await Task.detached(priority: .userInitiated) { try await engine.fetch(path) }.valueCancellable()
+                }
+                try Task.checkCancellation()
+                pinnedPaths[key] = Date().addingTimeInterval(120)
+                if !paused.contains(profile.id) { queued.insert(profile.id); startSyncWorkers() }
+                return url
+            } catch {
+                if !Task.isCancelled, !(error is CancellationError) { log(profile.id, "download", [error.localizedDescription]) }
+                throw error
+            }
         }
     }
 
     func videoSource(for file: URL) async throws -> RemoteVideoSource {
         guard gate == .open else { throw DimhopError(gate.message) }
         guard let profile = profile(for: file), let relative = file.relativePath(in: profile.root),
+              !mutatingProfiles.contains(profile.id),
               let stamp = files(for: profile)[relative], stamp.isDirectory != true else {
             throw DimhopError(tr("同期先に動画がありません。", "The remote video is unavailable."))
         }
         let path = files(for: profile).remoteSpelling(of: relative)
-        let engine = try makeEngine(profile, config: config)
-        return try await engine.videoSource(path)
+        let key = Directory(profile: profile.id, path: path)
+        if let saved = retainVideo(key) { return saved }
+        let settings = config
+        let engine = try makeEngine(profile, config: settings)
+        do {
+            let source = try await reads.run(.preview) { try await engine.videoSource(path, reads: reads) }
+            try Task.checkCancellation()
+            guard settings == config, gate == .open, !mutatingProfiles.contains(profile.id) else { throw CancellationError() }
+            if let saved = retainVideo(key) { return saved }
+            videos[key] = VideoCache(source: source, file: file)
+            return source
+        } catch {
+            if !Task.isCancelled, !(error is CancellationError) { log(profile.id, "video", [error.localizedDescription]) }
+            throw error
+        }
+    }
+
+    private func retainVideo(_ key: Directory) -> RemoteVideoSource? {
+        guard let saved = videos[key] else { return nil }
+        videos[key]?.viewers += 1
+        saved.completion?.cancel()
+        return saved.source
+    }
+
+    func releaseVideo(_ source: RemoteVideoSource) {
+        guard let key = videos.first(where: { $0.value.source === source })?.key else { return }
+        videos[key]?.viewers -= 1
+        startVideoCompletion()
+    }
+
+    private func discardVideoCaches() {
+        for video in videos.values { video.completion?.cancel() }
+        videos.removeAll()
+    }
+
+    private func startVideoCompletion() {
+        guard gate == .open, !videos.values.contains(where: { $0.completion != nil }),
+              let (key, video) = videos.first(where: {
+                  $0.value.viewers == 0 && $0.value.retryAfter <= Date() && !mutatingProfiles.contains($0.key.profile)
+              }) else { return }
+        videos[key]?.completion = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if videos[key]?.source === video.source { videos[key]?.completion = nil }
+                revision += 1
+                startVideoCompletion()
+            }
+            guard await video.source.hasBytes, inventories[key.profile]?[key.path] != nil,
+                  !FileManager.default.fileExists(atPath: video.file.path) else {
+                if videos[key]?.viewers == 0 { videos[key] = nil }
+                return
+            }
+            do {
+                try Task.checkCancellation()
+                let title = tr("動画のダウンロードを続行 \(video.file.lastPathComponent)",
+                               "Finishing Download · \(video.file.lastPathComponent)")
+                _ = try await withDownload(title: title, count: 1, priority: .background) { operation in
+                    self.videoOperations[operation.id] = key
+                    defer { self.videoOperations[operation.id] = nil }
+                    return try await video.source.complete { percent in await operation.reportPercent(percent) }
+                }
+                guard videos[key]?.source === video.source else { return }
+                pinnedPaths[key] = Date().addingTimeInterval(120)
+                if videos[key]?.viewers == 0 { videos[key] = nil }
+            } catch {
+                guard videos[key]?.source === video.source else { return }
+                if !Task.isCancelled, !(error is CancellationError) {
+                    log(key.profile, "video download", [error.localizedDescription])
+                    if error is RemoteVideoSource.Stale {
+                        videos[key] = nil
+                    } else {
+                        videos[key]?.retryAfter = Date().addingTimeInterval(config.interval)
+                    }
+                }
+            }
+        }
+        revision += 1
     }
 
     func materializeFolder(_ folder: URL, operation: DownloadOperation) async throws -> URL {
         guard gate == .open else { throw DimhopError(gate.message) }
         guard let profile = profile(for: folder), let relative = folder.relativePath(in: profile.root),
-              !relative.isEmpty, mutatingProfile != profile.id else {
+              !relative.isEmpty, !mutatingProfiles.contains(profile.id) else {
             throw DimhopError(tr("同期フォルダを取得できません。", "Could not download the remote folder."))
         }
         let path = files(for: profile).remoteSpelling(of: relative)
@@ -624,7 +868,7 @@ final class SyncCoordinator: ObservableObject {
             entries = files(for: profile).filter { $0.key.hasPrefix(prefix) }
         } else {
             let began = Date()
-            entries = try await engine.listTree(path)
+            entries = try await reads.run(.normal) { try await engine.listTree(path) }
             try Task.checkCancellation()
             publishTree(entries, under: key, began: began, config: settings)
         }
@@ -666,48 +910,57 @@ final class SyncCoordinator: ObservableObject {
         return inventories[profile.id]?[path] != nil
     }
 
+    func confirmDestination(_ file: URL) async throws {
+        guard let profile = profile(for: file), let path = file.relativePath(in: profile.root) else { return }
+        let id = profile.id
+        guard gate == .open, !paused.contains(id) else { throw DimhopError(tr("移動先の同期が停止中です。", "Destination sync is paused.")) }
+        prioritizeUploads([file], force: false)
+        while manualUploads[id] != nil || manualWorkers[id] != nil {
+            try Task.checkCancellation()
+            guard config.remotes.contains(profile), gate == .open, !paused.contains(id) else { throw CancellationError() }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let engine = try makeEngine(profile, config: config)
+        guard try await Task.detached(priority: .utility, operation: { try engine.isUploaded(path) }).value else {
+            throw DimhopError(tr("移動先への送信を確認できません。元の項目を保持しました。", "Destination upload is unconfirmed. The source has been retained."))
+        }
+    }
+
     func removeLocalCopies(_ files: [URL], title: String) async throws {
-        guard gate == .open else { throw DimhopError(gate.message) }
-        guard mutatingProfile == nil else { throw DimhopError(tr("リモートの項目を変更中です。", "A remote change is in progress.")) }
         guard let first = files.first, let profile = profile(for: first) else { return }
         let id = profile.id
+        guard !mutatingProfiles.contains(id) else {
+            throw DimhopError(tr("リモートの項目を変更中です。", "A remote change is in progress."))
+        }
         let inventory = self.files(for: profile)
-        let paths = try files.map { file in
+        let copies = try files.map { file in
             guard let path = file.relativePath(in: profile.root), let stamp = inventory[path], stamp.isDirectory != true else {
                 throw DimhopError(tr("同期先のコピーを確認できません。", "Could not verify the remote copy.") + " · " + file.lastPathComponent)
             }
-            return inventory.remoteSpelling(of: path)
+            return (inventory.remoteSpelling(of: path), stamp)
         }
         let settings = config
         let engine = try makeEngine(profile, config: settings)
         let transferKey = "changes/" + id
-        var progress = FileTransferProgress(id: UUID(), title: title, total: paths.count)
-        mutatingProfile = id
+        var progress = FileTransferProgress(id: UUID(), title: title, total: copies.count)
+        mutatingProfiles.insert(id)
         publishTransfer(progress, for: transferKey)
-        worker?.cancel()
+        workers[id]?.cancel()
         defer {
-            localCopyRemoval = nil
             retireTransfer(transferKey)
-            mutatingProfile = nil
-            requestSync()
+            mutatingProfiles.remove(id)
+            startSyncWorkers()
+            startVideoCompletion()
             revision += 1
         }
-        await worker?.value
+        await workers[id]?.value
+        await suspendVideoCompletion(for: id)
         for (key, download) in downloads.jobs where key.profile == id { await download.value }
-        for path in paths {
-            guard config == settings, profile.endpoint(on: addresses) == profile.endpoint(on: engine.addresses) else {
-                throw DimhopError(tr("同期先が変更されました。", "The sync destination changed."))
-            }
-            guard gate == .open else { throw DimhopError(gate.message) }
-            let removal = Task.detached(priority: .userInitiated) {
-                try await engine.removeLocalCopy(path)
-            }
-            localCopyRemoval = removal
-            let remote = try await removal.valueCancellable()
-            guard config == settings, profile.endpoint(on: addresses) == profile.endpoint(on: engine.addresses) else {
-                throw CancellationError()
-            }
-            inventories[id, default: [:]].updateListedFiles([remote.path: remote.stamp])
+        for (path, remote) in copies {
+            guard config == settings else { throw CancellationError() }
+            _ = try await Task.detached(priority: .userInitiated) {
+                try engine.removeLocalCopy(path, expectedRemote: remote)
+            }.valueCancellable()
             pinnedPaths[Directory(profile: id, path: path)] = nil
             progress.completed += 1
             publishTransfer(progress, for: transferKey)
@@ -715,12 +968,14 @@ final class SyncCoordinator: ObservableObject {
         }
     }
 
-    func relocate(_ files: [URL], to destinations: [URL?], title: String,
+    func relocate(_ files: [URL], to destinations: [URL?], title: String, showsProgress: Bool = true, copies: [URL: URL] = [:],
                   remaining: (files: [URL], move: @MainActor (URL) async throws -> Void)? = nil) async throws {
         guard gate == .open else { throw DimhopError(gate.message) }
-        guard mutatingProfile == nil else { throw DimhopError(tr("リモートの項目を変更中です。", "A remote change is in progress.")) }
         guard let first = files.first, let profile = profile(for: first) else { return }
         let id = profile.id
+        guard !mutatingProfiles.contains(id) else {
+            throw DimhopError(tr("リモートの項目を変更中です。", "A remote change is in progress."))
+        }
         let inventory = self.files(for: profile)
         let changes = try zip(files, destinations).map { file, target in
             guard let path = file.relativePath(in: profile.root), let expected = inventory[path] else {
@@ -732,40 +987,50 @@ final class SyncCoordinator: ObservableObject {
                 }
                 return parent.isEmpty ? url.lastPathComponent : inventory.remoteSpelling(of: parent) + "/" + url.lastPathComponent
             }
-            return RemoteRelocation(source: inventory.remoteSpelling(of: path), destination: destination, expected: expected)
+            return RemoteRelocation(source: inventory.remoteSpelling(of: path), destination: destination, expected: expected, copiedTo: copies[file])
         }
         let engine = try makeEngine(profile, config: config)
         let transferKey = "changes/" + id
         var progress = FileTransferProgress(id: UUID(), title: title, total: changes.count + (remaining?.files.count ?? 0))
-        mutatingProfile = id
-        publishTransfer(progress, for: transferKey)
-        worker?.cancel()
+        mutatingProfiles.insert(id)
+        if showsProgress { publishTransfer(progress, for: transferKey) }
+        workers[id]?.cancel()
         cancelListings(for: id)
         defer {
-            retireTransfer(transferKey)
-            mutatingProfile = nil
-            requestSync()
+            if showsProgress { retireTransfer(transferKey) }
+            mutatingProfiles.remove(id)
+            if !paused.contains(id) { queued.insert(id) }
+            startSyncWorkers()
+            startVideoCompletion()
             revision += 1
         }
-        await worker?.value
+        await workers[id]?.value
+        await suspendVideoCompletion(for: id)
         for (key, download) in downloads.jobs where key.profile == id { await download.value }
         for change in changes {
             guard gate == .open, config.remotes.contains(profile) else { throw DimhopError(gate.message) }
             try await Task.detached(priority: .userInitiated) { try await engine.relocate(change) }.value
+            let catalogURL = stateDirectory.appending(path: "Provider/" + id + ".json")
+            if FileManager.default.fileExists(atPath: catalogURL.path) {
+                var catalog = try ProviderCatalog.read(catalogURL, identity: profile.identity(icloud: config.iCloud))
+                if let target = change.destination { catalog.move(change.source, to: target) } else { catalog.remove(change.source) }
+                try catalog.save(catalogURL)
+            }
             let prefix = change.source + "/"
             for path in Array(inventories[id]?.keys.map { $0 } ?? []) where path == change.source || path.hasPrefix(prefix) {
                 if let stamp = inventories[id]?.removeValue(forKey: path), let target = change.destination {
                     inventories[id]?[target + path.dropFirst(change.source.count)] = stamp
                 }
             }
+            saveInventory(id)
             progress.completed += 1
-            publishTransfer(progress, for: transferKey)
+            if showsProgress { publishTransfer(progress, for: transferKey) }
         }
         if let remaining {
             for file in remaining.files {
                 try await remaining.move(file)
                 progress.completed += 1
-                publishTransfer(progress, for: transferKey)
+                if showsProgress { publishTransfer(progress, for: transferKey) }
             }
         }
     }
@@ -774,14 +1039,196 @@ final class SyncCoordinator: ObservableObject {
         for (key, job) in listings where key.profile == profile { job.cancel(); listings[key] = nil }
     }
 
+    private func suspendVideoCompletion(for id: String) async {
+        let completions = videos.filter { $0.key.profile == id }.values.compactMap(\.completion)
+        for completion in completions { completion.cancel() }
+        for completion in completions { await completion.value }
+    }
+
+    func thumbnail(for item: BrowserItem) async -> NSImage? {
+        guard !item.directory, let kind = MediaSelection.Kind(item.url), kind != .pdf else { return nil }
+        let remote = profile(for: item.url)
+        if item.iCloudOnly || (remote == nil && ICloudTransfers.isDataless(item.url)) { return nil }
+        if item.remoteOnly, gate != .open { return nil }
+        let key = MediaThumbnail.cacheName(for: item, identity: remote?.identity(icloud: config.iCloud) ?? "")
+        if let cached = thumbnails.object(forKey: key as NSString) { return cached }
+        let dir = remote.map { stateDirectory.appending(path: "Thumbnails/" + $0.id) } ??
+            URL.cachesDirectory.appending(path: "dimhop/Thumbnails")
+        let cache = dir.appending(path: key)
+        if let task = thumbnailTasks[cache] { return await task.value }
+        if let retry = thumbnailMisses[cache], retry > Date() { return nil }
+        let task = Task<NSImage?, Never> {
+            do {
+                var data = await Task.detached(priority: .utility) { try? Data(contentsOf: cache) }.value
+                if data == nil {
+                    if let remote, item.remoteOnly {
+                        guard let path = item.url.relativePath(in: remote.root), let stamp = files(for: remote)[path] else { return nil }
+                        let name = files(for: remote).remoteSpelling(of: path)
+                        data = try await makeEngine(remote, config: config).thumbnail(name, stamp: stamp, reads: reads)
+                    } else {
+                        data = try await MediaThumbnail.local(item.url)
+                    }
+                    try Task.checkCancellation()
+                    if let remote, !config.remotes.contains(remote) { return nil }
+                    if let data {
+                        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                        try data.write(to: cache, options: .atomic)
+                    }
+                }
+                guard let data, let image = NSImage(data: data) else { return nil }
+                thumbnails.setObject(image, forKey: key as NSString)
+                return image
+            } catch {
+                if !Task.isCancelled { thumbnailMisses[cache] = Date().addingTimeInterval(600) }
+                return nil
+            }
+        }
+        thumbnailTasks[cache] = task
+        defer { thumbnailTasks[cache] = nil }
+        return await task.value
+    }
+
+    func visibleURL(_ file: URL) -> URL? {
+        guard let remote = profile(for: file), let root = providerRoots[remote.id], let path = file.relativePath(in: remote.root) else { return nil }
+        return path.isEmpty ? root : root.appending(path: path)
+    }
+
+    func backingURL(_ file: URL) -> URL {
+        for remote in config.remotes where remote.active {
+            guard let root = providerRoots[remote.id], let path = file.relativePath(in: root) else { continue }
+            return path.isEmpty ? remote.root : remote.root.appending(path: path)
+        }
+        return file
+    }
+
+    // Finder and dimhop share the same engines, credentials, rcd sessions, download queue and sync gate.
+    func providerRequest(_ request: ProviderBridge.Request, transaction: URL) async throws -> ProviderBridge.Reply {
+        guard let profile = config.remotes.first(where: { $0.active && $0.id == request.domain }) else {
+            throw ProviderBridge.Failure.missing
+        }
+        let id = profile.id
+        let identity = profile.identity(icloud: config.iCloud)
+        let file = stateDirectory.appending(path: "Provider").appending(path: id + ".json")
+        func read() throws -> ProviderCatalog { try ProviderCatalog.read(file, identity: identity) }
+        func commit(_ catalog: ProviderCatalog) throws {
+            guard self.config.remotes.contains(profile) else { throw ProviderBridge.Failure.missing }
+            try catalog.save(file)
+        }
+        var catalog = try read()
+        if request.operation == .list || request.operation == .item {
+            if request.operation == .item { return .init([try catalog.entry(request.id, title: profile.title)]) }
+            if request.id == ProviderBridge.workingSetID {
+                let known = files(for: profile)
+                let entries = catalog.apply(known, in: nil, complete: knowsTree("", in: profile))
+                try commit(catalog)
+                return .init(entries)
+            }
+            let path = try catalog.path(for: request.id)
+            let folder = path.isEmpty ? profile.root : profile.root.appending(path: path)
+            let cached = hasListing(for: folder, in: profile)
+            browse(folder, in: profile)
+            if !cached {
+                let key = Directory(profile: id, path: path)
+                await listings[key]?.value
+                guard hasListing(for: folder, in: profile) else { throw ProviderBridge.Failure.unavailable }
+            }
+            let prefix = path.isEmpty ? "" : path + "/"
+            let direct = files(for: profile).filter { $0.key.hasPrefix(prefix) && !$0.key.dropFirst(prefix.count).contains("/") }
+            catalog = try read()
+            let entries = catalog.apply(direct, in: path, complete: true)
+            try commit(catalog)
+            return .init(entries)
+        }
+        let original = request.operation == .create ? nil : try catalog.entry(request.id, title: profile.title)
+        guard original?.id != ProviderBridge.rootID else { throw ProviderBridge.Failure.unsupported }
+        if let version = request.version, original?.contentVersion != version { throw ProviderBridge.Failure.changed }
+        let source = try original.map { try catalog.path(for: $0.id) }
+        let engine = try makeEngine(profile, config: config)
+        if request.operation == .fetch, let source, let original {
+            guard gate == .open else { throw ProviderBridge.Failure.unavailable }
+            try await withDownload(title: tr("ダウンロード ", "Downloading ") + original.name, count: 1) { _ in
+                try await self.reads.run(.normal) {
+                    try await engine.providerFetch(source, version: FileStamp(size: original.size, date: original.modified),
+                                                   to: transaction.appending(path: "output"))
+                }
+            }
+            return .init([original])
+        }
+        guard gate == .open, !paused.contains(id), !mutatingProfiles.contains(id) else { throw ProviderBridge.Failure.unavailable }
+        mutatingProfiles.insert(id)
+        workers[id]?.cancel()
+        cancelListings(for: id)
+        defer {
+            mutatingProfiles.remove(id)
+            if config.remotes.contains(profile) {
+                queued.insert(id)
+                startSyncWorkers()
+                revision += 1
+            }
+        }
+        await workers[id]?.value
+        guard config.remotes.contains(profile) else { throw ProviderBridge.Failure.missing }
+        let expected = original.map { FileStamp(size: $0.size, date: $0.modified, isDirectory: $0.directory ? true : nil) }
+        var target = source
+        if request.operation != .delete {
+            guard let parent = request.parent ?? original?.parent, let name = request.name ?? original?.name,
+                  SyncEngine.validRelative(name), !name.contains("/"), !SyncEngine.ignored(name),
+                  try catalog.entry(parent, title: profile.title).directory else { throw ProviderBridge.Failure.unsupported }
+            let parentPath = try catalog.path(for: parent)
+            target = parentPath.isEmpty ? name : parentPath + "/" + name
+            if let source, target?.hasPrefix(source + "/") == true { throw ProviderBridge.Failure.unsupported }
+        }
+        if let source, let expected, request.operation == .delete || source != target {
+            try await engine.relocate(.init(source: source, destination: request.operation == .delete ? nil : target, expected: expected))
+            catalog = try read()
+            let removed = files(for: profile).filter { $0.key == source || $0.key.hasPrefix(source + "/") }
+            for (path, stamp) in removed {
+                inventories[id]?[path] = nil
+                if request.operation != .delete, let target { inventories[id]?[target + path.dropFirst(source.count)] = stamp }
+            }
+            if request.operation == .delete { catalog.remove(source) } else if let target { catalog.move(source, to: target) }
+            try commit(catalog)
+            saveInventory(id)
+        }
+        if request.operation == .delete { return .init() }
+        guard let target else { throw ProviderBridge.Failure.unsupported }
+        let stamp: FileStamp
+        if request.operation == .create || request.hasContents {
+            let input = transaction.appending(path: "input")
+            let directory = request.directory == true
+            if !directory && !request.hasContents { try Data().write(to: input) }
+            uploadPaths[id] = target
+            revision += 1
+            defer { uploadPaths[id] = nil; providerUploads[id] = nil }
+            stamp = try await withDownload(title: tr("アップロード ", "Uploading ") + (request.name ?? original?.name ?? target), count: 1) { operation in
+                self.providerUploads[id] = operation.id
+                return try await engine.providerWrite(target, input: directory ? nil : input, directory: directory, expected: expected)
+            }
+        } else {
+            guard let current = try await engine.providerStamp(target) else { throw ProviderBridge.Failure.missing }
+            stamp = current
+        }
+        inventories[id, default: [:]][target] = stamp
+        catalog = try read()
+        let entry = catalog.observe(target, stamp: stamp)
+        try commit(catalog)
+        saveInventory(id)
+        return .init([entry])
+    }
+
     func isDownloading(_ path: String, in profile: Configuration.Remote) -> Bool {
         downloads.contains(where: { $0.profile == profile.id && ($0.path == path || $0.path.hasPrefix(path + "/")) }) ||
+        videos.contains { key, video in
+            key.profile == profile.id && video.completion != nil && (key.path == path || key.path.hasPrefix(path + "/"))
+        } ||
         folderDownloads.keys.contains { $0.profile == profile.id && ($0.path == path || $0.path.hasPrefix(path + "/")) } ||
         backgroundReads[profile.id].map { $0 == path || $0.hasPrefix(path + "/") } == true
     }
 
     func isUploading(_ path: String, in profile: Configuration.Remote) -> Bool {
-        uploadPaths[profile.id].map { $0 == path || $0.hasPrefix(path + "/") } == true
+        let selections = (manualUploads[profile.id]?.paths ?? []).union(activeUploadSelections[profile.id] ?? [])
+        return uploadPaths[profile.id].map { $0 == path || $0.hasPrefix(path + "/") } == true ||
+            selections.contains { $0.isEmpty || path == $0 || path.hasPrefix($0 + "/") || $0.hasPrefix(path + "/") }
     }
 
 }

@@ -1,0 +1,52 @@
+sequenceDiagram
+    participant Trigger as SettingsView / 自動トリガー
+    participant C as SyncCoordinator
+    participant E as SyncEngine
+    participant J as SyncJournal
+    participant P as RcloneDaemon / rclone rcd
+
+    alt 設定画面から明示的に開始
+        Trigger->>C: syncNow(id)
+        C->>C: requested・queued に登録
+    else 定期起動またはローカル変更
+        Trigger->>C: requestSync() / prioritizeUploads(files)
+    end
+    C->>C: startSyncWorkers()
+    alt ネットワーク・電源・空き枠の条件を満たす
+        Note over C,E: workers[id] に Task を登録<br/>1接続先につき1件、全体で最大3件
+        C-)E: Task.detached → run(inventory, callbacks)
+        E->>P: セッションを取得（初回に rcd 起動）
+        alt 同期を継続
+            E->>J: read(journalFile, identity)
+            J-->>E: entries と inventoried
+            alt 明示的な同期または有効なツリーキャッシュがない
+                E->>P: operations/list (recurse)
+                P-->>E: [path: FileStamp]
+                E-->>C: didList → publishTree
+            else 有効なツリーキャッシュがある
+                Note over C,E: inventories[id] を run に渡して再利用
+            end
+            loop 対象パスごと
+                E->>E: 現在の local・remote を Entry と照合
+                opt アップロードまたは取得が必要
+                    E->>P: operations/copyfile（必要に応じて operations/stat）
+                    P-->>E: job/status の結果
+                    E-->>C: didTransfer / didUpload / didRead
+                end
+            end
+            opt 同期記録が変わった
+                E->>J: save(journalFile)
+            end
+            E-->>C: SyncOutcome またはエラー
+            C->>C: phase・conflicts 更新、失敗を id.log に記録
+        else 実行中に同期を停止
+            Trigger->>C: stopSync(id)
+            C->>C: id を paused に入れて workers[id] を cancel
+            C-->>E: Task のキャンセル
+            E-->>P: job/stop(jobid)
+            E-->>C: ジョブ終了
+        end
+        C->>C: workers[id] を解放して次を開始
+    else オフライン・低電力・待機
+        Note over C: 接続先をキューに保持
+    end

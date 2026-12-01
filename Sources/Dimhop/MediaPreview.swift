@@ -1,6 +1,5 @@
 import AppKit
 import AVKit
-import ImageIO
 import PDFKit
 import UniformTypeIdentifiers
 
@@ -9,14 +8,17 @@ enum MediaSelection {
     case pdf(BrowserItem)
     case video(BrowserItem)
 
-    init?(_ items: [BrowserItem]) {
-        let files = items.filter { !$0.directory }
-        guard let first = files.first else { return nil }
-        let types = files.map { UTType(filenameExtension: $0.url.pathExtension) }
-        if types.allSatisfy({ $0?.conforms(to: .image) == true }) { self = .images(files) }
-        else if types.allSatisfy({ $0?.conforms(to: .pdf) == true }) { self = .pdf(first) }
-        else if files.count == 1, types[0]?.conforms(to: .movie) == true { self = .video(first) }
-        else { return nil }
+    enum Kind: Hashable {
+        case image, pdf, video
+
+        init?(_ url: URL) {
+            let ext = url.pathExtension.lowercased()
+            let type = UTType(filenameExtension: ext)
+            if ext == "svg" || type?.conforms(to: .image) == true { self = .image }
+            else if type?.conforms(to: .pdf) == true { self = .pdf }
+            else if type?.conforms(to: .movie) == true { self = .video }
+            else { return nil }
+        }
     }
 
     var title: String {
@@ -28,9 +30,16 @@ enum MediaSelection {
         }
     }
 
-    var isVideo: Bool {
-        if case .video = self { return true }
-        return false
+    static func presentations(for items: [BrowserItem]) -> [(selection: Self, newTab: Bool)] {
+        let groups = Dictionary(grouping: items) { Kind($0.url) }
+        var documents: [Self] = []
+        if let images = groups[.image] { documents.append(.images(images)) }
+        documents += (groups[.pdf] ?? []).map(Self.pdf)
+        documents += (groups[.video] ?? []).map(Self.video)
+        return documents.map { selection in
+            if case .video = selection { return (selection, true) }
+            return (selection, documents.count > 1)
+        }
     }
 }
 
@@ -39,19 +48,30 @@ final class MediaPreviewController: NSViewController {
     let titleText: String
     var onClose: (() -> Void)?
     private let body = NSView()
+    private var header: NSView?
+    private var separator: NSView?
+    private let positionLabel = NSTextField(labelWithString: "")
+    private var fitButton: NSButton?
+    private var headerTop: NSLayoutConstraint?
+    private var headerBottom: NSLayoutConstraint?
+    private var bodyBelowHeader: NSLayoutConstraint?
+    private var bodyAtTop: NSLayoutConstraint?
     private var content: NSView?
-    private var imageScroll: NSScrollView?
-    private var imageViews: [NSImageView] = []
-    private var imagePosition: (index: Int, offset: CGFloat)?
-    private var pdf: PDFView?
+    private var imagePreview: ImageDocumentPreview?
+    private var pdf: PDFDocumentPreview?
+    private var editor: EditorSession?
+    let isEditor: Bool
+    private var isFullScreen = false
     private var playerView: AVPlayerView?
     private var loader: RemoteVideoLoader?
+    private var releaseVideo: (() -> Void)?
     private var playerStatus: NSKeyValueObservation?
     private var load: Task<Void, Never>?
     private var seekTarget: Double?
 
-    init(title: String) {
+    init(title: String, isEditor: Bool = false) {
         titleText = title
+        self.isEditor = isEditor
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -62,12 +82,13 @@ final class MediaPreviewController: NSViewController {
         let label = NSTextField(labelWithString: titleText)
         label.lineBreakMode = .byTruncatingMiddle
         label.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
-        label.setAccessibilityLabel(tr("プレビュー \(titleText)", "Preview \(titleText)"))
+        label.setAccessibilityLabel(isEditor ? tr("エディタ \(titleText)", "Editor \(titleText)") : tr("プレビュー \(titleText)", "Preview \(titleText)"))
         let close = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: nil) ?? NSImage(),
                              target: self, action: #selector(closePreview))
         close.bezelStyle = .accessoryBarAction
-        close.setAccessibilityLabel(tr("プレビューを閉じる", "Close Preview"))
-        close.toolTip = tr("プレビューを閉じる", "Close Preview")
+        let closeTitle = isEditor ? tr("エディタを閉じる", "Close Editor") : tr("プレビューを閉じる", "Close Preview")
+        close.setAccessibilityLabel(closeTitle)
+        close.toolTip = closeTitle
         let fullScreenTitle = tr("フルスクリーンを切り替える", "Toggle Full Screen")
         let fullScreen = NSButton(image: NSImage(systemSymbolName: "arrow.up.left.and.arrow.down.right",
                                                   accessibilityDescription: fullScreenTitle) ?? NSImage(),
@@ -75,32 +96,81 @@ final class MediaPreviewController: NSViewController {
         fullScreen.bezelStyle = .accessoryBarAction
         fullScreen.toolTip = fullScreenTitle
         fullScreen.setAccessibilityLabel(fullScreenTitle)
-        let header = NSStackView(views: [label, fullScreen, close])
-        header.orientation = .horizontal
-        header.distribution = .fill
-        header.alignment = .centerY
-        header.edgeInsets = NSEdgeInsets(top: 4, left: 12, bottom: 4, right: 8)
+        positionLabel.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        positionLabel.textColor = .secondaryLabelColor
+        positionLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let fit = NSButton(image: NSImage(systemSymbolName: "arrow.down.right.and.arrow.up.left", accessibilityDescription: nil) ?? NSImage(),
+                           target: self, action: #selector(resetZoom))
+        fit.bezelStyle = .accessoryBarAction
+        fit.setContentHuggingPriority(.required, for: .horizontal)
+        fit.setContentCompressionResistancePriority(.required, for: .horizontal)
+        positionLabel.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        fit.toolTip = tr("表示領域に合わせる (0)", "Fit to View (0)")
+        fit.setAccessibilityLabel(fit.toolTip)
+        fit.isHidden = true
+        fitButton = fit
+        let row = NSStackView(views: [label, positionLabel, fit, fullScreen, close])
+        let header = NSVisualEffectView()
+        header.blendingMode = .withinWindow
+        header.material = .headerView
+        header.pin(row)
+        row.orientation = .horizontal
+        row.distribution = .fill
+        row.alignment = .centerY
+        row.edgeInsets = NSEdgeInsets(top: 4, left: 12, bottom: 4, right: 8)
         close.setContentHuggingPriority(.required, for: .horizontal)
         close.setContentCompressionResistancePriority(.required, for: .horizontal)
         fullScreen.setContentHuggingPriority(.required, for: .horizontal)
         fullScreen.setContentCompressionResistancePriority(.required, for: .horizontal)
         let separator = NSBox()
         separator.boxType = .separator
-        for child in [header, separator, body] {
+        for child in [body, separator, header] {
             child.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(child)
             child.leadingAnchor.constraint(equalTo: root.leadingAnchor).isActive = true
             child.trailingAnchor.constraint(equalTo: root.trailingAnchor).isActive = true
         }
+        bodyBelowHeader = body.topAnchor.constraint(equalTo: separator.bottomAnchor)
+        bodyAtTop = body.topAnchor.constraint(equalTo: root.topAnchor)
+        self.header = header
+        self.separator = separator
+        headerTop = header.topAnchor.constraint(equalTo: root.topAnchor)
+        headerBottom = header.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+        root.edgeHover = { [weak self] inside in
+            guard let self, isFullScreen else { return }
+            self.header?.isHidden = !inside
+        }
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: root.topAnchor),
+            headerTop!,
             header.heightAnchor.constraint(equalToConstant: 34),
             separator.topAnchor.constraint(equalTo: header.bottomAnchor),
-            body.topAnchor.constraint(equalTo: separator.bottomAnchor),
+            bodyBelowHeader!,
             body.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
         view = root
     }
+
+    func setFullScreenAppearance(_ enabled: Bool) {
+        _ = view
+        isFullScreen = enabled
+        (enabled ? headerTop : headerBottom)?.isActive = false
+        (enabled ? headerBottom : headerTop)?.isActive = true
+        header?.isHidden = enabled
+        separator?.isHidden = enabled
+        (enabled ? bodyBelowHeader : bodyAtTop)?.isActive = false
+        (enabled ? bodyAtTop : bodyBelowHeader)?.isActive = true
+        playerView?.controlsStyle = enabled ? .floating : .inline
+    }
+
+    private func showPosition(_ page: Int, _ total: Int, _ zoom: CGFloat) {
+        positionLabel.stringValue = "\(page) / \(total)  ·  \(Int((zoom * 100).rounded()))%"
+        positionLabel.toolTip = tr("現在位置と表示領域に対する拡大率", "Current position and zoom relative to fit")
+        fitButton?.isHidden = false
+    }
+
+    @objc private func resetZoom() { _ = handle("0") }
 
     private func show(_ child: NSView) {
         _ = view
@@ -124,9 +194,10 @@ final class MediaPreviewController: NSViewController {
         show(panel)
     }
 
-    func load(_ selection: MediaSelection, using model: BrowserModel, sync: SyncCoordinator) {
+    func load(_ selection: MediaSelection, using model: BrowserModel, sync: SyncCoordinator,
+              settings: Configuration.Preview?) {
         message(tr("プレビューを準備中…", "Preparing Preview…"))
-        load = Task { [weak self] in
+        load = Task { [weak self, sync] in
             do {
                 switch selection {
                 case .images(let items):
@@ -134,30 +205,33 @@ final class MediaPreviewController: NSViewController {
                     let images = try await Task.detached(priority: .userInitiated) {
                         try urls.map { url in
                             try Task.checkCancellation()
-                            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                                    kCGImageSourceCreateThumbnailWithTransform: true,
-                                    kCGImageSourceThumbnailMaxPixelSize: 1800
-                                  ] as CFDictionary) else { throw CocoaError(.fileReadCorruptFile) }
-                            return image
+                            return try PreviewImage.load(url)
                         }
                     }.valueCancellable()
                     try Task.checkCancellation()
-                    self?.showImages(Array(zip(urls, images)))
+                    let preview = ImageDocumentPreview(Array(zip(urls, images)), layout: settings?.image_layout ?? .paged)
+                    self?.imagePreview = preview
+                    preview.onPosition = { [weak self] page, total, zoom in self?.showPosition(page, total, zoom) }
+                    self?.show(preview)
+                    preview.reportPosition()
                 case .pdf(let item):
-                    let url = try await model.localURL(for: item)
+                    let url = try await model.localURLsForPreview([item])[0]
                     try Task.checkCancellation()
                     guard let document = PDFDocument(url: url) else { throw CocoaError(.fileReadCorruptFile) }
-                    self?.showPDF(document)
+                    let preview = PDFDocumentPreview(document, layout: settings?.pdf_layout ?? .paged)
+                    self?.pdf = preview
+                    preview.onPosition = { [weak self] page, total, zoom in self?.showPosition(page, total, zoom) }
+                    self?.show(preview)
+                    preview.reportPosition()
                 case .video(let item):
                     if item.remoteOnly {
                         let source = try await sync.videoSource(for: item.url)
-                        try Task.checkCancellation()
+                        guard let self, !Task.isCancelled else { sync.releaseVideo(source); return }
+                        self.releaseVideo = { [weak sync] in sync?.releaseVideo(source) }
                         let loader = RemoteVideoLoader(source: source, file: item.url)
-                        self?.showVideo(loader.asset(for: item.url), loader: loader)
+                        self.showVideo(loader.asset(for: item.url), loader: loader)
                     } else {
-                        let url = try await model.localURL(for: item)
+                        let url = try await model.localURLsForPreview([item])[0]
                         try Task.checkCancellation()
                         self?.showVideo(AVURLAsset(url: url), loader: nil)
                     }
@@ -170,57 +244,33 @@ final class MediaPreviewController: NSViewController {
         }
     }
 
-    private func showImages(_ images: [(URL, CGImage)]) {
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.drawsBackground = false
-        scroll.setAccessibilityLabel(tr("画像プレビュー", "Image Preview"))
-        let document = FlippedView()
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 16
-        scroll.documentView = document
-        document.translatesAutoresizingMaskIntoConstraints = false
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        document.addSubview(stack)
-        NSLayoutConstraint.activate([
-            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-            stack.topAnchor.constraint(equalTo: document.topAnchor, constant: 16),
-            stack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -16),
-            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -16)
-        ])
-        for (url, image) in images {
-            let picture = NSImageView(image: NSImage(cgImage: image, size: .zero))
-            picture.imageScaling = .scaleProportionallyUpOrDown
-            picture.setAccessibilityLabel(url.lastPathComponent)
-            imageViews.append(picture)
-            stack.addArrangedSubview(picture)
-            picture.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-            picture.heightAnchor.constraint(equalTo: picture.widthAnchor,
-                                            multiplier: CGFloat(image.height) / CGFloat(image.width)).isActive = true
+    func loadEditor(_ item: BrowserItem, using model: BrowserModel, settings: Configuration.Editor?) {
+        message(tr("エディタを準備中…", "Preparing Editor…"))
+        load = Task { [weak self] in
+            do {
+                let session = try EditorSession(settings: settings)
+                let file = try await model.localURL(for: item)
+                try Task.checkCancellation()
+                guard let self else { return }
+                let restoreFocus = hasFocus
+                editor = session
+                session.onExit = { [weak self] in self?.onClose?() }
+                show(session.terminal)
+                view.layoutSubtreeIfNeeded()
+                if restoreFocus { focus() }
+                session.start(file)
+            } catch is CancellationError {
+                if !Task.isCancelled { self?.message(tr("エディタを開く操作を取り消しました。", "Opening the editor was canceled.")) }
+            } catch {
+                if !Task.isCancelled { self?.message(error.localizedDescription) }
+            }
         }
-        imageScroll = scroll
-        show(scroll)
-    }
-
-    private func showPDF(_ document: PDFDocument) {
-        let pdf = PDFView()
-        pdf.displayMode = .singlePageContinuous
-        pdf.displayDirection = .vertical
-        pdf.autoScales = true
-        pdf.document = document
-        pdf.setAccessibilityLabel(tr("PDF プレビュー", "PDF Preview"))
-        self.pdf = pdf
-        show(pdf)
     }
 
     private func showVideo(_ asset: AVAsset, loader: RemoteVideoLoader?) {
         self.loader = loader
         let playerView = AVPlayerView()
-        playerView.controlsStyle = .inline
+        playerView.controlsStyle = isFullScreen ? .floating : .inline
         playerView.allowsPictureInPicturePlayback = true
         playerView.showsFullScreenToggleButton = false
         let item = AVPlayerItem(asset: asset)
@@ -241,33 +291,34 @@ final class MediaPreviewController: NSViewController {
         return responder === view || responder.isDescendant(of: view)
     }
 
-    func focus() { view.window?.makeFirstResponder(view) }
+    var editorHasInput: Bool { editor != nil && hasFocus }
+
+    func focus() { view.window?.makeFirstResponder(editor?.terminal ?? view) }
+    func copyEditorSelection() { editor?.terminal.copy(self) }
+    func pasteIntoEditor() { editor?.terminal.paste(self) }
     func pause() { playerView?.player?.pause() }
 
     func stop() {
         load?.cancel()
+        editor?.stop()
+        editor = nil
         playerStatus?.invalidate()
         pause()
         playerView?.player?.replaceCurrentItem(with: nil)
         loader?.stop()
         loader = nil
+        releaseVideo?()
+        releaseVideo = nil
     }
 
     func handle(_ key: String) -> Bool {
+        if let imagePreview { return imagePreview.handle(key) }
+        if let pdf { return pdf.handle(key) }
         switch key {
-        case "j", "k":
-            let offset = key == "j" ? 1 : -1
-            if let pdf, let document = pdf.document {
-                let current = pdf.currentPage.map { document.index(for: $0) } ?? 0
-                if let page = document.page(at: min(max(current + offset, 0), document.pageCount - 1)) { pdf.go(to: page) }
-            } else if let scroll = imageScroll {
-                stepImages(in: scroll, by: offset)
-            } else {
-                return false
-            }
         case "Space":
             guard let player = playerView?.player else { return false }
             if player.timeControlStatus == .paused { player.play() } else { player.pause() }
+            revealPlaybackControls()
         case "h", "l", "Left", "Right":
             guard let player = playerView?.player else { return false }
             let current = seekTarget ?? player.currentTime().seconds
@@ -276,6 +327,7 @@ final class MediaPreviewController: NSViewController {
             let forward = key == "l" || key == "Right"
             let target = min(max(0, current + (forward ? 10 : -10)), duration.isFinite ? duration : .infinity)
             seekTarget = target
+            revealPlaybackControls()
             let precision = CMTime(seconds: 0.1, preferredTimescale: 600)
             player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: precision, toleranceAfter: precision) { [weak self] _ in
                 Task { @MainActor in
@@ -287,31 +339,38 @@ final class MediaPreviewController: NSViewController {
         return true
     }
 
-    private func stepImages(in scroll: NSScrollView, by step: Int) {
-        guard let document = scroll.documentView, !imageViews.isEmpty else { return }
-        document.layoutSubtreeIfNeeded()
-        let clip = scroll.contentView
-        let y = clip.bounds.minY
-        let tops = imageViews.map { document.convert($0.bounds, from: $0).minY - 16 }
-        let current = imagePosition.flatMap { abs($0.offset - y) < 1 ? $0.index : nil }
-            ?? tops.lastIndex(where: { $0 <= y + 1 }) ?? 0
-        let next = min(max(current + step, 0), tops.count - 1)
-        guard next != current else { return }
-        let proposed = NSRect(origin: NSPoint(x: clip.bounds.minX, y: tops[next]), size: clip.bounds.size)
-        let point = clip.constrainBoundsRect(proposed).origin
-        clip.scroll(to: point)
-        scroll.reflectScrolledClipView(clip)
-        imagePosition = (next, clip.bounds.minY)
+    private func revealPlaybackControls() {
+        guard let playerView else { return }
+        // Re-present AVKit's own transport, with its current playback position and menus.
+        playerView.controlsStyle = .none
+        playerView.controlsStyle = isFullScreen ? .floating : .inline
+        if let window = playerView.window,
+           let movement = NSEvent.mouseEvent(with: .mouseMoved,
+               location: playerView.convert(NSPoint(x: playerView.bounds.midX, y: playerView.bounds.midY), to: nil),
+               modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+               context: nil, eventNumber: 0, clickCount: 0, pressure: 0) {
+            playerView.mouseMoved(with: movement)
+        }
     }
 
     @objc private func closePreview() { onClose?() }
     @objc private func toggleFullScreen() { view.window?.toggleFullScreen(nil) }
 
     private final class FocusSurface: NSView {
+        var edgeHover: ((Bool) -> Void)?
+        private var edge: NSTrackingArea?
         override var acceptsFirstResponder: Bool { true }
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let edge { removeTrackingArea(edge) }
+            let rect = NSRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: min(42, bounds.height))
+            let area = NSTrackingArea(rect: rect, options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow], owner: self, userInfo: nil)
+            addTrackingArea(area)
+            edge = area
+        }
+        override func mouseEntered(with event: NSEvent) { edgeHover?(true) }
+        override func mouseMoved(with event: NSEvent) { edgeHover?(true) }
+        override func mouseExited(with event: NSEvent) { edgeHover?(false) }
     }
 
-    private final class FlippedView: NSView {
-        override var isFlipped: Bool { true }
-    }
 }

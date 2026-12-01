@@ -1,0 +1,79 @@
+classDiagram
+    direction TB
+
+    class DimhopApplication {
+        <<MainActor>>
+        +configuration: ConfigurationStore
+        +sync: SyncCoordinator
+        -browsers: [BrowserWindow]
+        +newWindow(directory, layout)
+        -showSettings()
+    }
+    class ConfigurationStore {
+        <<ObservableObject>>
+        +value: Configuration
+        +issue: String?
+        +reload()
+        +setAppIcon(icon)
+    }
+    class SettingsView {
+        <<SwiftUI View>>
+        -config: ConfigurationStore
+        -sync: SyncCoordinator
+    }
+    class BrowserWindow {
+        <<NSWindowController>>
+        -tabs: [PaneWorkspace]
+        -tabIndex: Int
+        -isNativeFullScreen: Bool
+        -showTab(index)
+        -openItems(files)
+        -setMediaFullScreen(enabled)
+    }
+    class WorkspaceHost {
+        <<NSViewController>>
+        -mounted: PaneWorkspace?
+        +show(workspace)
+        +updateTabs(titles, selected)
+    }
+    class PaneWorkspace {
+        <<NSViewController>>
+        -root: Slot
+        +activePane: FilePane
+        +media: MediaPreviewController?
+        -fullScreenSplit: PaneSplit?
+        +split(pane, next, vertical)
+        +setMediaFullScreen(enabled)
+    }
+    class FilePane {
+        <<NSViewController>>
+        +model: BrowserModel
+        +connect(configuration, sync, directory)
+    }
+    class BrowserModel {
+        <<ObservableObject>>
+        +items: [BrowserItem]
+        +navigation: BrowserNavigation?
+        -sync: SyncCoordinator?
+        +browseRemote(force)
+        +localURLsForPreview(items) [URL]
+    }
+    class MediaPreviewController {
+        <<NSViewController>>
+        -loader: RemoteVideoLoader?
+        -isFullScreen: Bool
+        +load(selection, model, sync)
+        +setFullScreenAppearance(enabled)
+        +stop()
+    }
+
+    DimhopApplication *-- "1" ConfigurationStore : configuration
+    DimhopApplication *-- "0..*" BrowserWindow : browsers
+    DimhopApplication ..> SettingsView : showSettings
+    SettingsView ..> ConfigurationStore : EnvironmentObject
+    BrowserWindow *-- "1" WorkspaceHost : workspace
+    BrowserWindow *-- "1..*" PaneWorkspace : tabs
+    WorkspaceHost --> "0..1" PaneWorkspace : mounted
+    PaneWorkspace --> "1" FilePane : activePane
+    PaneWorkspace *-- "0..1" MediaPreviewController : media
+    FilePane *-- "1" BrowserModel : model

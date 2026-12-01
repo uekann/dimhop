@@ -1,5 +1,4 @@
 import AppKit
-import CryptoKit
 import Foundation
 import Security
 import TOMLDecoder
@@ -14,9 +13,15 @@ struct DimhopError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+extension Bundle {
+    static let dimhopResources = Bundle.main.url(forResource: "Dimhop_Dimhop", withExtension: "bundle")
+        .flatMap { Bundle(url: $0) } ?? .module
+}
+
 extension URL {
     static let dimhopHome = FileManager.default.homeDirectoryForCurrentUser
     static let dimhopSupport = dimhopHome.appending(path: "Library/Application Support/dimhop", directoryHint: .isDirectory)
+    static let fileProviderStorage = dimhopHome.appending(path: "Library/CloudStorage", directoryHint: .isDirectory)
     static let dimhopConflicts = dimhopSupport.appending(path: "Conflicts", directoryHint: .isDirectory)
     static let dimhopConfig = dimhopHome.appending(path: ".config/dimhop/config.toml", directoryHint: .notDirectory)
 
@@ -35,22 +40,10 @@ extension URL {
     }
 }
 
-enum LegacyInstall {
-    static let name = "Vimder"
-    static let slug = name.lowercased()
-    static let support = URL.dimhopHome.appending(path: "Library/Application Support/" + name)
-    static let config = URL.dimhopHome.appending(path: ".config/" + slug + "/config.toml")
-
-    static func copySupportIfNeeded() throws {
-        let fm = FileManager.default
-        guard !fm.fileExists(atPath: URL.dimhopSupport.path), fm.fileExists(atPath: support.path) else { return }
-        try fm.copyItem(at: support, to: .dimhopSupport)
-    }
-}
-
 enum Action: String, Decodable, CaseIterable {
     case none, parent, down, up, open, search, command, jump, help, back, forward, rename, refresh
-    case location, copy, paste, trash, duplicate, preview, download
+    case location, cut, copy, paste, trash, duplicate, extract, preview, download
+    case clearSearch = "clear_search"
     case removeLocalCopy = "remove_local_copy"
     case uploadNow = "upload_now"
     case firstItem = "first_item", lastItem = "last_item", leaveVisual = "leave_visual", info
@@ -73,13 +66,14 @@ enum Action: String, Decodable, CaseIterable {
         .newWindow: "Cmd+N", .newTab: "Cmd+T", .closeTab: "Cmd+W",
         .newFolder: "Cmd+Shift+N", .newFile: "Cmd+Option+N", .open: "Cmd+O",
         .openWith: "Cmd+Option+O", .openInNewTab: "Cmd+Shift+T", .duplicate: "Cmd+D", .info: "Cmd+I",
-        .trash: "Cmd+Delete", .copy: "Cmd+C", .paste: "Cmd+V", .moveHere: "Cmd+Option+V",
+        .trash: "Cmd+Delete", .cut: "Cmd+X", .copy: "Cmd+C", .paste: "Cmd+V", .moveHere: "Cmd+Option+V",
         .copyPath: "Cmd+Option+C", .selectAll: "Cmd+A", .search: "Cmd+F", .location: "Cmd+Shift+G",
         .parent: "Cmd+Up", .back: "Cmd+[", .forward: "Cmd+]", .refresh: "Cmd+R",
         .toggleHidden: "Cmd+Shift+.", .toggleSidebar: "Cmd+Option+S", .togglePathBar: "Cmd+Option+P",
         .toggleStatusBar: "Cmd+/", .splitRight: "Cmd+Ctrl+\\", .splitDown: "Cmd+Ctrl+-",
         .newTabSplitRight: "Cmd+Ctrl+T", .newTabSplitDown: "Cmd+Ctrl+Shift+T",
         .nextTab: "Ctrl+Tab", .previousTab: "Ctrl+Shift+Tab", .closePane: "Cmd+Ctrl+W",
+        .focusNextPane: "Cmd+Ctrl+]",
         .focusSidebar: "Cmd+Ctrl+B", .viewList: "Cmd+2", .viewColumns: "Cmd+3"
     ]
 
@@ -90,8 +84,9 @@ enum Action: String, Decodable, CaseIterable {
             "J": .paneDown, "K": .paneUp, "L": .paneRight, "/": .search, ":": .command,
             "z": .jump, "?": .help, "Return": .rename, "F2": .rename,
             "Up": .up, "Down": .down, "Left": .parent, "Right": .open,
-            "Space": .preview, "o": .openWith, "r": .rename, "x": .trash,
-            "gg": .firstItem, "G": .lastItem, "y": .copy, "p": .paste, "d": .duplicate,
+            "Space": .preview, "o": .openWith, "r": .rename,
+            "Escape": .clearSearch, "Ctrl+[": .clearSearch,
+            "gg": .firstItem, "G": .lastItem, "y": .copy, "p": .paste, "d": .cut,
             "Y": .copyPath, "n": .newFile, "N": .newFolder, "i": .info, "D": .download,
             "m": .moveHere, "M": .moveToOtherPane,
             "v": .splitRight, "s": .splitDown, "w": .focusNextPane, "a": .selectAll,
@@ -112,6 +107,7 @@ enum Action: String, Decodable, CaseIterable {
         case .lastItem: return tr("最後の項目を選択", "Select Last Item")
         case .open: return tr("開く", "Open")
         case .search: return tr("フォルダ内を検索…", "Find in Folder…")
+        case .clearSearch: return tr("検索を解除", "Clear Search")
         case .command: return tr("コマンドを入力…", "Enter Command…")
         case .jump: return tr("zoxide で移動…", "Jump with zoxide…")
         case .help: return tr("キーボードショートカット", "Keyboard Shortcuts")
@@ -120,6 +116,8 @@ enum Action: String, Decodable, CaseIterable {
         case .rename: return tr("名前を変更…", "Rename…")
         case .refresh: return tr("再読み込み", "Reload")
         case .location: return tr("フォルダへ移動…", "Go to Folder…")
+        case .cut: return tr("移動する項目を切り取る", "Cut Items")
+        case .extract: return tr("ここに展開", "Extract Here")
         case .copy: return tr("コピー", "Copy")
         case .paste: return tr("項目をペースト", "Paste Items")
         case .trash: return tr("ゴミ箱に入れる", "Move to Trash")
@@ -174,11 +172,32 @@ enum Action: String, Decodable, CaseIterable {
 }
 
 struct Configuration: Decodable, Equatable {
+    enum CodingKeys: String, CodingKey, CaseIterable { case general, sync, keybindings, visual_keybindings, jumps, sidebar, appearance, app_icon, tabs, preview, editor, remote }
+
     enum Layout: String, Decodable { case single, right, down }
     enum Scheme: String, Decodable { case system, light, dark }
     enum ViewMode: String, Decodable { case list, columns }
+    enum PreviewLayout: String, Decodable { case paged, continuous }
+
+    struct Preview: Decodable, Equatable {
+        enum CodingKeys: String, CodingKey, CaseIterable { case image_layout, pdf_layout }
+
+        var image_layout: PreviewLayout?
+        var pdf_layout: PreviewLayout?
+    }
+
+    struct Editor: Decodable, Equatable {
+        enum CodingKeys: String, CodingKey, CaseIterable { case command, args, font_name, font_size }
+
+        var command: String?
+        var args: [String]?
+        var font_name: String?
+        var font_size: Double?
+    }
 
     struct General: Decodable, Equatable {
+        enum CodingKeys: String, CodingKey, CaseIterable { case start_directory, show_hidden, zoxide_path, zoxide_data_dir, rclone_path, icloud_path }
+
         var start_directory: String?
         var show_hidden: Bool?
         var zoxide_path: String?
@@ -188,11 +207,15 @@ struct Configuration: Decodable, Equatable {
     }
 
     struct Tabs: Decodable, Equatable {
+        enum CodingKeys: String, CodingKey, CaseIterable { case new_tab_layout, new_window_layout }
+
         var new_tab_layout: Layout?
         var new_window_layout: Layout?
     }
 
     struct Appearance: Decodable, Equatable {
+        enum CodingKeys: String, CodingKey, CaseIterable { case scheme, font_name, font_size, list_text_color, list_background_color, alternating_rows, file_icons, default_view }
+
         var scheme: Scheme?
         var font_name: String?
         var font_size: Double?
@@ -217,7 +240,11 @@ struct Configuration: Decodable, Equatable {
     }
 
     struct Sidebar: Decodable, Equatable {
+        enum CodingKeys: String, CodingKey, CaseIterable { case visible, groups, place }
+
         struct Place: Decodable, Equatable {
+            enum CodingKeys: String, CodingKey, CaseIterable { case name, path, key, icon, group, source }
+
             enum Source: String, Decodable { case icloud, remotes, volumes }
             var name: String?
             var path: String?
@@ -228,17 +255,18 @@ struct Configuration: Decodable, Equatable {
         }
         var visible: Bool?
         var groups: [String]?
-        var default_places: [String]?
-        var show_remotes: Bool?
-        var show_volumes: Bool?
         var place: [Place]?
     }
 
     struct Sync: Decodable, Equatable {
+        enum CodingKeys: String, CodingKey, CaseIterable { case interval_seconds }
+
         var interval_seconds: Int?
     }
 
     struct Remote: Decodable, Equatable, Identifiable, Sendable {
+        enum CodingKeys: String, CodingKey, CaseIterable { case id, name, type, host, user, port, domain, remote_path, keep_days, key_file, known_hosts, enabled }
+
         enum Kind: String, Decodable, Sendable { case sftp, smb, icloud }
 
         let id: String
@@ -249,25 +277,18 @@ struct Configuration: Decodable, Equatable {
         var port: Int?
         var domain: String?
         var remote_path: String
-        var local_path: String
+        // Direct construction in tests can supply an isolated backing store. TOML never chooses this path.
+        var backingRoot: URL? = nil
         var keep_days: Int?
         var key_file: String?
         var known_hosts: String?
         var enabled: Bool?
-        var local_network: String?
-        var local_host: String?
-        var local_port: Int?
 
-        var root: URL { .local(local_path) }
+        static var mirrors: URL { URL.dimhopSupport.appending(path: "Mirrors", directoryHint: .isDirectory) }
+        var root: URL { backingRoot ?? Self.mirrors.appending(path: id, directoryHint: .isDirectory) }
         var title: String { name ?? id }
         var active: Bool { enabled != false }
         var symbol: String { type == .icloud ? "icloud" : "externaldrive.connected.to.line.below" }
-
-        func endpoint(on addresses: Set<UInt32>) -> (host: String?, port: Int?) {
-            guard let local_network, let local_host, let subnet = IPv4Subnet(local_network),
-                  addresses.contains(where: subnet.contains) else { return (host, port) }
-            return (local_host, local_port ?? port)
-        }
 
         func identity(icloud: URL) -> String {
             [type.rawValue, host ?? "", user ?? "", port.map(String.init) ?? "", domain ?? "",
@@ -283,9 +304,18 @@ struct Configuration: Decodable, Equatable {
     var jumps: [String: String]?
     var sidebar: Sidebar?
     var appearance: Appearance?
+    var app_icon: AppIcon?
     var tabs: Tabs?
+    var preview: Preview?
+    var editor: Editor?
     var remote: [Remote]?
 
+    var appIcon: AppIcon { app_icon ?? .standard }
+    var withoutAppIcon: Configuration {
+        var settings = self
+        settings.app_icon = nil
+        return settings
+    }
     var interval: TimeInterval { TimeInterval(sync?.interval_seconds ?? 30) }
     var bindings: [String: Action] { Action.defaults.merging(keybindings ?? [:]) { _, value in value } }
     var visualBindings: [String: Action] {
@@ -308,27 +338,13 @@ struct Configuration: Decodable, Equatable {
         place.source == .icloud ? iCloud : place.path.map(URL.local)
     }
 
-    private var builtInPlaces: [String: Sidebar.Place] {
-        return [
-            "home": .init(name: tr("ホーム", "Home"), path: "~", icon: "house"),
-            "desktop": .init(name: tr("デスクトップ", "Desktop"), path: "~/Desktop", icon: "desktopcomputer"),
-            "documents": .init(name: tr("書類", "Documents"), path: "~/Documents", icon: "doc.text"),
-            "downloads": .init(name: tr("ダウンロード", "Downloads"), path: "~/Downloads", icon: "arrow.down.circle"),
-            "applications": .init(name: tr("アプリケーション", "Applications"), path: "/Applications", icon: "square.grid.2x2"),
-            "computer": .init(name: tr("この Mac", "This Mac"), path: "/", icon: "laptopcomputer", group: Self.locationGroup),
-            "icloud": .init(name: "iCloud Drive", icon: "icloud", group: Self.locationGroup, source: .icloud)
-        ]
-    }
+    private static let defaultSidebarPlaces: [Sidebar.Place] = {
+        guard let url = Bundle.dimhopResources.url(forResource: "config", withExtension: "toml"),
+              let data = try? Data(contentsOf: url) else { return [] }
+        return (try? TOMLDecoder().decode(Configuration.self, from: data))?.sidebar?.place ?? []
+    }()
 
-    var sidebarPlaces: [Sidebar.Place] {
-        if sidebar?.default_places == nil, let explicit = sidebar?.place { return explicit }
-        let ids = sidebar?.default_places ?? ["home", "desktop", "documents", "downloads", "applications", "icloud", "computer"]
-        let builtIn = builtInPlaces
-        var places = ids.compactMap { builtIn[$0] } + (sidebar?.place ?? [])
-        if sidebar?.show_remotes != false { places.append(.init(group: Self.locationGroup, source: .remotes)) }
-        if sidebar?.show_volumes != false { places.append(.init(group: Self.locationGroup, source: .volumes)) }
-        return places
-    }
+    var sidebarPlaces: [Sidebar.Place] { sidebar.map { $0.place ?? [] } ?? Self.defaultSidebarPlaces }
 
     var zoxideEnvironment: [String: String]? {
         guard let directory = general?.zoxide_data_dir else { return nil }
@@ -340,19 +356,42 @@ struct Configuration: Decodable, Equatable {
         .local(general?.icloud_path ?? "~/Library/Mobile Documents/com~apple~CloudDocs")
     }
 
+    static func decode(_ data: Data) throws -> Self {
+        let table = try TOMLTable(source: data)
+        func check<K: CodingKey & CaseIterable>(_ table: TOMLTable, _ keys: K.Type, _ prefix: String) throws {
+            let known = Set(K.allCases.map(\.stringValue))
+            if let unknown = table.keys.sorted().first(where: { !known.contains($0) }) {
+                throw DimhopError(tr("未対応の設定項目", "Unknown setting") + " · " + prefix + unknown)
+            }
+        }
+        try check(table, CodingKeys.self, "")
+        if let t = try? table.table(forKey: "general") { try check(t, General.CodingKeys.self, "general.") }
+        if let t = try? table.table(forKey: "sync") { try check(t, Sync.CodingKeys.self, "sync.") }
+        if let t = try? table.table(forKey: "tabs") { try check(t, Tabs.CodingKeys.self, "tabs.") }
+        if let t = try? table.table(forKey: "editor") { try check(t, Editor.CodingKeys.self, "editor.") }
+        if let t = try? table.table(forKey: "preview") { try check(t, Preview.CodingKeys.self, "preview.") }
+        if let t = try? table.table(forKey: "appearance") { try check(t, Appearance.CodingKeys.self, "appearance.") }
+        if let t = try? table.table(forKey: "sidebar") { try check(t, Sidebar.CodingKeys.self, "sidebar.") }
+        if let places = try? table.table(forKey: "sidebar").array(forKey: "place") {
+            for i in 0..<places.count { try check(places.table(atIndex: i), Sidebar.Place.CodingKeys.self, "sidebar.place[\(i)].") }
+        }
+        if let remotes = try? table.array(forKey: "remote") {
+            for i in 0..<remotes.count { try check(remotes.table(atIndex: i), Remote.CodingKeys.self, "remote[\(i)].") }
+        }
+        let value = try TOMLDecoder().decode(Self.self, from: data)
+        try value.validate()
+        return value
+    }
+
     func validate() throws {
         guard (1...3600).contains(interval) else {
             throw DimhopError("sync.interval_seconds は 1〜3600 の範囲で指定してください。")
         }
-        if let size = appearance?.font_size, !(9...30).contains(size) {
+        if [appearance?.font_size, editor?.font_size].compactMap({ $0 }).contains(where: { !(9...30).contains($0) }) {
             throw DimhopError(tr("フォントサイズは 9〜30 pt で指定してください。", "Set the font size to 9–30 pt."))
         }
         for color in [appearance?.list_text_color, appearance?.list_background_color].compactMap({ $0 }) {
             guard Appearance.color(color) != nil else { throw DimhopError("Invalid color · \(color) (#RRGGBB)") }
-        }
-        let defaults = sidebar?.default_places ?? []
-        guard Set(defaults).count == defaults.count, defaults.allSatisfy({ builtInPlaces[$0] != nil }) else {
-            throw DimhopError("Invalid or duplicate sidebar.default_places entry.")
         }
         var jumpKeys = Set((jumps ?? [:]).keys)
         let places = sidebar?.place ?? []
@@ -374,28 +413,23 @@ struct Configuration: Decodable, Equatable {
         if let groups = sidebar?.groups, groups.contains(where: \.isEmpty) || Set(groups).count != groups.count {
             throw DimhopError("sidebar.groups · Group names must be unique and nonempty.")
         }
+        let cloud = iCloud.canonicalDirectory
+        let providers = URL.fileProviderStorage.canonicalDirectory
+        guard cloud.relativePath(in: providers) == nil, providers.relativePath(in: cloud) == nil else {
+            throw DimhopError("general.icloud_path · " + tr("iCloud Drive 自体の場所を指定してください。", "Use the iCloud Drive directory."))
+        }
         var ids = Set<String>()
         var roots: [URL] = []
         for profile in remotes {
             func invalid(_ field: String) -> DimhopError { DimhopError("\(profile.id) · \(field)") }
             guard profile.id.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"#, options: .regularExpression) != nil,
                   ids.insert(profile.id.lowercased()).inserted else { throw invalid("id が重複しているか無効です") }
-            guard profile.local_path.hasPrefix("/") || profile.local_path.hasPrefix("~/"),
-                  profile.root.path != "/" else { throw invalid("local_path は専用フォルダの絶対パスを指定してください") }
             guard profile.keep_days.map({ (0...36500).contains($0) }) ?? true else {
                 throw invalid("keep_days は 0〜36500 の範囲で指定してください")
             }
             guard profile.port.map({ (1...65535).contains($0) }) ?? true else {
                 throw invalid("port は 1〜65535 の範囲で指定してください")
             }
-            if profile.local_network != nil || profile.local_host != nil || profile.local_port != nil {
-                guard profile.type != .icloud, let cidr = profile.local_network, IPv4Subnet(cidr) != nil,
-                      let host = profile.local_host, !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      profile.local_port.map({ (1...65535).contains($0) }) ?? true else {
-                    throw invalid("local_network は IPv4 の CIDR、local_host は LAN アドレスを指定してください")
-                }
-            }
-
             let components = profile.remote_path.split(separator: "/")
             guard !components.contains("."), !components.contains(".."), !profile.remote_path.contains("\0") else {
                 throw invalid("remote_path に . または .. は使用できません")
@@ -417,11 +451,12 @@ struct Configuration: Decodable, Equatable {
 
             guard profile.active else { continue }
             let root = profile.root.canonicalDirectory
-            let prohibited = [URL.dimhopSupport, URL.dimhopConfig.deletingLastPathComponent(), iCloud]
+            let prohibited = [URL.fileProviderStorage, URL.dimhopConfig.deletingLastPathComponent(), iCloud]
+            guard profile.backingRoot != nil || root.path == profile.root.standardizedFileURL.path else { throw invalid("mirror contains a symbolic link") }
             guard (roots + prohibited.map(\.canonicalDirectory)).allSatisfy({
                 root.relativePath(in: $0) == nil && $0.relativePath(in: root) == nil
             }) else {
-                throw invalid("local_path が別の同期フォルダ、iCloud Drive、または設定フォルダと重複しています")
+                throw invalid("同期フォルダが別のストレージと重複しています")
             }
             roots.append(root)
         }
@@ -432,47 +467,25 @@ struct Configuration: Decodable, Equatable {
 final class ConfigurationStore: ObservableObject {
     @Published private(set) var value = Configuration()
     @Published private(set) var issue: String?
-    @Published private(set) var legacyRemoteNames: [String] = []
     private var previous: Data?
     private let file: URL
-    private let legacyFile: URL
 
-    init(file: URL = .dimhopConfig, legacyFile: URL = LegacyInstall.config) {
+    init(file: URL = .dimhopConfig) {
         self.file = file
-        self.legacyFile = legacyFile
         reload()
     }
 
-    private static let previousDefaults: Set<String> = [
-        "22c7389212362d09f79506ca847d66dadfe2fccb8b28d726111adc386c992ff8",
-        "5fd6f48290baf16389b900237aac4f49c96ed11164ee1af15f2bdff651c84432",
-        "6ea64faf9167a35073d981ae1837ac9b6f0c462df874eff2729e70563873ccca",
-        "2193dd0d0f9ab4725d540a9611741f234e03581cf8ca995fa0e8c048d4c1067b",
-        "1d159d33d387220436557a9d9eedef698cca5748c6c69a900ceee943a2991531",
-        "1ad3551466fab0cfe15aaeddf6ca848a14c6c7896eebb13809c9fdc7e40323ca"
-    ]
-
     private static func template() throws -> Data {
-        guard let template = Bundle.module.url(forResource: "config", withExtension: "toml") else {
+        guard let template = Bundle.dimhopResources.url(forResource: "config", withExtension: "toml") else {
             throw DimhopError("config.toml template is missing.")
         }
         return try Data(contentsOf: template)
     }
 
     func ensureFile() throws {
-        if file == .dimhopConfig { try LegacyInstall.copySupportIfNeeded() }
         guard !FileManager.default.fileExists(atPath: file.path) else { return }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if FileManager.default.fileExists(atPath: legacyFile.path) {
-            try FileManager.default.copyItem(at: legacyFile, to: file)
-        } else {
-            try Self.template().write(to: file, options: .withoutOverwriting)
-        }
-    }
-
-    static func isPreviousDefault(_ data: Data) -> Bool {
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        return previousDefaults.contains(digest)
+        try Self.template().write(to: file, options: .withoutOverwriting)
     }
 
     func openReference() {
@@ -488,23 +501,11 @@ final class ConfigurationStore: ObservableObject {
     }
 
     func reload() {
-        defer {
-            let names = missingLegacyRemotes(in: value).map(\.title)
-            if legacyRemoteNames != names { legacyRemoteNames = names }
-        }
         do {
             try ensureFile()
-            var data = try Data(contentsOf: file)
+            let data = try Data(contentsOf: file)
             guard data != previous else { return }
-            if Self.isPreviousDefault(data) {
-                let template = try Self.template()
-                if try Data(contentsOf: file) == data {
-                    try template.write(to: file, options: .atomic)
-                    data = template
-                }
-            }
-            let decoded = try TOMLDecoder().decode(Configuration.self, from: data)
-            try decoded.validate()
+            let decoded = try Configuration.decode(data)
             previous = data
             if decoded != value { value = decoded }
             issue = nil
@@ -514,31 +515,55 @@ final class ConfigurationStore: ObservableObject {
         }
     }
 
-    func importLegacyRemotes() {
-        do {
-            let original = try Data(contentsOf: file)
-            let installed = try TOMLDecoder().decode(Configuration.self, from: original)
-            let missing = missingLegacyRemotes(in: installed)
-            guard !missing.isEmpty else { reload(); return }
-            var combined = original
-            combined.append(Data(("\n\n" + (try missing.map { try $0.tomlBlock() }).joined(separator: "\n\n") + "\n").utf8))
-            try TOMLDecoder().decode(Configuration.self, from: combined).validate()
-            guard try Data(contentsOf: file) == original else {
-                throw DimhopError(tr("設定が別のアプリから変更されました。再読み込みしてください。",
-                                     "The configuration changed in another app. Reload and try again."))
-            }
-            try combined.write(to: file, options: .atomic)
-            reload()
-        } catch {
-            issue = error.localizedDescription
+    func setAppIcon(_ icon: AppIcon) throws {
+        try ensureFile()
+        let original = try Data(contentsOf: file)
+        let installed = try Configuration.decode(original)
+        guard installed.appIcon != icon else { reload(); return }
+
+        let source = String(decoding: original, as: UTF8.self)
+        let literal = "\"" + icon.rawValue + "\""
+        var expected = installed
+        expected.app_icon = icon
+        let updated = try Self.settingAppIcon(literal, in: source, expecting: expected,
+                                             replacing: installed.app_icon != nil)
+        _ = try Configuration.decode(updated)
+        guard try Data(contentsOf: file) == original else {
+            throw DimhopError(tr("設定が別のアプリから変更されました。再読み込みしてください。",
+                                 "The configuration changed in another app. Reload and try again."))
         }
+        try updated.write(to: file, options: .atomic)
+        reload()
     }
 
-    private func missingLegacyRemotes(in configuration: Configuration) -> [Configuration.Remote] {
-        guard let data = try? Data(contentsOf: legacyFile),
-              let legacy = try? TOMLDecoder().decode(Configuration.self, from: data) else { return [] }
-        let existing = Set(configuration.remotes.map { $0.id.lowercased() })
-        return legacy.remotes.filter { !existing.contains($0.id.lowercased()) }
+    private static func settingAppIcon(_ literal: String, in source: String,
+                                       expecting expected: Configuration, replacing: Bool) throws -> Data {
+        if !replacing {
+            let newline = source.contains("\r\n") ? "\r\n" : "\n"
+            return Data(("app_icon = " + literal + newline + source).utf8)
+        }
+
+        // Match string assignments, then let the TOML decoder distinguish the top-level
+        // setting from occurrences inside comments, multiline strings, or other tables.
+        let pattern = #"""
+        (?m)^[\t\x20]*
+        ([A-Za-z0-9_-]+|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*')
+        [\t\x20]*=[\t\x20]*
+        ("{3}(?s:.*?)"{3}|'{3}(?s:.*?)'{3}|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*')
+        (?=[\t\x20]*(?:\x23|$))
+        """#
+        let assignments = try NSRegularExpression(pattern: pattern, options: .allowCommentsAndWhitespace)
+        let decoder = TOMLDecoder()
+        for match in assignments.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
+            guard let key = Range(match.range(at: 1), in: source),
+                  let value = Range(match.range(at: 2), in: source),
+                  (try? decoder.decode(Configuration.self, from: "\(source[key]) = \(literal)"))?.app_icon
+                    == expected.app_icon else { continue }
+            let updated = Data(source.replacingCharacters(in: value, with: literal).utf8)
+            if (try? decoder.decode(Configuration.self, from: updated)) == expected { return updated }
+        }
+        throw DimhopError(tr("app_icon を更新できませんでした。TOML ファイルから変更してください。",
+                             "Could not update app_icon. Edit it in the TOML file."))
     }
 
     func open() {
@@ -551,39 +576,15 @@ final class ConfigurationStore: ObservableObject {
     }
 }
 
-private extension Configuration.Remote {
-    func tomlBlock() throws -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .withoutEscapingSlashes
-        let strings = [
-            ("id", id), ("name", name), ("type", type.rawValue), ("host", host), ("user", user), ("domain", domain),
-            ("remote_path", remote_path), ("local_path", local_path), ("key_file", key_file), ("known_hosts", known_hosts),
-            ("local_network", local_network), ("local_host", local_host)
-        ]
-        var lines = ["[[remote]]"]
-        for (key, value) in strings {
-            if let value { lines.append("\(key) = " + (try String(decoding: encoder.encode(value), as: UTF8.self))) }
-        }
-        for (key, value) in [("port", port), ("keep_days", keep_days), ("local_port", local_port)] {
-            if let value { lines.append("\(key) = \(value)") }
-        }
-        if let enabled { lines.append("enabled = \(enabled)") }
-        return lines.joined(separator: "\n")
-    }
-}
-
 enum Credentials {
-    private static func query(_ profile: Configuration.Remote, service: String = "dimhop") -> [String: Any] {
+    private static func query(_ profile: Configuration.Remote) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "\(service).\(profile.type.rawValue).\(profile.host ?? "").\(profile.port ?? (profile.type == .smb ? 445 : 22))",
+         kSecAttrService as String: "dimhop.\(profile.type.rawValue).\(profile.host ?? "").\(profile.port ?? (profile.type == .smb ? 445 : 22))",
          kSecAttrAccount as String: profile.user ?? profile.id]
     }
 
     static func password(for profile: Configuration.Remote) throws -> String? {
-        if let password = try read(query(profile)) { return password }
-        guard let password = try read(query(profile, service: LegacyInstall.name)) else { return nil }
-        try save(password, for: profile)
-        return password
+        try read(query(profile))
     }
 
     private static func read(_ query: [String: Any]) throws -> String? {
@@ -602,10 +603,8 @@ enum Credentials {
     static func save(_ password: String, for profile: Configuration.Remote) throws {
         let attributes = query(profile)
         if password.isEmpty {
-            for entry in [attributes, query(profile, service: LegacyInstall.name)] {
-                let status = SecItemDelete(entry as CFDictionary)
-                guard status == errSecSuccess || status == errSecItemNotFound else { throw DimhopError("Keychain · \(status)") }
-            }
+            let status = SecItemDelete(attributes as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else { throw DimhopError("Keychain · \(status)") }
             return
         }
         let data = Data(password.utf8)

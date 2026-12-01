@@ -83,6 +83,7 @@ private final class AncestorColumn: NSObject, NSTableViewDataSource, NSTableView
     let scroll = NSScrollView()
     private let table = NSTableView()
     private var items: [BrowserItem] = []
+    private weak var thumbnailModel: BrowserModel?
     private var selected: URL?
     private var read: Task<[BrowserItem], Error>?
     private var work: Task<Void, Never>?
@@ -134,6 +135,7 @@ private final class AncestorColumn: NSObject, NSTableViewDataSource, NSTableView
         lastInventory = model.inventoryRevision
         read?.cancel()
         work?.cancel()
+        thumbnailModel = model
         let read = model.ancestorRead(folder)
         self.read = read
         work = Task { [weak self] in
@@ -152,6 +154,8 @@ private final class AncestorColumn: NSObject, NSTableViewDataSource, NSTableView
         let item = items[row]
         cell.configure(item.name, font: font, color: .labelColor, icon: showsIcons ? item.icon : nil,
                        storage: item.managed ? item.storageBadge : nil)
+        if showsIcons, let model = thumbnailModel { cell.showThumbnail(item, model: model) }
+        cell.alphaValue = BrowserModel.isCut(item.url) ? 0.55 : 1
         return cell
     }
 

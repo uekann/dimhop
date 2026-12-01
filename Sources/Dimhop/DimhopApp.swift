@@ -6,18 +6,27 @@ import SwiftUI
 enum DimhopMain {
     @MainActor
     static func main() {
+        configureKeyboardRepeat()
         let app = NSApplication.shared
-        let delegate = DimhopApplication()
+        let delegate = DimhopApplication(configuration: .init(), sync: .init())
         app.delegate = delegate
         app.setActivationPolicy(.regular)
         withExtendedLifetime(delegate) { app.run() }
+    }
+
+    static func configureKeyboardRepeat() {
+        let defaults = UserDefaults.standard
+        var arguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        arguments["ApplePressAndHoldEnabled"] = false
+        defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
     }
 }
 
 @MainActor
 final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValidation {
-    let configuration = ConfigurationStore()
-    let sync = SyncCoordinator()
+    let configuration: ConfigurationStore
+    let sync: SyncCoordinator
+    private lazy var provider = ProviderHost(sync: sync)
     private var browsers: [BrowserWindow] = []
     private var settingsWindow: NSWindow?
     private var shortcutsWindow: NSWindow?
@@ -25,14 +34,24 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
     private var timer: Timer?
     private var monitor: Any?
 
+    init(configuration: ConfigurationStore, sync: SyncCoordinator) {
+        self.configuration = configuration
+        self.sync = sync
+        super.init()
+    }
+
     private var activeBrowser: BrowserWindow? { NSApp.keyWindow?.windowController as? BrowserWindow }
     private var textEditing: Bool { (NSApp.keyWindow?.firstResponder as? NSTextView)?.isEditable == true }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = false
+        NSApp.applicationIconImage = configuration.value.appIcon.image
         buildMenus(configuration.value)
-        if configuration.issue == nil { sync.configure(configuration.value) }
+        if configuration.issue == nil { sync.configure(configuration.value); provider.configure(configuration.value) }
         sync.$revision.dropFirst().sink { [weak self] _ in
+            if let self { self.provider.changed(); for browser in self.browsers { browser.syncChanged() } }
+        }.store(in: &observation)
+        sync.$providerRoots.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
             if let self { for browser in self.browsers { browser.syncChanged() } }
         }.store(in: &observation)
         sync.$transfers.receive(on: DispatchQueue.main).sink { [weak self] _ in
@@ -50,13 +69,17 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
         var old = configuration.value
         configuration.$value.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] value in
             guard let self else { return }
+            let previous = old
+            old = value
+            if value.appIcon != previous.appIcon { NSApp.applicationIconImage = value.appIcon.image }
+            guard value.withoutAppIcon != previous.withoutAppIcon else { return }
             self.sync.configure(value)
+            self.provider.configure(value)
             self.buildMenus(value)
             for browser in self.browsers {
-                browser.updateConfiguration(value, previous: old)
+                browser.updateConfiguration(value, previous: previous)
                 browser.syncConnected()
             }
-            old = value
         }.store(in: &observation)
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
             NSWorkspace.shared.notificationCenter.publisher(for: name).receive(on: DispatchQueue.main).sink { [weak self] _ in
@@ -67,24 +90,27 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
             Task { @MainActor in
                 guard let self else { return }
                 self.configuration.reload()
-                if self.configuration.issue == nil { self.sync.configure(self.configuration.value) }
-                self.sync.updateNetworkLocation()
+                if self.configuration.issue == nil { self.sync.configure(self.configuration.value); self.provider.configure(self.configuration.value) }
             }
         }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             if let browser = event.window?.sheetParent?.windowController as? BrowserWindow,
-               browser.handleDeleteSheet(event) { return nil }
+               browser.handleDeleteSheet(event) || browser.handleSearchSheet(event) { return nil }
             guard let window = event.window ?? NSApp.keyWindow, window.attachedSheet == nil,
                   let browser = window.windowController as? BrowserWindow else { return event }
             return browser.handle(event) ? nil : event
         }
-        if browsers.isEmpty { newWindow() }
-        NSApp.activate()
+        if !CommandLine.arguments.contains("--file-provider-service") {
+            if browsers.isEmpty { newWindow() }
+            NSApp.activate()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         if let monitor { NSEvent.removeMonitor(monitor) }
         timer?.invalidate()
+        RemoteInventory.finishPendingWrites()
+        RcloneDaemon.stopAll()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -149,7 +175,7 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
         }
 
         let appMenu = menu("dimhop", "dimhop")
-        appMenu.addItem(systemItem(tr("dimhop について", "About dimhop"), #selector(NSApplication.orderFrontStandardAboutPanel(_:)), target: NSApp))
+        appMenu.addItem(systemItem(tr("dimhop について", "About dimhop"), #selector(showAbout), target: self))
         appMenu.addItem(.separator())
         appMenu.addItem(systemItem(tr("設定…", "Settings…"), #selector(showSettings), key: ",", target: self))
         appMenu.addItem(systemItem(tr("TOML 設定を開く", "Open TOML Configuration"), #selector(openConfiguration), target: self))
@@ -171,7 +197,7 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
 
         let file = menu("ファイル", "File")
         add(file, [[.newWindow, .newTab, .newFolder, .newFile], [.open, .openWith, .openInNewTab, .openInOtherPane, .closeTab],
-                   [.info, .preview, .download, .duplicate, .rename, .revealInFinder, .trash]])
+                   [.info, .preview, .download, .extract, .duplicate, .rename, .revealInFinder, .trash]])
         let edit = menu("編集", "Edit")
         edit.addItem(systemItem(tr("取り消す", "Undo"), Selector(("undo:")), key: "z"))
         let redo = systemItem(tr("やり直す", "Redo"), Selector(("redo:")), key: "z")
@@ -179,7 +205,7 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
         edit.addItem(redo)
         edit.addItem(.separator())
         edit.addItem(systemItem(tr("カット", "Cut"), #selector(NSText.cut(_:)), key: "x"))
-        add(edit, [[.copy, .paste, .moveHere, .copyPath, .copyToOtherPane, .moveToOtherPane],
+        add(edit, [[.cut, .copy, .paste, .moveHere, .copyPath, .copyToOtherPane, .moveToOtherPane],
                    [.selectAll, .deselectAll, .visualSelect, .visualMark], [.search]])
 
         let view = menu("表示", "View")
@@ -274,7 +300,7 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(customizeToolbar) { return activeBrowser != nil }
         guard let raw = menuItem.representedObject as? String, let action = Action(rawValue: raw) else { return true }
-        if textEditing && [.copy, .paste, .selectAll].contains(action) {
+        if textEditing && [.cut, .copy, .paste, .selectAll].contains(action) {
             if action == .paste { menuItem.title = tr("ペースト", "Paste") }
             return true
         }
@@ -290,6 +316,7 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
         if textEditing {
             switch action {
             case .copy: NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: item); return
+            case .cut: NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: item); return
             case .paste: NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: item); return
             case .selectAll: NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: item); return
             default: break
@@ -306,9 +333,16 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
 
     @objc private func customizeToolbar() { activeBrowser?.window?.toolbar?.runCustomizationPalette(nil) }
 
+    @objc private func showAbout() {
+        var options: [NSApplication.AboutPanelOptionKey: Any] = [:]
+        options[.applicationIcon] = NSApp.applicationIconImage
+        NSApp.orderFrontStandardAboutPanel(options: options)
+    }
+
     @objc private func showSettings() {
         if let settingsWindow { settingsWindow.makeKeyAndOrderFront(nil); return }
-        let root = SettingsView().environmentObject(configuration).environmentObject(sync)
+        let root = SettingsView(openLogs: { [weak self] in self?.showSyncLogs() })
+            .environmentObject(configuration).environmentObject(sync)
         let host = NSHostingController(rootView: root)
         let window = NSWindow(contentViewController: host)
         window.title = tr("dimhop 設定", "dimhop Settings")
@@ -318,6 +352,19 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
         window.center()
         settingsWindow = window
         window.makeKeyAndOrderFront(nil)
+    }
+
+    private func showSyncLogs() {
+        do {
+            let directory = try sync.openLogsDirectory()
+            if browsers.isEmpty { newWindow() }
+            if let browser = NSApp.mainWindow?.windowController as? BrowserWindow ?? browsers.last {
+                browser.openTab(at: directory)
+                browser.present()
+            }
+        } catch {
+            NSAlert(error: error).runModal()
+        }
     }
 
     func showShortcuts() {

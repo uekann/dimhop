@@ -28,7 +28,7 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
     private var cursorRow: Int?
     private var initializedAppearance = false
     private(set) var viewMode: Configuration.ViewMode = .list
-    private(set) var fileIcons = true
+    private(set) var fileIcons = true { didSet { model.showsThumbnails = fileIcons } }
 
     private struct ColumnState: Equatable {
         let path: String
@@ -39,6 +39,7 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
         let font: NSFont
     }
     private let message = NSTextField(labelWithString: "")
+    private var cutObservation: AnyCancellable?
     private var observation: AnyCancellable?
     private var appearance = Configuration.Appearance()
     private var rows: [BrowserItem] = []
@@ -172,6 +173,7 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
     func connect(_ configuration: Configuration, sync: SyncCoordinator, directory: URL?) {
         _ = view
         if observation == nil {
+            cutObservation = NotificationCenter.default.publisher(for: .dimhopCutChanged).sink { [weak self] _ in self?.table.reloadData() }
             observation = model.objectWillChange
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] in self?.render() }
@@ -309,9 +311,9 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
                 (table.rowView(atRow: nextCursor, makeIfNecessary: false) as? FileRowView)?.withCursor = true
             }
         }
-        if renderedDirectory != model.directory {
-            renderedDirectory = model.directory
-            pathBar.url = model.directory
+        if renderedDirectory != model.visibleDirectory {
+            renderedDirectory = model.visibleDirectory
+            pathBar.url = model.visibleDirectory
             if !fileIcons {
                 pathBar.pathItems = pathBar.pathItems.map { item in
                     item.image = nil
@@ -366,6 +368,8 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
                            ?? (field == .name ? .labelColor : .secondaryLabelColor),
                        icon: field == .name && fileIcons ? item.icon : nil,
                        storage: field == .name && item.managed ? item.storageBadge : nil)
+        cell.alphaValue = BrowserModel.isCut(item.url) ? 0.55 : 1
+        if field == .name && fileIcons { cell.showThumbnail(item, model: model) }
         if field == .size { cell.textField?.alignment = .right }
         return cell
     }
@@ -474,6 +478,7 @@ extension BrowserItem {
         case .uploading: "arrow.up.circle.fill"
         case .downloading: "arrow.down.circle.fill"
         case .remoteOnly: "icloud.and.arrow.down"
+        case .checking: "icloud"
         case .localOnly: "laptopcomputer"
         case .available, nil: "checkmark.icloud"
         }
@@ -507,6 +512,13 @@ final class FileListView: NSTableView {
 }
 
 final class FileCell: NSTableCellView {
+    private var thumbnail: Task<Void, Never>?
+    func showThumbnail(_ item: BrowserItem, model: BrowserModel) {
+        guard !item.directory, MediaSelection.Kind(item.url) != nil else { return }
+        thumbnail = Task { [weak self] in
+            if let image = await model.thumbnail(item), !Task.isCancelled { self?.glyph.image = image }
+        }
+    }
     private let glyph = NSImageView()
     private let badge = NSImageView()
     private let label = NSTextField(labelWithString: "")
@@ -547,6 +559,7 @@ final class FileCell: NSTableCellView {
 
     func configure(_ text: String, font: NSFont, color: NSColor, icon: NSImage? = nil, iconTint: NSColor? = nil,
                    storage: (symbol: NSImage?, description: String)? = nil) {
+        thumbnail?.cancel()
         label.stringValue = text
         label.font = font
         normalColor = color

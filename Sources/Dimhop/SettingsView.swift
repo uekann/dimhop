@@ -7,9 +7,13 @@ struct SettingsView: View {
     @ViewState private var credential: Configuration.Remote?
     @ViewState private var password = ""
     @ViewState private var credentialError: String?
+    @ViewState private var iconError: String?
+    let openLogs: () -> Void
 
     var body: some View {
         Form {
+            iconSettings
+
             Section(tr("設定ファイル", "Configuration")) {
                 LabeledContent("TOML") {
                     Text("~/.config/dimhop/config.toml")
@@ -26,11 +30,6 @@ struct SettingsView: View {
                     Label(issue, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
                         .textSelection(.enabled)
-                }
-                if !config.legacyRemoteNames.isEmpty {
-                    let names = config.legacyRemoteNames.joined(separator: "、")
-                    Text(tr("旧設定だけにある同期先 · \(names)", "Remotes only in the legacy configuration · \(names)"))
-                    Button(tr("未登録の同期先を取り込む", "Import Missing Remotes")) { config.importLegacyRemotes() }
                 }
             }
 
@@ -57,8 +56,9 @@ struct SettingsView: View {
                     profileRow(profile)
                 }
                 HStack {
-                    Button(tr("今すぐ同期", "Sync Now")) { sync.requestSync() }
+                    Button(tr("すべて今すぐ同期", "Sync All Now")) { sync.syncNow() }
                         .disabled(sync.gate != .open || !config.value.remotes.contains(where: \.active))
+                    Button(tr("ログを開く", "Open Logs"), action: openLogs)
                     if FileManager.default.fileExists(atPath: URL.dimhopConflicts.path) ||
                         sync.conflicts.values.contains(where: { $0 > 0 }) {
                         Button(tr("競合のコピーを表示", "Show Conflict Copies")) { NSWorkspace.shared.open(.dimhopConflicts) }
@@ -106,6 +106,54 @@ struct SettingsView: View {
         }
     }
 
+    private var iconSettings: some View {
+        let icon = config.value.appIcon
+        return Section(tr("アプリアイコン", "App Icon")) {
+            HStack(spacing: 16) {
+                if let image = icon.image {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .frame(width: 76, height: 76)
+                        .accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker(tr("配色", "Color"), selection: Binding(
+                        get: { config.value.appIcon.palette },
+                        set: { setIcon(.init(palette: $0, background: config.value.appIcon.background)) }
+                    )) {
+                        ForEach(AppIcon.Palette.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    Picker(tr("背景", "Background"), selection: Binding(
+                        get: { config.value.appIcon.background },
+                        set: { setIcon(.init(palette: config.value.appIcon.palette, background: $0)) }
+                    )) {
+                        ForEach(AppIcon.Background.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                }
+            }
+            Text(tr("起動中の Dock と「dimhop について」のアイコンに反映します。",
+                    "Changes the icon in the Dock while dimhop is running and in About dimhop."))
+                .foregroundStyle(.secondary)
+            if let iconError {
+                Label(iconError, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    private func setIcon(_ icon: AppIcon) {
+        do {
+            try config.setAppIcon(icon)
+            iconError = nil
+        } catch {
+            iconError = error.localizedDescription
+        }
+    }
+
     private func profileRow(_ profile: Configuration.Remote) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -119,11 +167,23 @@ struct SettingsView: View {
                     }
                     .help(tr("macOS キーチェーンのパスワードを設定", "Set a password in macOS Keychain"))
                 }
+                if let location = sync.providerRoots[profile.id] {
+                    Button(tr("Finder で開く", "Open in Finder")) { NSWorkspace.shared.activateFileViewerSelecting([location]) }
+                }
+                if profile.active {
+                    Button(tr("今すぐ同期", "Sync Now")) { sync.syncNow(profile.id) }
+                        .disabled(sync.gate != .open || sync.phases[profile.id] == .syncing)
+                    Button(tr("同期を停止", "Stop Sync")) { sync.stopSync(profile.id) }
+                        .disabled(sync.phases[profile.id] == .paused)
+                }
             }
-            Text(profile.type.rawValue.uppercased() + " · " + profile.local_path)
+            Text(profile.type.rawValue.uppercased() + " · " + (sync.providerRoots[profile.id] ?? profile.root).path)
                 .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
+            if let issue = sync.providerIssues[profile.id] {
+                Text(tr("Finder への登録", "Finder Registration") + " · " + issue).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+            }
             HStack(spacing: 8) {
                 if profile.active {
                     phase(sync.phases[profile.id] ?? .idle)
@@ -139,6 +199,15 @@ struct SettingsView: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+            if let progress = sync.progress(for: profile.id), sync.phases[profile.id] == .syncing {
+                if let fraction = progress.fraction {
+                    ProgressView(value: Double(fraction), total: 100) { Text(progress.summary) }
+                } else {
+                    ProgressView(value: Double(progress.completed), total: Double(max(1, progress.total))) {
+                        Text(progress.summary)
+                    }
+                }
+            }
         }
         .padding(.vertical, 4)
     }
@@ -148,6 +217,10 @@ struct SettingsView: View {
         switch phase {
         case .idle:
             Text(tr("待機中", "Waiting"))
+        case .queued:
+            Text(tr("同期の順番待ち", "Queued"))
+        case .paused:
+            Label(tr("同期停止中", "Paused"), systemImage: "pause.circle")
         case .syncing:
             Label(tr("同期中", "Syncing"), systemImage: "arrow.triangle.2.circlepath")
         case .ready(let last):
@@ -164,7 +237,7 @@ struct SettingsView: View {
         do {
             try Credentials.save(password, for: profile)
             credential = nil
-            sync.requestSync()
+            sync.credentialsChanged(for: profile.id)
         } catch {
             credentialError = error.localizedDescription
         }

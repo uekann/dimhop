@@ -1,0 +1,57 @@
+sequenceDiagram
+    participant V as MediaPreviewController
+    participant C as SyncCoordinator
+    participant E as SyncEngine
+    participant AV as AVKit
+    participant L as RemoteVideoLoader
+    participant S as RemoteVideoSource
+    participant Q as DownloadReadQueue
+    participant P as RcloneDaemon / rclone rcd
+
+    V->>C: videoSource(for: file)
+    alt VideoCache がある
+        C->>C: viewers += 1、進行中の残り取得をキャンセル
+    else 新しいプレビュー
+        C->>Q: run(.preview)
+        Q->>E: videoSource(path, reads)
+        E->>P: operations/stat（必要なら親を一覧）
+        E->>S: 一時ファイルを作成、fetch と install を渡す
+        E-->>C: RemoteVideoSource
+        C->>C: videos[Directory] に保持
+    end
+    C-->>V: RemoteVideoSource
+    V->>L: asset(for: file)
+    L-->>V: AVURLAsset（resourceLoader に delegate を設定）
+    V->>AV: AVPlayerItem(asset:)
+
+    loop AVKit が必要なバイト範囲を要求
+        AV->>L: shouldWaitForLoadingOfRequestedResource
+        L->>S: bytes(at: offset, until: end)
+        opt 2 MiB ブロックが未取得
+            S->>Q: run(.preview)
+            Q->>P: HTTP GET + Range
+            P-->>Q: バイト列
+            Q-->>S: Data
+            S->>S: FileHandle で書き込み、chunks を更新
+        end
+        S-->>L: FileHandle から要求部分を返す
+        L-->>AV: respond(with:) → finishLoading()
+    end
+
+    V->>L: stop() → 未完了の読み取りを取り消す
+    V->>C: releaseVideo(source)
+    C->>C: viewers -= 1
+    opt 最後のプレビューが閉じ、通信可能で取得済みの断片がある
+        C->>S: withDownload(.background) → complete(report)
+        loop chunks にない範囲だけ
+            S->>Q: run(.background)
+            Q->>P: HTTP GET + Range
+            P-->>Q: バイト列
+            Q-->>S: Data
+        end
+        S->>Q: install → run(.background)
+        Q->>P: operations/stat
+        Note over S,P: 内容が揃いリモートの FileStamp が一致したら<br/>一時ファイルをミラーへ移し、DownloadReceipt を書く
+        S-->>C: ローカル URL
+        C->>C: revision 更新
+    end

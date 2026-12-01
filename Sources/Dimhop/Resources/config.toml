@@ -1,6 +1,8 @@
 # Dimhop の設定
 # 保存すると自動で読み込みます。# で始まる行は説明または例です。
 # ファイルパスには絶対パス、~/ で始まるパスを指定できます。
+# 設定画面からも変更できます。「色-背景」の形式で、色: amber / sage / blue-gray / rose、背景: black / white。
+app_icon = "amber-black"
 
 [general]
 start_directory = "~"          # 新規ウインドウで最初に開くフォルダ
@@ -13,6 +15,16 @@ show_hidden = false            # ドットファイルなどを表示
 [tabs]
 new_tab_layout = "single"      # single = 1 ペイン、right = 左右、down = 上下
 new_window_layout = "single"   # single / right / down
+
+[preview]
+image_layout = "paged"         # paged = 1 枚ずつ、continuous = 縦に並べる
+pdf_layout = "paged"           # paged = 1 ページずつ、continuous = 縦に並べる
+
+[editor]
+command = "vim"                # 実行ファイル名 (例: nano) または絶対パス
+# args = ["-u", "NONE"]        # ファイルパスより前に追加で渡す引数
+# font_name = "UDEV Gothic NF" # 省略時はインストール済み Nerd Font を優先。Powerline 記号と日本語は別フォントで補完
+font_size = 13                 # 9〜30 pt
 
 [appearance]
 scheme = "system"              # system / light / dark
@@ -115,6 +127,8 @@ interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モ
 # "Cmd+Shift+G" = "location"    # パス入力
 # "/" = "search"               # 現在のフォルダ直下を絞り込み
 # "Cmd+F" = "search"
+# Escape = "clear_search"
+# "Ctrl+[" = "clear_search"
 # ":" = "command"              # 例: :sort type、:sort date、:sort date modify desc
 # z = "jump"                   # zoxide。入力なしで Return を押すとホームへ
 # "?" = "help"
@@ -141,6 +155,7 @@ interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モ
 # K = "pane_up"
 # L = "pane_right"
 # w = "focus_next_pane"
+# "Cmd+Ctrl+]" = "focus_next_pane" # 内蔵エディタからファイル一覧に戻るときも使用可能
 # b = "focus_sidebar"         # b で戻る。サイドバーでは j/k で移動し l/Return で開く
 # "Cmd+Ctrl+B" = "focus_sidebar"
 
@@ -152,9 +167,9 @@ interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モ
 # r = "rename"
 # F2 = "rename"
 # Return = "rename"
-# x = "trash"                 # 対象を確認してからゴミ箱へ
+# d = "cut"                   # p を押した場所へ移動。確定までは元の場所に保持
 # "Cmd+Delete" = "trash"
-# d = "duplicate"
+# "Cmd+X" = "cut"
 # "Cmd+D" = "duplicate"
 # y = "copy"
 # "Cmd+C" = "copy"
@@ -181,7 +196,8 @@ interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モ
 # "Cmd+Option+P" = "toggle_path_bar"
 # "Cmd+/" = "toggle_status_bar"
 
-# 既定キーのないアクションを割り当てる例
+# 既定キーのないアクション
+# "e" = "extract"を割り当てる例
 # "Cmd+Ctrl+U" = "upload_now" # 選択したファイルやフォルダを同期先へ優先送信
 # "Cmd+Ctrl+D" = "remove_local_copy" # 同期先と一致するファイルのローカルコピーを削除
 # "Cmd+Ctrl+1" = "first_tab"
@@ -201,7 +217,8 @@ interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モ
 
 # 同期先を追加するには、必要なブロックの # を外し、接続情報を入力します。
 # 接続パスワードはアプリの設定画面から macOS キーチェーンに保存します。
-# enabled = false で一時停止できます。
+# enabled = false で一時停止できます。保存先は id から自動的に決まります。
+# Finder の「場所」から接続を開き「有効にする」を選ぶと他のアプリでも使えます。
 # keep_days を省略すると取得したファイルを期限なしで保持します。
 
 # [[remote]]
@@ -210,13 +227,9 @@ interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モ
 # type = "sftp"
 # enabled = true
 # host = "server.example.com"
-# local_network = "192.168.50.0/24" # この IPv4 サブネット内では local_host を使用 (省略可)
-# local_host = "192.168.50.10"     # 同じサーバーの LAN アドレス。host に通常の接続先を指定
-# local_port = 22                  # LAN 側のポートが異なる場合だけ指定
 # user = "your-user"
 # port = 22
 # remote_path = "/home/your-user/projects"
-# local_path = "~/dimhop/Projects"
 # key_file = "~/.ssh/id_ed25519" # SSH エージェントなどを使う場合は省略可
 # known_hosts = "~/.ssh/known_hosts"
 # keep_days = 30
@@ -227,14 +240,10 @@ interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モ
 # type = "smb"
 # enabled = true
 # host = "nas.local"
-# local_network = "192.168.50.0/24" # この LAN にいるときだけ local_host に切り替え
-# local_host = "192.168.50.10"     # host に Tailscale の IP / ホスト名も指定可
-# local_port = 445
 # user = "your-user"
 # port = 445
 # domain = "WORKGROUP"       # SMB のドメイン。省略時は rclone の既定
 # remote_path = "Shared/Projects" # 共有名から始まるパス
-# local_path = "~/dimhop/NAS"
 # keep_days = 14
 
 # [[remote]]
@@ -243,5 +252,4 @@ interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モ
 # type = "icloud"
 # enabled = true
 # remote_path = "Work"       # iCloud Drive からの相対パス
-# local_path = "~/dimhop/iCloud Work"
 # keep_days = 30

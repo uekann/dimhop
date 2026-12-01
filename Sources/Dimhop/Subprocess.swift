@@ -43,7 +43,8 @@ enum Subprocess {
     }
 
     static func run(_ executable: URL, _ arguments: [String], environment: [String: String]? = nil,
-                    input: Data? = nil, timeLimit: TimeInterval? = nil) async throws -> Result {
+                    input: Data? = nil, timeLimit: TimeInterval? = nil,
+                    onDiagnostics: (@Sendable (Data) -> Void)? = nil) async throws -> Result {
         let child = Child()
         let expiration = DispatchWorkItem { child.expire() }
         if let timeLimit { DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeLimit, execute: expiration) }
@@ -52,7 +53,8 @@ enum Subprocess {
             let result = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Result, Error>) in
                 DispatchQueue.global(qos: .utility).async {
                     continuation.resume(with: Swift.Result {
-                        try child.run(executable, arguments, environment: environment, input: input)
+                        try child.run(executable, arguments, environment: environment, input: input,
+                                      onDiagnostics: onDiagnostics)
                     })
                 }
             }
@@ -60,6 +62,41 @@ enum Subprocess {
             return result
         } onCancel: {
             child.cancel()
+        }
+    }
+
+    private final class DiagnosticsTail: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "app.dimhop.process.diagnostics", qos: .utility)
+        private let handle: FileHandle
+        private let timer: DispatchSourceTimer
+        private let deliver: @Sendable (Data) -> Void
+        private var pending = Data()
+
+        init(file: URL, deliver: @escaping @Sendable (Data) -> Void) throws {
+            handle = try FileHandle(forReadingFrom: file)
+            self.deliver = deliver
+            timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(200))
+            timer.setEventHandler { [weak self] in self?.drain() }
+            timer.resume()
+        }
+
+        private func drain() {
+            while let chunk = try? handle.read(upToCount: 16 * 1024), !chunk.isEmpty {
+                pending.append(chunk)
+                guard let end = pending.lastIndex(of: 10) else { continue }
+                deliver(pending.prefix(through: end))
+                pending.removeSubrange(...end)
+            }
+        }
+
+        func finish() {
+            timer.cancel()
+            queue.sync {
+                drain()
+                if !pending.isEmpty { deliver(pending) }
+                try? handle.close()
+            }
         }
     }
 
@@ -92,7 +129,7 @@ enum Subprocess {
         }
 
         func run(_ executable: URL, _ arguments: [String], environment: [String: String]?,
-                 input: Data?) throws -> Result {
+                 input: Data?, onDiagnostics: (@Sendable (Data) -> Void)?) throws -> Result {
             let fm = FileManager.default
             let work = fm.temporaryDirectory.appending(path: "dimhop-process-\(UUID())")
             try fm.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -101,6 +138,8 @@ enum Subprocess {
             let diagnostics = work.appending(path: "stderr")
             try Data().write(to: output)
             try Data().write(to: diagnostics)
+            let tail = onDiagnostics.flatMap { try? DiagnosticsTail(file: diagnostics, deliver: $0) }
+            defer { tail?.finish() }
             let stdout = try FileHandle(forWritingTo: output)
             let stderr = try FileHandle(forWritingTo: diagnostics)
             defer {

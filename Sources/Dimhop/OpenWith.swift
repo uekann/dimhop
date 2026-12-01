@@ -118,15 +118,19 @@ final class OpenWithController: NSWindowController, NSTableViewDelegate, NSTable
         }
         guard let parent = window?.sheetParent else { return }
         cancel()
+        Self.chooseApplication(attachedTo: parent, prompt: Action.open.title) { [completion] url in
+            if let url { completion(url) }
+        }
+    }
+
+    static func chooseApplication(attachedTo parent: NSWindow, prompt: String, completion: @escaping (URL?) -> Void) {
         let browser = NSOpenPanel()
         browser.canChooseFiles = true
         browser.canChooseDirectories = false
         browser.allowedContentTypes = [.applicationBundle]
         browser.directoryURL = .local("/Applications")
-        browser.prompt = Action.open.title
-        browser.beginSheetModal(for: parent) { [completion] response in
-            if response == .OK, let url = browser.url { completion(url) }
-        }
+        browser.prompt = prompt
+        browser.beginSheetModal(for: parent) { response in completion(response == .OK ? browser.url : nil) }
     }
 
     @objc private func cancel() {

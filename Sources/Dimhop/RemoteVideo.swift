@@ -3,37 +3,77 @@ import Foundation
 import UniformTypeIdentifiers
 
 actor RemoteVideoSource {
-    nonisolated let length: Int64
-    private let fetch: @Sendable (Int64, Int) async throws -> Data
-    private let chunkSize: Int64 = 2 * 1024 * 1024
-    private var chunks: [Int64: Data] = [:]
-    private var recent: [Int64] = []
-
-    init(length: Int64, fetch: @escaping @Sendable (Int64, Int) async throws -> Data) {
-        self.length = length
-        self.fetch = fetch
+    struct Stale: LocalizedError {
+        var errorDescription: String? {
+            tr("プレビュー中にリモートの動画が変わりました。", "The remote video changed during preview.")
+        }
     }
+
+    nonisolated let length: Int64
+    private let temporary: URL
+    private let handle: FileHandle
+    private let fetch: @Sendable (Int64, Int, DownloadPriority) async throws -> Data
+    private let install: @Sendable (URL) async throws -> URL
+    private let chunkSize: Int64
+    private var chunks: Set<Int64> = []
+
+    init(length: Int64, temporary: URL, chunkSize: Int64 = 2 * 1024 * 1024,
+         fetch: @escaping @Sendable (Int64, Int, DownloadPriority) async throws -> Data,
+         install: @escaping @Sendable (URL) async throws -> URL) throws {
+        self.chunkSize = chunkSize
+        self.length = length
+        self.temporary = temporary
+        guard FileManager.default.createFile(atPath: temporary.path, contents: nil,
+                                             attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        do { handle = try FileHandle(forUpdating: temporary) }
+        catch { try? FileManager.default.removeItem(at: temporary); throw error }
+        self.fetch = fetch
+        self.install = install
+    }
+
+    deinit {
+        try? handle.close()
+        try? FileManager.default.removeItem(at: temporary)
+    }
+
+    var hasBytes: Bool { !chunks.isEmpty }
 
     func bytes(at offset: Int64, until end: Int64) async throws -> Data {
         try Task.checkCancellation()
         guard offset >= 0, offset < end, offset < length else { return Data() }
         let block = offset / chunkSize * chunkSize
-        let data: Data
-        if let cached = chunks[block] {
-            data = cached
-        } else {
-            let count = Int(min(length - block, chunkSize))
-            data = try await fetch(block, count)
+        if !chunks.contains(block) { try await fill(from: block, count: min(length - block, chunkSize), priority: .preview) }
+        try handle.seek(toOffset: UInt64(offset))
+        let count = Int(min(end - offset, length - offset, block + chunkSize - offset))
+        guard let bytes = try handle.read(upToCount: count), bytes.count == count else { throw CocoaError(.fileReadCorruptFile) }
+        return bytes
+    }
+
+    func complete(report: @Sendable (Int) async -> Void) async throws -> URL {
+        var offset: Int64 = 0
+        while offset < length {
             try Task.checkCancellation()
-            guard data.count == count else { throw CocoaError(.fileReadCorruptFile) }
-            chunks[block] = data
+            if chunks.contains(offset) { offset += chunkSize; continue }
+            var end = offset + chunkSize
+            while end < length, end - offset < 4 * chunkSize, !chunks.contains(end) { end += chunkSize }
+            try await fill(from: offset, count: min(length, end) - offset, priority: .background)
+            await report(Int(min(99, Double(chunks.count) * Double(chunkSize) * 100 / Double(length))))
+            offset = end
         }
-        recent.removeAll { $0 == block }
-        recent.append(block)
-        if recent.count > 8 { chunks[recent.removeFirst()] = nil }
-        let start = Int(offset - block)
-        let finish = min(data.count, start + Int(min(end - offset, chunkSize)))
-        return data.subdata(in: start..<finish)
+        try Task.checkCancellation()
+        try handle.synchronize()
+        return try await install(temporary)
+    }
+
+    private func fill(from offset: Int64, count: Int64, priority: DownloadPriority) async throws {
+        let data = try await fetch(offset, Int(count), priority)
+        try Task.checkCancellation()
+        guard data.count == count else { throw CocoaError(.fileReadCorruptFile) }
+        try handle.seek(toOffset: UInt64(offset))
+        try handle.write(contentsOf: data)
+        for block in stride(from: offset, to: offset + count, by: Int(chunkSize)) { chunks.insert(block) }
     }
 }
 
