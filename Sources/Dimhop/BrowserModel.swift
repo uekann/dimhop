@@ -208,6 +208,7 @@ final class BrowserModel: ObservableObject {
     }
 
     var directory: URL { navigation?.directory ?? .dimhopHome }
+    var directoryProfile: Configuration.Remote? { remoteProfile(for: directory) }
     var visibleDirectory: URL { sync?.visibleURL(directory) ?? directory }
     var query: String { navigation?.search ?? "" }
     var canGoBack: Bool { (navigation?.index ?? 0) > 0 }

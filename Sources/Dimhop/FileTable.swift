@@ -15,7 +15,7 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
 
     let model = BrowserModel()
     let table = FileListView()
-    private let pathBar = NSPathControl()
+    let pathBar = FolderPathControl()
     private let pathSeparator = NSBox()
     private let statusBar = NSTextField(labelWithString: "")
     private let scroll = NSScrollView()
@@ -105,6 +105,7 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
         pathSeparator.boxType = .separator
         pathBar.pathStyle = .standard
         pathBar.controlSize = .small
+        pathBar.isEditable = false
         pathBar.target = self
         pathBar.action = #selector(pathClicked)
         pathBar.setAccessibilityLabel(tr("パスバー", "Path Bar"))
@@ -196,7 +197,9 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
             table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<table.numberOfRows))
         }
         initializedAppearance = true
+        let previousProfile = model.directoryProfile
         model.connect(configuration, sync: sync, at: directory)
+        if previousProfile != model.directoryProfile { renderedDirectory = nil }
         if modeChanged { setViewMode(updated.default_view ?? .list) }
         render()
     }
@@ -311,15 +314,9 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
                 (table.rowView(atRow: nextCursor, makeIfNecessary: false) as? FileRowView)?.withCursor = true
             }
         }
-        if renderedDirectory != model.visibleDirectory {
-            renderedDirectory = model.visibleDirectory
-            pathBar.url = model.visibleDirectory
-            if !fileIcons {
-                pathBar.pathItems = pathBar.pathItems.map { item in
-                    item.image = nil
-                    return item
-                }
-            }
+        if renderedDirectory != model.directory {
+            renderedDirectory = model.directory
+            pathBar.show(model.directory, in: model.directoryProfile, icons: fileIcons)
             table.scroll(NSPoint(x: 0, y: 0))
         }
         let listing = model.listingStatus
@@ -417,7 +414,7 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
     }
 
     @objc private func pathClicked() {
-        if let url = pathBar.clickedPathItem?.url {
+        if let item = pathBar.clickedPathItem, let url = pathBar.destination(for: item) {
             model.visit(url)
             focus()
         }

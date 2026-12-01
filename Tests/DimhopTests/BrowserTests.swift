@@ -60,6 +60,78 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     }
 }
 
+@Test @MainActor func remotePathBarWorksWithoutResolvingFileProviderFolders() throws {
+    try withDirectory { root in
+        let mirror = root.appending(path: "mirror", directoryHint: .isDirectory)
+        let provider = root.appending(path: "CloudStorage/test-domain", directoryHint: .isDirectory)
+        let state = root.appending(path: "state")
+        let profile = Configuration.Remote(id: "test", name: "Test SFTP", type: .sftp, host: "127.0.0.1",
+                                           remote_path: "", backingRoot: mirror)
+        let config = Configuration(general: .init(zoxide_path: "/usr/bin/true", icloud_path: root.appending(path: "cloud").path),
+                                   remote: [profile])
+        let parent = "資料 #1"
+        let child = "100%2F"
+        let relative = parent + "/" + child
+        let inventory = RemoteInventory(identity: profile.identity(icloud: config.iCloud),
+                                       files: [parent: .folder, relative: .folder], directories: [:], trees: ["": .now])
+        inventory.save(state.appending(path: "Listings/test.json"))
+        let sync = SyncCoordinator(stateDirectory: state)
+        sync.stopSync(profile.id)
+        sync.configure(config)
+        sync.providerRoots = [profile.id: provider]
+
+        let pane = FilePane()
+        let directory = provider.appending(path: relative, directoryHint: .isDirectory)
+        pane.connect(config, sync: sync, directory: directory)
+        #expect(pane.model.visibleDirectory.path == directory.path)
+        #expect(!FileManager.default.fileExists(atPath: pane.model.directory.path))
+        let bar = pane.pathBar
+        try #require(bar.url == nil)
+        #expect(!bar.isEditable)
+        try #require(bar.pathItems.map(\.title) == [profile.title, parent, child])
+        #expect(bar.pathItems.allSatisfy { $0.url == nil && $0.image != nil })
+        #expect(bar.pathItems.map { bar.destination(for: $0)?.path } == [
+            mirror.path, mirror.appending(path: parent).path, mirror.appending(path: relative).path
+        ])
+
+        let parentTarget = try #require(bar.destination(for: bar.pathItems[1]))
+        pane.model.visit(parentTarget)
+        #expect(pane.model.directory.path == mirror.appending(path: parent).path)
+        pane.toggleIcons()
+        #expect(bar.url == nil && bar.pathItems.map(\.title) == [profile.title, parent])
+        #expect(bar.pathItems.allSatisfy { $0.image == nil })
+
+        pane.model.visit(root)
+        pane.connect(config, sync: sync, directory: nil)
+        #expect(bar.url?.path == root.standardizedFileURL.path)
+        let nativeItem = try #require(bar.pathItems.last)
+        #expect(bar.destination(for: nativeItem)?.path == root.standardizedFileURL.path)
+
+        sync.providerRoots = [:]
+        pane.model.visit(mirror)
+        pane.toggleIcons()
+        #expect(bar.url == nil && bar.pathItems.map(\.title) == [profile.title])
+        let rootItem = try #require(bar.pathItems.first)
+        #expect(bar.destination(for: rootItem)?.path == mirror.path)
+
+        var renamed = config
+        renamed.remote?[0].name = "Renamed SFTP"
+        pane.connect(renamed, sync: sync, directory: nil)
+        #expect(bar.pathItems.map(\.title) == ["Renamed SFTP"])
+    }
+}
+
+@Test @MainActor func pathBarCanDisplayACloudStoragePathBeforeDomainRegistration() {
+    let root = URL.fileProviderStorage
+    let domain = root.appending(component: "Test Domain", directoryHint: .isDirectory)
+    let child = domain.appending(component: "Remote Only", directoryHint: .isDirectory)
+    let bar = FolderPathControl()
+    bar.show(child, in: nil, icons: false)
+    #expect(bar.url == nil)
+    #expect(bar.pathItems.map(\.title) == [root.lastPathComponent, "Test Domain", "Remote Only"])
+    #expect(bar.pathItems.map { bar.destination(for: $0)?.path } == [root.path, domain.path, child.path])
+}
+
 @Test func creatingAndDuplicatingFilesPreservesExistingData() throws {
     try withDirectory { root in
         let original = root.appending(path: "Draft.txt")
