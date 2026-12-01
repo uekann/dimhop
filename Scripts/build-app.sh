@@ -4,36 +4,67 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 configuration="${1:-release}"
-case "$configuration" in
-    debug|release) ;;
-    *) printf 'Usage: %s [debug|release]\n' "$0" >&2; exit 2 ;;
+usage() { printf 'Usage: %s [debug|release] [native|arm64|x86_64|universal]\n' "$0" >&2; exit 2; }
+[[ $# -le 2 && ( "$configuration" == debug || "$configuration" == release ) ]] || usage
+case "${2:-native}" in
+    native) architectures=("$(uname -m)") ;;
+    arm64|x86_64) architectures=("$2") ;;
+    universal) architectures=(arm64 x86_64) ;;
+    *) usage ;;
 esac
+
+# Some Apple Silicon Command Line Tools omit the Intel Swift compatibility libraries.
+# Use a full Xcode for this build only when those slices are needed and unavailable.
+developer="$(xcode-select -p)"
+xcode="/Applications/Xcode.app/Contents/Developer"
+if [[ -z "${DEVELOPER_DIR:-}" && "$developer" == */CommandLineTools && -d "$xcode" &&
+      " ${architectures[*]} " == *" x86_64 "* ]] &&
+   ! lipo -verify_arch x86_64 "$developer/usr/lib/swift/macosx/libswiftCompatibility56.a" 2>/dev/null; then
+    export DEVELOPER_DIR="$xcode"
+    printf 'Building Intel code with %s\n' "$DEVELOPER_DIR" >&2
+fi
 
 # The AppKit terminal uses Core Graphics. Command Line Tools can build it without the optional Metal compiler.
 build_options=(-c "$configuration")
 if ! xcrun metal --version >/dev/null 2>&1; then
     build_options+=(--build-system native)
 fi
-swift build "${build_options[@]}"
-bin="$(swift build "${build_options[@]}" --show-bin-path)"
 mkdir -p dist
 stage="$(mktemp -d "$root/dist/.build-app.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
+for arch in "${architectures[@]}"; do
+    swift build "${build_options[@]}" --arch "$arch"
+    bin="$(swift build "${build_options[@]}" --arch "$arch" --show-bin-path)"
+    # Swift Build uses the same Products directory for successive architectures.
+    mkdir "$stage/$arch"
+    install -m 755 "$bin/dimhop" "$bin/DimhopFileProvider" "$stage/$arch/"
+done
+install_product() {
+    local product="$1" target="$2"
+    if [[ ${#architectures[@]} -eq 1 ]]; then
+        mv "$stage/${architectures[0]}/$product" "$target"
+    else
+        lipo -create "$stage/arm64/$product" "$stage/x86_64/$product" -output "$target"
+        chmod 755 "$target"
+    fi
+}
 app="$stage/dimhop.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-install -m 755 "$bin/dimhop" "$app/Contents/MacOS/dimhop"
+install_product dimhop "$app/Contents/MacOS/dimhop"
 ditto "$bin/Dimhop_Dimhop.bundle" "$app/Contents/Resources/Dimhop_Dimhop.bundle"
 ditto "$bin/SwiftTerm_SwiftTerm.bundle" "$app/Contents/Resources/SwiftTerm_SwiftTerm.bundle"
+python3 "$root/Scripts/bundle-rclone.py" "$app"
 cp "$root/Scripts/Info.plist" "$app/Contents/Info.plist"
 swift "$root/Scripts/DrawIcon.swift" "$stage"
 iconutil -c icns "$stage/dimhop.iconset" -o "$app/Contents/Resources/dimhop.icns"
 provider="$app/Contents/PlugIns/DimhopFileProvider.appex"
 mkdir -p "$provider/Contents/MacOS"
-install -m 755 "$bin/DimhopFileProvider" "$provider/Contents/MacOS/DimhopFileProvider"
+install_product DimhopFileProvider "$provider/Contents/MacOS/DimhopFileProvider"
 cp "$root/Scripts/FileProvider-Info.plist" "$provider/Contents/Info.plist"
 identity="${DIMHOP_SIGN_IDENTITY:--}"
 plutil -create xml1 "$stage/provider.entitlements"
 plutil -insert 'com\.apple\.security\.app-sandbox' -bool YES "$stage/provider.entitlements"
+codesign --force --sign "$identity" --options runtime "$app/Contents/MacOS/rclone"
 codesign --force --sign "$identity" --options runtime --entitlements "$stage/provider.entitlements" "$provider"
 codesign --force --sign "$identity" --options runtime "$app"
 codesign --verify --deep --strict "$app"

@@ -14,6 +14,28 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     try body(dir)
 }
 
+@Test func packagedRcloneIsTheDefaultAndAnExplicitPathTakesPrecedence() throws {
+    try withDirectory { root in
+        let fm = FileManager.default
+        let app = root.appending(path: "dimhop Test.app")
+        let macos = app.appending(path: "Contents/MacOS")
+        try fm.createDirectory(at: macos, withIntermediateDirectories: true)
+        let info = ["CFBundleIdentifier": "app.dimhop.test", "CFBundleExecutable": "dimhop", "CFBundlePackageType": "APPL"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: app.appending(path: "Contents/Info.plist"))
+        let bundled = macos.appending(path: "rclone")
+        let other = URL(fileURLWithPath: "/usr/bin/true")
+        try fm.copyItem(at: other, to: bundled)
+        let bundle = try #require(Bundle(url: app))
+        let selected = try Executable.locate("rclone", bundle: bundle)
+        #expect(selected.resolvingSymlinksInPath().path == bundled.resolvingSymlinksInPath().path)
+        #expect(try Executable.locate("rclone", configured: other.path, bundle: bundle) == other)
+        #expect(throws: DimhopError.self) { try Executable.locate("rclone", configured: root.appending(path: "missing").path, bundle: bundle) }
+        try fm.removeItem(at: bundled)
+        #expect(throws: DimhopError.self) { try Executable.locate("rclone", bundle: bundle) }
+    }
+}
+
 @Test func folderSearchMatchesOnlyDirectChildrenIncludingRemoteListings() throws {
     try withDirectory { root in
         let folder = root.appending(path: "Archive")

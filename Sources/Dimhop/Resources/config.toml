@@ -9,7 +9,7 @@ start_directory = "~"          # 新規ウインドウで最初に開くフォ�
 show_hidden = false            # ドットファイルなどを表示
 # zoxide_path = "/opt/homebrew/bin/zoxide" # 省略時は PATH と一般的な場所から検索
 # zoxide_data_dir = "~/Library/Application Support/zoxide" # シェルの _ZO_DATA_DIR に相当
-# rclone_path = "/opt/homebrew/bin/rclone" # 省略時は PATH と一般的な場所から検索
+# rclone_path = "/opt/homebrew/bin/rclone" # 省略時は dimhop.app 同梱版を使用。別の実行ファイルを使う場合に指定
 # icloud_path = "~/Library/Mobile Documents/com~apple~CloudDocs" # iCloud Drive の場所
 
 [tabs]

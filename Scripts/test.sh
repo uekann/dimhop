@@ -19,4 +19,7 @@ fi
 test_home="$(mktemp -d "${TMPDIR:-/tmp}/dimhop-test-home.XXXXXX")"
 trap 'rm -rf "$test_home"' EXIT
 mkdir -p "$test_home/zoxide"
+# Exercise the release helper when a packaged app is available.
+app_bin="$PWD/dist/dimhop.app/Contents/MacOS"
+if [[ -x "$app_bin/rclone" ]]; then export PATH="$app_bin:$PATH"; fi
 CFFIXED_USER_HOME="$test_home" _ZO_DATA_DIR="$test_home/zoxide" swift "${options[@]}" "$@"

@@ -16,7 +16,7 @@
 | `show_hidden` | 真偽値 | 起動時に隠し項目を表示。既定は `false`。使用中は ⌘⇧. で切り替え |
 | `zoxide_path` | 実行ファイルのパス | zoxide の場所。省略時は PATH と一般的なインストール先を検索 |
 | `zoxide_data_dir` | ディレクトリのパス | zoxide のデータの場所。省略時は zoxide の環境設定に従う |
-| `rclone_path` | 実行ファイルのパス | rclone の場所。省略時の検索は zoxide と同様 |
+| `rclone_path` | 実行ファイルのパス | 省略時は dimhop.app 同梱版を使用。別の rclone を使う場合に指定する。指定先を実行できない場合は同期エラーになる |
 | `icloud_path` | iCloud Drive のパス | 既定は `~/Library/Mobile Documents/com~apple~CloudDocs`。macOS の File Provider 共有ルートとの重複はエラー |
 
 ## タブ・ウインドウ · [tabs]

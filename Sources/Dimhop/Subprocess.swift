@@ -2,12 +2,19 @@ import Darwin
 import Foundation
 
 enum Executable {
-    static func locate(_ name: String, configured: String? = nil) throws -> URL {
+    static func locate(_ name: String, configured: String? = nil, bundle: Bundle = .main) throws -> URL {
         let manager = FileManager.default
         if let configured, !configured.isEmpty {
             let url = URL.local(configured)
             guard manager.isExecutableFile(atPath: url.path) else {
                 throw DimhopError(tr("実行ファイルが見つかりません", "Executable not found") + " · " + url.path)
+            }
+            return url
+        }
+        if name == "rclone", bundle.bundleURL.pathExtension == "app" {
+            guard let url = bundle.url(forAuxiliaryExecutable: name), manager.isExecutableFile(atPath: url.path) else {
+                throw DimhopError(tr("同梱の rclone が見つかりません。dimhop.app を入れ直してください。",
+                                    "Bundled rclone is missing. Reinstall dimhop.app."))
             }
             return url
         }
