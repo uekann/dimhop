@@ -284,6 +284,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         pendingKey = nil
         tabIndex = index
         workspace.show(currentTab)
+        uploadActivityChanged()
         currentTab.focus()
         updateChrome()
     }
@@ -359,6 +360,12 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     }
 
     func updateConfiguration(_ config: Configuration, previous: Configuration?) {
+        if previous == nil || previous?.sidebar?.translucent != config.sidebar?.translucent {
+            // AppKit's split item supplies the sidebar material. An opaque window backing hides its backdrop.
+            let translucent = config.sidebar?.translucent != false
+            window?.isOpaque = !translucent
+            window?.backgroundColor = translucent ? .clear : .windowBackgroundColor
+        }
         if previous?.appearance?.scheme != config.appearance?.scheme || previous == nil {
             let appearance: NSAppearance?
             switch config.appearance?.scheme ?? .system {
@@ -385,6 +392,11 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     func updateSidebar(_ config: Configuration) {
         sidebar.update(config)
         if !tabs.isEmpty && !sidebar.hasFocus { sidebar.select(model.directory) }
+    }
+
+    func uploadActivityChanged() {
+        guard tabs.indices.contains(tabIndex) else { return }
+        for pane in currentTab.panes { pane.model.uploadActivityChanged() }
     }
 
     func syncChanged() {

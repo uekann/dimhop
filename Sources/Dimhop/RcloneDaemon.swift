@@ -12,8 +12,17 @@ actor RcloneSession {
     private var pending: Task<RcloneDaemon, Error>?
     private var closed = false
     private var current: (RcloneDaemon, any RcloneServing)?
+    private var rsync: (any RcloneServing)?
 
     init(configure: @escaping Configure = { $0 }) { self.configure = configure }
+
+    func connectRsync(_ create: @Sendable () throws -> RsyncTransport) throws -> any RcloneServing {
+        guard !closed else { throw CancellationError() }
+        if let rsync { return rsync }
+        let client = configure(try create())
+        rsync = client
+        return client
+    }
 
     func connect(_ start: @escaping @Sendable () async throws -> RcloneDaemon) async throws -> any RcloneServing {
         guard !closed else { throw CancellationError() }
@@ -33,6 +42,7 @@ actor RcloneSession {
     }
     func shutdown() async {
         closed = true
+        rsync = nil
         let starting = pending
         pending = nil
         starting?.cancel()
@@ -48,6 +58,7 @@ final class RcloneDaemon: RcloneServing, @unchecked Sendable {
     private let lifetime = Pipe()
     private let session: URLSession
     private let authorization: String
+    private let nfsMount: URL?
     private let trace: RemoteLog
     private let startup = NSLock()
     private var address: URL?
@@ -62,7 +73,8 @@ final class RcloneDaemon: RcloneServing, @unchecked Sendable {
         for child in children where child.isRunning { child.terminate() }
     }
 
-    init(executable: URL, environment: [String: String], trace: RemoteLog) throws {
+    init(executable: URL, environment: [String: String], trace: RemoteLog, nfsMount: URL? = nil) throws {
+        self.nfsMount = nfsMount
         self.trace = trace
         let password = UUID().uuidString + UUID().uuidString
         authorization = "Basic " + Data(("dimhop:" + password).utf8).base64EncodedString()
@@ -76,18 +88,23 @@ final class RcloneDaemon: RcloneServing, @unchecked Sendable {
         // arguments verbatim and reaps both children when rcd or dimhop exits first.
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         let supervise = """
+        mountpoint=$1; shift
         exec 3<&0
         "$@" </dev/null 3<&- & daemon=$!
         (IFS= read -r ignored <&3; kill "$daemon" 2>/dev/null) & watcher=$!
         exec 3<&-
         trap 'kill "$daemon" 2>/dev/null' TERM HUP INT
         wait "$daemon"; status=$?
+        wait "$daemon" 2>/dev/null
         kill "$watcher" 2>/dev/null
         wait "$watcher" 2>/dev/null
+        if [ -n "$mountpoint" ]; then
+            { /sbin/umount "$mountpoint" || /usr/sbin/diskutil unmount "$mountpoint"; } && /bin/rmdir "$mountpoint"
+        fi
         exit "$status"
         """
         process.environment = environment.merging(["RCLONE_RC_USER": "dimhop", "RCLONE_RC_PASS": password]) { _, new in new }
-        process.arguments = ["-c", supervise, "dimhop-rcd", executable.path, "rcd", "--config", "/dev/null", "--rc-addr", "127.0.0.1:0", "--rc-serve",
+        process.arguments = ["-c", supervise, "dimhop-rcd", nfsMount?.path ?? "", executable.path, "rcd", "--config", "/dev/null", "--rc-addr", "127.0.0.1:0", "--rc-serve",
                              "--retries", "1", "--low-level-retries", "1", "--contimeout", "8s", "--timeout", "30s",
                              "--log-level", "INFO", "--use-json-log"]
         let diagnostics = Pipe()
@@ -173,8 +190,22 @@ final class RcloneDaemon: RcloneServing, @unchecked Sendable {
         return result
     }
 
+    private func checkMount() throws {
+        if let nfsMount, !NFSShare.isMounted(nfsMount) { stop(); throw DimhopError("NFS mount disconnected") }
+    }
+
+    static func connectionTimedOut(_ error: Error) -> Bool {
+        let message = error.localizedDescription.lowercased()
+        return (error as? URLError)?.code == .timedOut || message.contains("timeout") || message.contains("timed out")
+            || message.contains("タイムアウト") || message.contains("connection reset by peer")
+    }
+
     func job(_ method: String, _ parameters: [String: Any], timeout: TimeInterval?) async throws -> [String: Any] {
         try Task.checkCancellation()
+        try checkMount()
+        if let mount = nfsMount, method == "operations/list", let path = parameters["remote"] as? String {
+            try NFSShare.checkReadable(path.isEmpty ? mount : mount.appending(path: path))
+        }
         // Obtain the job ID even if our caller is cancelled while rcd accepts the request.
         let accepted = try await Task { try await post(method, parameters.merging(["_async": true]) { _, n in n }) }.value
         guard let id = accepted["jobid"] as? Int else { throw DimhopError("\(method) · missing job ID") }
@@ -189,6 +220,7 @@ final class RcloneDaemon: RcloneServing, @unchecked Sendable {
                 let status = try await post("job/status", ["jobid": id])
                 if status["finished"] as? Bool == true {
                     guard status["success"] as? Bool == true else { throw DimhopError("\(method) · " + (status["error"] as? String ?? "failed")) }
+                    try checkMount()
                     trace.write("INFO", operation: label, messages: ["finished"])
                     return status["output"] as? [String: Any] ?? [:]
                 }
@@ -203,11 +235,15 @@ final class RcloneDaemon: RcloneServing, @unchecked Sendable {
             _ = await Task { try? await post("job/stop", ["jobid": id]) }.value
             trace.write(Task.isCancelled ? "INFO" : "ERROR", operation: label, messages: [Task.isCancelled ? "cancelled" : error.localizedDescription])
             if Task.isCancelled { throw CancellationError() }
+            // A pooled SMB connection can keep returning the same timeout on every retry.
+            // Evict this daemon's cached filesystems so the next request establishes a fresh session.
+            if Self.connectionTimedOut(error) { _ = try? await post("fscache/clear", [:]) }
             throw error
         }
     }
 
     func bytes(fs: String, path: String, offset: Int64, count: Int) async throws -> Data {
+        try checkMount()
         let end = offset + Int64(count) - 1
         var request = try request("[\(fs)]/" + path)
         request.timeoutInterval = 45

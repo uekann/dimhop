@@ -38,7 +38,7 @@
 
 ## サイドバー · [sidebar] と [[sidebar.place]]
 
-`visible` は新規ウインドウのサイドバーの表示状態（既定 `true`）。`groups` は重複しない空でないグループ名の配列です。ブロックの順がグループ内での表示順になります。各項目の `group` を省略すると「よく使う項目」に入り、配列に未指定のグループは末尾に追加されます。`[sidebar]` を定義する場合は、表示する項目を列挙してください。
+`visible` は新規ウインドウのサイドバーの表示状態（既定 `true`）。`translucent` は背景の半透明表示（既定 `true`）。`false` で不透明になります。半透明表示は macOS の「透明度を下げる」に従います。`groups` は重複しない空でないグループ名の配列です。ブロックの順がグループ内での表示順になります。各項目の `group` を省略すると「よく使う項目」に入り、配列に未指定のグループは末尾に追加されます。表示や透明度だけを指定した場合は、既定の場所が並びます。`[[sidebar.place]]` を書くと、その一覧が使われます。場所をすべて外すときは `[sidebar]` に `place = []` と書きます。
 
 ```toml
 [sidebar]
@@ -104,14 +104,21 @@ font_size = 15
 | `id` | 必須。英数字で始まる1〜64字。以降は英数字・ハイフン・アンダースコア。大文字小文字を区別せず一意 |
 | `name` | 表示名。既定は ID |
 | `enabled` | 有効にするか。既定 `true` |
-| `type` | 必須。`"sftp"`、`"smb"`、`"icloud"` |
-| `host` | SFTP・SMB で必須。ホスト名または IP アドレス |
-| `user` | SFTP・SMB で必須。ログイン名 |
-| `port` | 1〜65535。省略時は SFTP が22、SMB が445 |
-| `remote_path` | 必須。SFTP は絶対パスまたはログイン位置からの相対パス、SMB は共有名から始まるパス、iCloud は Drive 内の相対パス。SFTP・iCloud の基点は空文字 |
-| `domain` | SMB の認証ドメイン。省略時は rclone の既定 |
-| `key_file` | SFTP 秘密鍵のファイルパス |
-| `known_hosts` | SFTP の OpenSSH ホスト鍵照合ファイル。既定 `~/.ssh/known_hosts` |
+| `type` | 必須。`"sftp"`、`"smb"`、`"ftps"`、`"nfs"`、`"rsync"`、`"icloud"` |
+| `host` | iCloud 以外で必須。ホスト名、IP アドレス、または OpenSSH の Host 別名 |
+| `user` | ログイン名。SFTP の組み込み認証と FTPS で必須。OpenSSH は SSH 設定の User、SMB は認証方法、rsync はモジュールの指定に従う |
+| `port` | 1〜65535。通常 SFTP は22、SMB は445、明示的 FTPS は21、暗黙的 FTPS は990、rsync は873。NFS は macOS が決定 |
+| `remote_path` | 必須。SFTP・FTPS はログイン位置からのパスまたは絶対パス。SMB は共有名、rsync はモジュール名から開始。NFS はエクスポートの絶対パス。iCloud は Drive 内の相対パス |
+| `auth` | SFTP は `auto`・`key`・`agent`・`password`・`openssh`。SMB は `auto`・`password`・`guest`・`kerberos`。FTPS と rsync は `auto`・`password`。既定は `auto`、`ssh_config` 指定時は `openssh` |
+| `key_file` | SFTP の秘密鍵。組み込みの `auth = "key"` で必須。パスフレーズ付きの鍵は SSH エージェントに登録して `agent` を選べる |
+| `known_hosts` | SFTP のホスト鍵照合ファイル。組み込みは既定で `~/.ssh/known_hosts`、OpenSSH は SSH 設定の UserKnownHostsFile に従う |
+| `ssh_config` | SFTP の `openssh` で使う設定ファイル。省略すると macOS の `ssh` が通常の設定を読む |
+| `domain` / `workstation` | SMB の NTLM ドメイン（既定 `WORKGROUP`）と、必要に応じてサーバーへ提示する端末名 |
+| `kerberos_ccache` | SMB Kerberos 用のチケットキャッシュ。ファイルパス、`FILE:/path`、`DIR:/path`。省略時は rclone の既定または `KRB5CCNAME` |
+| `spn` | SMB のサービスプリンシパル名。例 `cifs/files.example.net` |
+| `tls_mode` | FTPS の `explicit`（既定、AUTH TLS）または `implicit`（接続開始時から TLS） |
+| `ca_cert` | プライベート CA で署名した FTPS サーバーの CA 証明書（PEM）。通常はシステムの信頼設定を使う |
+| `nfs_version` / `mount_port` | NFS バージョン（3 または 4、既定は自動）と、NFSv3 の mountd に固定ポートが必要な場合の指定 |
 | `keep_days` | 0〜36500日。dimhop が取得したファイルの保持期間。0 は次回同期から期限判定、省略は期限なし。フォルダ構造を保持 |
 
 認証パスワードは設定画面から接続先ごとにキーチェーンへ保存します。ファイルの種類ごとに開くアプリは、一覧でファイルを選んで `i` を押し「この形式を開くアプリ」で指定します。

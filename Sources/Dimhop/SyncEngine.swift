@@ -148,11 +148,33 @@ struct SyncEngine: Sendable {
         return FileStamp(size: metadata.st_size, date: Date(timeIntervalSince1970: time))
     }
 
-    private static func isInScope(_ path: String, _ scopes: Set<String>) -> Bool {
-        scopes.contains { $0.isEmpty || path == $0 || path.hasPrefix($0 + "/") || $0.hasPrefix(path + "/") }
+    private struct PathSelection {
+        let selected: Set<String>
+        var parents = Set<String>()
+
+        init(_ selected: Set<String>) {
+            self.selected = selected
+            for path in selected {
+                var name = path[...]
+                while let slash = name.lastIndex(of: "/") {
+                    name = name[..<slash]
+                    if !parents.insert(String(name)).inserted { break }
+                }
+            }
+        }
+
+        func includes(_ path: String) -> Bool {
+            if selected.contains("") || parents.contains(path) { return true }
+            var name = path[...]
+            while !selected.contains(String(name)) {
+                guard let slash = name.lastIndex(of: "/") else { return false }
+                name = name[..<slash]
+            }
+            return true
+        }
     }
 
-    private func localFiles(at root: URL, scope: Set<String>? = nil) throws -> [String: FileStamp] {
+    private func localFiles(at root: URL, scope: PathSelection? = nil) throws -> [String: FileStamp] {
         var failure: Error?
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
         guard let sequence = fm.enumerator(at: root, includingPropertiesForKeys: Array(keys), errorHandler: { _, error in
@@ -163,7 +185,7 @@ struct SyncEngine: Sendable {
         for case let file as URL in sequence {
             try Task.checkCancellation()
             guard let path = file.relativePath(in: root) else { continue }
-            if Self.ignored(path) || scope.map({ !Self.isInScope(path, $0) }) == true {
+            if Self.ignored(path) || scope?.includes(path) == false {
                 sequence.skipDescendants()
                 continue
             }
@@ -192,6 +214,17 @@ struct SyncEngine: Sendable {
     }
 
     private func endpoint() async throws -> Endpoint {
+        if profile.type == .rsync {
+            let client = try await session.connectRsync {
+                let password = try lookupPassword(profile)
+                if profile.authentication == .password && password == nil {
+                    throw DimhopError(tr("同期設定でパスワードをキーチェーンに保存してください。", "Save the password in Sync settings."))
+                }
+                return RsyncTransport(remote: profile, password: password,
+                                      log: RemoteLog(stateDirectory: stateDirectory, profileID: profile.id))
+            }
+            return Endpoint(prefix: RsyncTransport.prefix, client: client)
+        }
         let prefix: String
         if profile.type == .icloud {
             let base = iCloud.canonicalDirectory
@@ -202,6 +235,8 @@ struct SyncEngine: Sendable {
             let root = path.isEmpty ? base : try safeFile(in: base, path: path)
             try fm.createDirectory(at: root, withIntermediateDirectories: true)
             prefix = root.path
+        } else if profile.type == .nfs {
+            prefix = "dimhop:"
         } else {
             let path = profile.remote_path.split(separator: "/").joined(separator: "/")
             prefix = "dimhop:" + (profile.remote_path.hasPrefix("/") ? "/" : "") + path
@@ -213,37 +248,75 @@ struct SyncEngine: Sendable {
     private func startDaemon() async throws -> RcloneDaemon {
         var environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("RCLONE_") }
         environment["COPYFILE_DISABLE"] = "1"
-        if profile.type != .icloud {
-            let stem = "RCLONE_CONFIG_DIMHOP_"
-            environment[stem + "TYPE"] = profile.type.rawValue
-            environment[stem + "HOST"] = profile.host
-            environment[stem + "USER"] = profile.user
-            if let port = profile.port { environment[stem + "PORT"] = String(port) }
-            if profile.type == .sftp {
+        let stem = "RCLONE_CONFIG_DIMHOP_"
+        environment[stem + "TYPE"] = profile.type == .ftps ? "ftp" : profile.type.rawValue
+        environment[stem + "HOST"] = profile.host
+        environment[stem + "USER"] = profile.user
+        if let port = profile.port { environment[stem + "PORT"] = String(port) }
+        switch profile.type {
+        case .sftp:
+            environment[stem + "SHELL_TYPE"] = "none"
+            if profile.authentication == .openssh {
+                var args = ["/usr/bin/ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes"]
+                if let file = profile.ssh_config { args += ["-F", URL.local(file).path] }
+                if let user = profile.user { args += ["-l", user] }
+                if let port = profile.port { args += ["-p", String(port)] }
+                if let key = profile.key_file { args += ["-i", URL.local(key).path] }
+                if let hosts = profile.known_hosts {
+                    let path = URL.local(hosts).path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                    args += ["-o", "UserKnownHostsFile=\""+path+"\""]
+                }
+                args += [profile.host ?? ""]
+                // rclone reads a space-delimited CSV argument list, without invoking a shell.
+                environment[stem + "SSH"] = args.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }.joined(separator: " ")
+            } else {
                 let hosts = URL.local(profile.known_hosts ?? "~/.ssh/known_hosts")
                 guard fm.isReadableFile(atPath: hosts.path) else {
                     throw DimhopError(tr("known_hosts を読み込めません", "Could not read known_hosts") + " · " + hosts.path)
                 }
                 environment[stem + "KNOWN_HOSTS_FILE"] = hosts.path
-                environment[stem + "SHELL_TYPE"] = "none"
-                if let key = profile.key_file { environment[stem + "KEY_FILE"] = URL.local(key).path }
-                if environment["SSH_AUTH_SOCK"] == nil,
-                   let launchctl = try? await Subprocess.run(URL(fileURLWithPath: "/bin/launchctl"), ["getenv", "SSH_AUTH_SOCK"], timeLimit: 3),
-                   launchctl.status == 0, !launchctl.text.isEmpty {
-                    environment["SSH_AUTH_SOCK"] = launchctl.text
-                }
-            } else {
-                environment[stem + "DOMAIN"] = profile.domain
-                environment[stem + "CASE_INSENSITIVE"] = "true"
+                if profile.authentication != .password, let key = profile.key_file { environment[stem + "KEY_FILE"] = URL.local(key).path }
+                if profile.authentication == .agent { environment[stem + "KEY_USE_AGENT"] = "true" }
             }
+            if [.auto, .openssh, .agent].contains(profile.authentication), environment["SSH_AUTH_SOCK"] == nil,
+               let result = try? await Subprocess.run(URL(fileURLWithPath: "/bin/launchctl"), ["getenv", "SSH_AUTH_SOCK"], timeLimit: 3),
+               result.status == 0, !result.text.isEmpty { environment["SSH_AUTH_SOCK"] = result.text }
+        case .smb:
+            environment[stem + "DOMAIN"] = profile.domain
+            environment[stem + "WORKSTATION"] = profile.workstation
+            environment[stem + "SPN"] = profile.spn
+            environment[stem + "CASE_INSENSITIVE"] = "true"
+            if profile.authentication == .guest { environment[stem + "USER"] = profile.user ?? "guest" }
+            if profile.authentication == .kerberos {
+                environment[stem + "USE_KERBEROS"] = "true"
+                if let cache = profile.kerberos_ccache {
+                    environment[stem + "KERBEROS_CCACHE"] = cache.hasPrefix("FILE:") || cache.hasPrefix("DIR:") ? cache : URL.local(cache).path
+                }
+            }
+        case .ftps:
+            environment[stem + (profile.tls_mode == .implicit ? "TLS" : "EXPLICIT_TLS")] = "true"
+            environment[stem + "PORT"] = String(profile.port ?? profile.defaultPort)
+            if let ca = profile.ca_cert { environment["RCLONE_CA_CERT"] = URL.local(ca).path }
+        case .icloud, .nfs, .rsync: break
+        }
+        if profile.usesPassword {
             if let password = try lookupPassword(profile) {
                 let result = try await Subprocess.run(executable, ["obscure", "-"], environment: environment,
                                                       input: Data((password + "\n").utf8), timeLimit: 8)
                 environment[stem + "PASS"] = try result.checked("rclone obscure").text
+            } else if profile.authentication == .password {
+                throw DimhopError(tr("同期設定でパスワードをキーチェーンに保存してください。", "Save the password in Sync settings."))
             }
         }
         let log = RemoteLog(stateDirectory: stateDirectory, profileID: profile.id)
-        let daemon = try RcloneDaemon(executable: executable, environment: environment, trace: log)
+        let mount = profile.type == .nfs ? try await NFSShare.mount(profile, under: stateDirectory) : nil
+        if let mount {
+            environment[stem + "TYPE"] = "alias"
+            environment[stem + "REMOTE"] = mount.path
+        }
+        let daemon: RcloneDaemon
+        do { daemon = try RcloneDaemon(executable: executable, environment: environment, trace: log, nfsMount: mount) }
+        catch { if let mount { await NFSShare.release(mount) }; throw error }
         try await daemon.ready()
         log.write("INFO", operation: "rcd", messages: ["connected · \(profile.type.rawValue) \(profile.host ?? "")"])
         return daemon
@@ -252,7 +325,12 @@ struct SyncEngine: Sendable {
     func listDirectory(_ path: String) async throws -> [String: FileStamp] {
         guard path.isEmpty || Self.validRelative(path) else { throw DimhopError("Invalid directory · \(path)") }
         let endpoint = try await endpoint()
-        return try await remoteFiles(endpoint, directory: path)
+        do { return try await remoteFiles(endpoint, directory: path) }
+        catch let error as CocoaError where profile.type == .rsync && error.code == .fileNoSuchFile && !path.isEmpty {
+            guard let actual = try await findListedFile(path, endpoint), actual.stamp.isDirectory == true,
+                  !actual.path.utf8.elementsEqual(path.utf8) else { throw error }
+            return try await remoteFiles(endpoint, directory: actual.path)
+        }
     }
 
     func listTree(_ path: String) async throws -> [String: FileStamp] {
@@ -327,8 +405,11 @@ struct SyncEngine: Sendable {
 
     func thumbnail(_ path: String, stamp: FileStamp, reads: DownloadReadQueue) async throws -> Data {
         guard Self.validRelative(path), !Self.ignored(path), stamp.size > 0 else { throw CocoaError(.fileReadCorruptFile) }
-        let endpoint = try await endpoint()
         let file = URL(fileURLWithPath: path)
+        if profile.type == .rsync && (MediaSelection.Kind(file) == .video || stamp.size > 4 * 1024 * 1024) {
+            throw CocoaError(.featureUnsupported)
+        }
+        let endpoint = try await endpoint()
         if MediaSelection.Kind(file) == .video {
             let temp = fm.temporaryDirectory.appending(path: "dimhop-thumb-" + UUID().uuidString)
             let budget = ThumbnailBudget()
@@ -524,7 +605,12 @@ struct SyncEngine: Sendable {
         let source = try safeFile(in: root, path: change.source)
         let endpoint = try await endpoint()
         guard let entry = try await remoteEntry(change.source, endpoint), entry.stamp == change.expected else { throw changed(change.source) }
-        let change = RemoteRelocation(source: entry.path, destination: change.destination, expected: entry.stamp, copiedTo: change.copiedTo, holdingPath: change.holdingPath)
+        var destination = change.destination
+        if profile.type == .rsync, let target = destination, let slash = target.lastIndex(of: "/"),
+           let parent = try await findListedFile(String(target[..<slash]), endpoint), parent.stamp.isDirectory == true {
+            destination = parent.path + target[slash...]
+        }
+        let change = RemoteRelocation(source: entry.path, destination: destination, expected: entry.stamp, copiedTo: change.copiedTo, holdingPath: change.holdingPath)
         var journal = try SyncJournal.read(at: journalFile, identity: profile.identity(icloud: iCloud))
         if let target = change.destination {
             try await relocateRemoteFile(change, source: source, target: target, root: root, endpoint: endpoint)
@@ -619,7 +705,10 @@ struct SyncEngine: Sendable {
             let attributes = try local.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             guard attributes.isSymbolicLink != true, (remote.isDirectory == true) == (attributes.isDirectory == true) else { throw changed(path) }
             if remote.isDirectory != true {
-                guard let resident = try stamp(local), remote.matchesCopy(of: resident) else { throw changed(path) }
+                guard let resident = try stamp(local), resident.size == remote.size else { throw changed(path) }
+                if !remote.matchesCopy(of: resident) {
+                    guard try await haveSameContents(local, path: path, endpoint) else { throw changed(path) }
+                }
             }
         }
         // A child created while the move is in progress must survive. Remove verified files and empty directories only.
@@ -680,12 +769,13 @@ struct SyncEngine: Sendable {
         else if manualUpload { remote = [:] }
         else { remote = try await remoteFiles(endpoint); await didList(remote) }
         var outcome = SyncOutcome(remote: remote)
-        let local = try localFiles(at: root, scope: uploadSelection)
+        let scope = uploadSelection.map(PathSelection.init)
+        let local = try localFiles(at: root, scope: scope)
         if let uploadSelection, !uploadSelection.contains(""), !uploadSelection.contains(where: { local[$0] != nil }) {
             throw DimhopError(tr("アップロードするローカル項目が見つかりません。", "The selected items are no longer available locally."))
         }
         let paths = manualUpload ? Set(local.keys) : Set(local.keys).union(outcome.remote.keys)
-        try checkNameCollisions(paths.union(manualUpload ? remote.keys.filter { Self.isInScope($0, uploadSelection ?? []) } : []), root: root)
+        try checkNameCollisions(paths.union(scope.map { remote.keys.filter($0.includes) } ?? []), root: root)
         let previousCount = journal.entries.count
         if !manualUpload { journal.entries = journal.entries.filter { paths.contains($0.key) } }
         var inventoryChanged = journal.entries.count < previousCount || (!manualUpload && inventory == nil)
@@ -710,30 +800,33 @@ struct SyncEngine: Sendable {
         var progress = FileTransferProgress(id: UUID(), title: tr("\(profile.title) を同期中", "Syncing \(profile.title)"),
                                             total: transfers.count, priority: 2)
 
+        var failedFolders = Set<String>()
         let ordered = paths.sorted()
-        let prioritized = Set(ordered.filter { Self.isInScope($0, priorityPaths) })
+        let priority = PathSelection(priorityPaths)
+        let prioritized = priorityPaths.isEmpty ? [] : Set(ordered.filter(priority.includes))
         for name in ordered.filter(prioritized.contains) + ordered.filter({ !prioritized.contains($0) }) {
             var path = outcome.remote.remoteSpelling(of: name)
             try Task.checkCancellation()
+            if failedFolders.contains(where: { path.hasPrefix($0 + "/") }) { continue }
             if transfers.contains(path) {
                 await didTransfer(progress)
                 progress.completed += 1
             }
             let lhs = local[path]
-            if manualUpload {
-                let stamp = try await remoteStamp(path, endpoint)
-                let composed = path.precomposedStringWithCanonicalMapping
-                if stamp == nil, !path.utf8.elementsEqual(composed.utf8),
-                   let alternate = try await remoteStamp(composed, endpoint) {
-                    outcome.remote.updateListedFiles([composed: alternate])
-                    path = composed
-                } else {
-                    outcome.remote[path] = stamp
-                }
-            }
-            let rhs = outcome.remote[path]
-            let old = journal.entries[path]
             do {
+                if manualUpload {
+                    let stamp = try await remoteStamp(path, endpoint)
+                    let composed = path.precomposedStringWithCanonicalMapping
+                    if stamp == nil, !path.utf8.elementsEqual(composed.utf8),
+                       let alternate = try await remoteStamp(composed, endpoint) {
+                        outcome.remote.updateListedFiles([composed: alternate])
+                        path = composed
+                    } else {
+                        outcome.remote[path] = stamp
+                    }
+                }
+                let rhs = outcome.remote[path]
+                let old = journal.entries[path]
                 let file = try safeFile(in: root, path: path)
                 if lhs?.isDirectory == true || rhs?.isDirectory == true {
                     if let lhs, let rhs, lhs.isDirectory != rhs.isDirectory {
@@ -805,6 +898,8 @@ struct SyncEngine: Sendable {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                if RcloneDaemon.connectionTimedOut(error) { throw error }
+                if lhs?.isDirectory == true { failedFolders.insert(path) }
                 outcome.errors.append("\(path) · \(error.localizedDescription)")
             }
         }
@@ -834,7 +929,7 @@ struct SyncEngine: Sendable {
     }
 
     func isUploaded(_ path: String) throws -> Bool {
-        let local = try localFiles(at: profile.root, scope: [path])
+        let local = try localFiles(at: profile.root, scope: PathSelection([path]))
         guard local[path] != nil else { return false }
         let journal = try SyncJournal.read(at: journalFile, identity: profile.identity(icloud: iCloud))
         return local.filter { $0.key == path || $0.key.hasPrefix(path + "/") }.allSatisfy { key, stamp in
@@ -878,9 +973,13 @@ struct SyncEngine: Sendable {
         do {
             guard try await remoteStamp(path, endpoint) == remote, try stamp(file) == local else { throw changed(path) }
             try await transfer(file, path: path, uploading: true, endpoint: endpoint, size: local.size)
-            guard let sent = try await remoteStamp(path, endpoint), sent.matchesCopy(of: local), try stamp(file) == local else {
-                throw changed(path)
+            guard let sent = try await remoteStamp(path, endpoint), sent.size == local.size else { throw changed(path) }
+            if !sent.matchesCopy(of: local) {
+                // Some FTPS servers assign their own timestamp and do not implement MFMT.
+                guard try await haveSameContents(file, path: path, endpoint),
+                      try await remoteStamp(path, endpoint) == sent else { throw changed(path) }
             }
+            guard try stamp(file) == local else { throw changed(path) }
             await didUpload(path, sent)
             return sent
         } catch {

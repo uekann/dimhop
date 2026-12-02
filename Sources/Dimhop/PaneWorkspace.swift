@@ -312,7 +312,7 @@ final class PaneWorkspace: NSViewController {
 
 @MainActor
 final class WorkspaceHost: NSViewController {
-    private let surface = NSView()
+    private let surface = WorkspaceBackground()
     private let area = NSView()
     private lazy var paneTop = area.topAnchor.constraint(equalTo: surface.safeAreaLayoutGuide.topAnchor)
     private lazy var immersiveTop = area.topAnchor.constraint(equalTo: surface.topAnchor)
@@ -630,11 +630,17 @@ private final class WorkspaceTabButton: NSButton {
     }
 }
 
-private final class TabStripSurface: NSView {
+private class WorkspaceBackground: NSView {
     override var isOpaque: Bool { true }
     override func draw(_ dirtyRect: NSRect) {
         NSColor.windowBackgroundColor.setFill()
         dirtyRect.fill()
+    }
+}
+
+private final class TabStripSurface: WorkspaceBackground {
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
         NSColor.separatorColor.setFill()
         NSRect(x: 0, y: 0, width: bounds.width, height: 1 / (window?.backingScaleFactor ?? 1)).fill()
     }

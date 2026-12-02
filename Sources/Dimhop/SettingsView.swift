@@ -159,7 +159,7 @@ struct SettingsView: View {
             HStack {
                 Label(profile.title, systemImage: profile.symbol).fontWeight(.medium)
                 Spacer()
-                if profile.type != .icloud {
+                if profile.usesPassword {
                     Button(tr("パスワード", "Password")) {
                         password = ""
                         credentialError = nil

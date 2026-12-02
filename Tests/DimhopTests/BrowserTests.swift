@@ -532,7 +532,7 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     #expect(try String(contentsOf: file, encoding: .utf8) == "llllll\n")
 }
 
-@Test @MainActor func previewReportsPositionZoomAndRevealsChromeOnlyAtFullScreenEdge() throws {
+@Test @MainActor func previewReportsPositionZoomAndRevealsChromeOnlyAtFullScreenEdge() async throws {
     let preview = MediaPreviewController(title: "Fixture")
     let document = PDFDocument()
     for index in 0..<3 {
@@ -563,8 +563,23 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     #expect(chrome.isHidden)
     preview.view.mouseEntered(with: NSEvent())
     #expect(!chrome.isHidden)
+    let deadline = ContinuousClock.now + .seconds(4)
+    while !chrome.isHidden, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+    #expect(chrome.isHidden)
+    preview.view.mouseEntered(with: NSEvent())
+    #expect(!chrome.isHidden)
     preview.view.mouseExited(with: NSEvent())
     #expect(chrome.isHidden)
+    final class PreviewWindow: NSWindow {
+        var toggles = 0
+        override func toggleFullScreen(_ sender: Any?) { toggles += 1 }
+    }
+    let window = PreviewWindow(contentRect: .init(x: 0, y: 0, width: 600, height: 400),
+                               styleMask: [.titled], backing: .buffered, defer: true)
+    window.contentViewController = preview
+    #expect(preview.handle("f"))
+    #expect(window.toggles == 1)
+    #expect(!MediaPreviewController(title: "Vim", isEditor: true).handle("f"))
     preview.setFullScreenAppearance(false)
     #expect(!chrome.isHidden)
 }
@@ -931,4 +946,15 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     #expect(from.error != nil)
     #expect(from.items.first?.url.path == file.path && other.items.first?.url.path == file.path)
     #expect(try Data(contentsOf: file) == Data("original".utf8))
+}
+
+@Test @MainActor func sidebarUsesTheSystemMaterialAndCanBeMadeOpaque() throws {
+    let sidebar = SidebarController()
+    let config = try Configuration.decode(Data("[sidebar]\ntranslucent = true".utf8))
+    sidebar.update(config)
+    #expect(config.sidebarPlaces == Configuration().sidebarPlaces)
+    let scroll = try #require(sidebar.view as? NSScrollView)
+    #expect(!scroll.drawsBackground)
+    sidebar.update(try Configuration.decode(Data("[sidebar]\ntranslucent = false".utf8)))
+    #expect(scroll.drawsBackground)
 }

@@ -1,10 +1,10 @@
 # dimhop
 
-dimension + vim + hop。キーボードでフォルダやファイルを行き来する macOS 用ファイルマネージャーです。タブと分割ペイン、Vim 風の操作、zoxide ジャンプ、SFTP・SMB・iCloud を使った同期に対応します。
+dimension + vim + hop。キーボードでフォルダやファイルを行き来する macOS 用ファイルマネージャーです。タブと分割ペイン、Vim 風の操作、zoxide ジャンプ、SFTP・SMB・FTPS・NFS・rsync・iCloud を使った同期に対応します。
 
 ## 起動
 
-dimhop.app は macOS 14 以降で動作し、SFTP・SMB 用の rclone を同梱しています。ソースからビルドする場合は Xcode または Swift 6.1 以降の Command Line Tools を用意してください。
+dimhop.app は macOS 14 以降で動作し、SFTP・SMB・FTPS 用の rclone を同梱しています。NFS と rsync は macOS のクライアントを使います。ソースからビルドする場合は Xcode または Swift 6.1 以降の Command Line Tools を用意してください。
 
 ```sh
 ./Scripts/build-app.sh
@@ -36,6 +36,7 @@ open docs/book/index.html
 ./Scripts/test.sh
 ```
 
-同期テストはビルド済みの dimhop.app があれば同梱の rclone を使います。アプリを組み立てずにテストする場合は実行可能な rclone を PATH に置いてください。SFTP・SMB の往復テストは、テスト用の接続先を環境変数で渡すと実行されます。
+同期テストはビルド済みの dimhop.app があれば同梱の rclone を使います。アプリを組み立てずにテストする場合は実行可能な rclone を PATH に置いてください。SFTP・SMB・FTPS・NFS・rsync の往復テストは、ループバックで起動した専用サーバーのポート (`DIMHOP_TEST_<TYPE>_PORT`) と一時共有のパス (`DIMHOP_TEST_<TYPE>_ROOT`) を渡すと実行されます。エクスポートやモジュールは `DIMHOP_TEST_<TYPE>_PATH` で指定します。
 全項目を取得済みの iCloud テストフォルダを `DIMHOP_TEST_CACHED_ICLOUD_DIRECTORY` に指定すると、読み取り専用でフォルダの保存状態も検証します。
+サイドバーの半透明表示は `DIMHOP_TEST_SIDEBAR_COMPOSITING=1 ./Scripts/test.sh --filter sidebarComposites` で確認できます。画面収録を許可したターミナルで実行すると、テスト用ウインドウの背後を赤と青に切り替え、サイドバー・タブ・一覧の色を比較します。
 テストスクリプトは、Xcode と単独の Command Line Tools のそれぞれで Swift Testing を使用します。開発時の受け入れ基準は [要件書](REQUIREMENTS.md) にあります。

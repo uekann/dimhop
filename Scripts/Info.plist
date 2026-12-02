@@ -29,6 +29,6 @@
     <key>NSDownloadsFolderUsageDescription</key><string>Dimhop needs access to display and manage files in Downloads.</string>
     <key>NSNetworkVolumesUsageDescription</key><string>Dimhop needs access to display files on network volumes you open.</string>
     <key>NSRemovableVolumesUsageDescription</key><string>Dimhop needs access to display files on removable volumes you open.</string>
-    <key>NSLocalNetworkUsageDescription</key><string>Dimhop connects to the SFTP and SMB servers you configure.</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Dimhop connects to the file servers you add in Sync settings.</string>
 </dict>
 </plist>

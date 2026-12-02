@@ -61,6 +61,7 @@ classDiagram
     class RcloneSession {
         <<actor>>
         +connect(start) RcloneServing
+        +connectRsync(create) RcloneServing
     }
     class RcloneDaemon {
         +job(method, parameters, timeout)
@@ -79,7 +80,9 @@ classDiagram
     SyncCoordinator ..> RemoteInventory : persist browse results
     SyncEngine *-- "1" Remote : profile
     SyncEngine --> RcloneSession : session
-    RcloneSession --> RcloneDaemon : per remote
+    RcloneSession --> RcloneDaemon : rclone RC
+    RcloneSession --> RsyncTransport : rsync daemon protocol
+    SyncEngine ..> NFSShare : mount export
     SyncEngine ..> SyncJournal : read / save
     SyncJournal *-- "0..*" Entry : entries
     Entry --> "0..2" FileStamp : local / remote

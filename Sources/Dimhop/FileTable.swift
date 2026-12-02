@@ -294,8 +294,13 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
             if column.isHidden != hide { column.isHidden = hide }
         }
         if rows != model.items {
-            rows = model.items
-            table.reloadData()
+            let next = model.items
+            if rows.count == next.count && zip(rows, next).allSatisfy({ $0.id == $1.id }) {
+                updateRows(next)
+            } else {
+                rows = next
+                table.reloadData()
+            }
         }
         let selection = model.selection
         let indices = IndexSet(rows.indices.filter { selection.contains(rows[$0].id) })
@@ -341,6 +346,27 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
         updateColumns()
         rendering = false
         onChange?()
+    }
+
+    private func updateRows(_ next: [BrowserItem]) {
+        let old = rows
+        rows = next
+        var changed = IndexSet()
+        let nameColumn = table.column(withIdentifier: .init(BrowserSort.Column.name.rawValue))
+        for i in old.indices where old[i] != next[i] {
+            var previous = old[i]
+            previous.uploading = next[i].uploading
+            previous.downloading = next[i].downloading
+            previous.syncStorage = next[i].syncStorage
+            if previous == next[i] {
+                if nameColumn >= 0, let cell = table.view(atColumn: nameColumn, row: i, makeIfNecessary: false) as? FileCell {
+                    cell.setStorage(next[i].managed ? next[i].storageBadge : nil)
+                }
+            } else { changed.insert(i) }
+        }
+        if !changed.isEmpty {
+            table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns))
+        }
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
@@ -512,6 +538,7 @@ final class FileCell: NSTableCellView {
     private var thumbnail: Task<Void, Never>?
     func showThumbnail(_ item: BrowserItem, model: BrowserModel) {
         guard !item.directory, MediaSelection.Kind(item.url) != nil else { return }
+        if let cached = model.cachedThumbnail(item) { glyph.image = cached; return }
         thumbnail = Task { [weak self] in
             if let image = await model.thumbnail(item), !Task.isCancelled { self?.glyph.image = image }
         }
@@ -563,11 +590,15 @@ final class FileCell: NSTableCellView {
         glyph.image = icon
         self.iconTint = iconTint
         glyph.isHidden = icon == nil
+        setStorage(storage)
+        updateColor()
+    }
+
+    func setStorage(_ storage: (symbol: NSImage?, description: String)?) {
         badge.image = storage?.symbol
         badge.isHidden = storage?.symbol == nil
         badge.toolTip = storage?.description
         badge.setAccessibilityLabel(storage?.description)
-        updateColor()
     }
 
     private func updateColor() {

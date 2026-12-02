@@ -18,16 +18,25 @@ private struct Fixture {
         self.remote = root.appending(path: "cloud")
         let environment = ProcessInfo.processInfo.environment
         let id = network?.rawValue ?? "mirror"
-        let profile = Configuration.Remote(id: id, type: network ?? .icloud,
+        var profile = Configuration.Remote(id: id, type: network ?? .icloud,
             host: network == nil ? nil : "127.0.0.1",
-            user: network == .smb ? "guest" : environment["DIMHOP_TEST_SFTP_USER"],
+            user: environment["DIMHOP_TEST_\(id.uppercased())_USER"] ?? (network == .smb ? "guest" : nil),
             port: environment["DIMHOP_TEST_\(id.uppercased())_PORT"].flatMap(Int.init),
-            remote_path: network == .smb ? "DIMHOP" : "",
+            remote_path: environment["DIMHOP_TEST_\(id.uppercased())_PATH"] ?? (network == .smb ? "DIMHOP" : ""),
             backingRoot: local, keep_days: keepDays,
-            key_file: environment["DIMHOP_TEST_SFTP_KEY"],
-            known_hosts: environment["DIMHOP_TEST_SFTP_HOSTS"])
+            key_file: network == .sftp ? environment["DIMHOP_TEST_SFTP_KEY"] : nil,
+            known_hosts: network == .sftp ? environment["DIMHOP_TEST_SFTP_HOSTS"] : nil)
+        profile.auth = environment["DIMHOP_TEST_\(id.uppercased())_AUTH"].flatMap(Configuration.Remote.Auth.init(rawValue:))
+        if network == .ftps {
+            profile.ca_cert = environment["DIMHOP_TEST_FTPS_CA"]
+            profile.tls_mode = environment["DIMHOP_TEST_FTPS_MODE"].flatMap(Configuration.Remote.TLSMode.init(rawValue:))
+        }
+        if network == .nfs {
+            profile.mount_port = profile.port
+            profile.nfs_version = 3
+        }
         engine = SyncEngine(profile: profile, iCloud: remote, executable: try Executable.locate("rclone"),
-                            stateDirectory: root.appending(path: "state"), lookupPassword: { _ in nil })
+                            stateDirectory: root.appending(path: "state"), lookupPassword: { _ in environment["DIMHOP_TEST_\(id.uppercased())_PASSWORD"] })
         for url in [local, remote] {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         }
@@ -185,6 +194,114 @@ private func waitForSyncState(_ description: String, _ condition: () -> Bool) as
     try await waitFor("manual upload") { fm.fileExists(atPath: received.path) }
     #expect(try Data(contentsOf: received) == Data([1, 2, 3]))
     #expect(!fm.fileExists(atPath: fixture.remote.appending(path: other.lastPathComponent).path))
+}
+
+@Test @MainActor func pasteIntoAnUnpublishedFolderSurvivesParentTimeout() async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanUp() }
+    let profile = fixture.engine.profile
+    let fm = FileManager.default
+    let ready = fixture.root.appending(path: "accept-mkdir")
+    let failed = fixture.root.appending(path: "rejected-parent")
+    let premature = fixture.root.appending(path: "premature-child-request")
+    let folder = fixture.local.appending(path: "Photos")
+    let sync = SyncCoordinator(stateDirectory: fixture.engine.stateDirectory) {
+        fixtureSession { method, params, next in
+            if !FileManager.default.fileExists(atPath: ready.path) {
+                if method == "operations/mkdir", params["remote"] as? String == "Photos" {
+                    try Data().write(to: failed)
+                    throw DimhopError("read tcp · i/o timeout")
+                }
+                let target = (params["remote"] ?? params["dstRemote"]) as? String ?? ""
+                if target.hasPrefix("Photos/") { try Data().write(to: premature) }
+            }
+            return try await next()
+        }
+    }
+    defer { sync.stopSync(profile.id) }
+    let config = Configuration(general: .init(icloud_path: fixture.remote.path), remote: [profile])
+    sync.configure(config)
+    let model = BrowserModel()
+    model.connect(config, sync: sync, at: fixture.local)
+    try await waitForSyncState("initial inventory") { if case .ready = sync.phases[profile.id] { true } else { false } }
+    model.createFolder("Photos")
+    try await waitForSyncState("parent creation timed out") { fm.fileExists(atPath: failed.path) }
+    model.visit(folder)
+
+    let image = fixture.root.appending(path: "Photo.jpg")
+    let data = Data([1, 2, 3])
+    try data.write(to: image)
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    board.writeObjects([image as NSURL])
+    model.paste(from: board)
+    try await waitForSyncState("ordinary paste completed locally") { fm.fileExists(atPath: folder.appending(path: "Photo.jpg").path) }
+
+    let staged = fixture.root.appending(path: "staged")
+    try data.write(to: staged)
+    let receipt = DeletionRegister.Entry(id: UUID(), batch: UUID(), created: .now,
+        original: fixture.root.appending(path: "Held.jpg"), directory: false, trashURL: staged)
+    try sync.deletionRegister.update(receipt)
+    try await sync.pasteHeld(receipt, into: folder)
+    #expect(try Data(contentsOf: folder.appending(path: "Held.jpg")) == data)
+    #expect(!fm.fileExists(atPath: premature.path))
+    #expect(!fm.fileExists(atPath: fixture.remote.appending(path: "Photos").path))
+    #expect(model.error == nil)
+
+    try Data().write(to: ready)
+    sync.syncNow(profile.id)
+    try await waitForSyncState("both files uploaded after parent recovered") {
+        ["Photo.jpg", "Held.jpg"].allSatisfy { (try? Data(contentsOf: fixture.remote.appending(path: "Photos/" + $0))) == data }
+    }
+}
+
+@Test @MainActor func photoBatchKeepsThumbnailsAndDoesNotInvalidateTheListingPerFile() async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanUp() }
+    let profile = fixture.engine.profile
+    let sync = SyncCoordinator(stateDirectory: fixture.engine.stateDirectory)
+    defer { sync.stopSync(profile.id) }
+    sync.configure(Configuration(general: .init(icloud_path: fixture.remote.path), remote: [profile]))
+    try await waitForSyncState("initial listing") { if case .ready = sync.phases[profile.id] { true } else { false } }
+    let baseline = sync.revision
+    let directory = fixture.local.appending(path: "Photos")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    let bitmap = try #require(CGContext(data: nil, width: 24, height: 12, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+    let image = try MediaThumbnail.png(#require(bitmap.makeImage()))
+    for index in 0..<24 { try image.write(to: directory.appending(path: "photo-\(index).png")) }
+    let rows = try BrowserModel.list(directory, search: "", hidden: false, order: .name, ascending: true,
+                                     mirror: fixture.local, inventory: [:])
+    var item = try #require(rows.first)
+    let thumbnail = try #require(await sync.thumbnail(for: item))
+    sync.prioritizeUploads([directory], force: true)
+    item.uploading = true
+    #expect(sync.cachedThumbnail(for: item) === thumbnail)
+    try await waitForSyncState("photo batch uploaded") {
+        sync.files(for: profile).count == 25 && !sync.isUploading("Photos", in: profile)
+    }
+    #expect(sync.revision - baseline < 6)
+    item.uploading = false
+    item.syncStorage = .available
+    #expect(sync.cachedThumbnail(for: item) === thumbnail)
+}
+
+@Test func remoteAuthenticationSettingsAreScopedToTheirProtocols() throws {
+    func profile(_ kind: String, _ options: String, path: String = "share") throws -> Configuration.Remote {
+        let toml = "[[remote]]\nid='test'\ntype='\(kind)'\nhost='fixture'\nremote_path='\(path)'\n" + options
+        return try #require(Configuration.decode(Data(toml.utf8)).remotes.first)
+    }
+    #expect(try !profile("sftp", "ssh_config='~/.ssh/config'").usesPassword)
+    #expect(try profile("sftp", "auth='password'\nuser='test'").usesPassword)
+    #expect(try !profile("smb", "auth='kerberos'\nkerberos_ccache='FILE:/tmp/ticket'").usesPassword)
+    #expect(try !profile("smb", "auth='guest'").usesPassword)
+    #expect(try profile("ftps", "user='test'\ntls_mode='implicit'").defaultPort == 990)
+    #expect(try !profile("nfs", "nfs_version=3\nmount_port=43210", path: "/export").usesPassword)
+    #expect(try profile("rsync", "", path: "archive/nested").defaultPort == 873)
+    #expect(throws: Error.self) { try profile("smb", "auth='agent'") }
+    #expect(throws: Error.self) { try profile("ftps", "ca_cert='/tmp/ca'") }
+    #expect(throws: Error.self) { try profile("nfs", "", path: "relative") }
+    #expect(throws: Error.self) { try profile("sftp", "auth='key'\nuser='test'") }
 }
 
 @Test func downloadsExpireAndCanBeRestored() async throws {
@@ -404,7 +521,7 @@ private func waitForSyncState(_ description: String, _ condition: () -> Bool) as
     #expect(throws: DimhopError.self) { try Configuration.decode(Data("[general]\nicloud_path = '~/Library/CloudStorage'".utf8)) }
 }
 
-@Test(arguments: [Configuration.Remote.Kind.sftp, .smb])
+@Test(arguments: [Configuration.Remote.Kind.sftp, .smb, .ftps, .rsync, .nfs])
 @MainActor func networkRoundTrip(_ kind: Configuration.Remote.Kind) async throws {
     guard let backingPath = ProcessInfo.processInfo.environment["DIMHOP_TEST_\(kind.rawValue.uppercased())_ROOT"] else { return }
     let fixture = try Fixture(network: kind)
@@ -440,7 +557,7 @@ private func waitForSyncState(_ description: String, _ condition: () -> Bool) as
     let icon = try #require(NSBitmapImageRep(data: thumbnail))
     #expect(icon.pixelsWide == 96 && icon.pixelsHigh == 48)
     #expect(!FileManager.default.fileExists(atPath: fixture.local.appending(path: artwork).path))
-    if videoFixture != nil {
+    if videoFixture != nil && kind != .rsync {
         let movieStamp = try #require(try await fixture.engine.listDirectory("")[movie])
         let frame = try await fixture.engine.thumbnail(movie, stamp: movieStamp, reads: DownloadReadQueue())
         #expect(NSBitmapImageRep(data: frame)?.pixelsWide == 96)
@@ -495,6 +612,23 @@ private func waitForSyncState(_ description: String, _ condition: () -> Bool) as
     try await fixture.engine.relocate(RemoteRelocation(source: folderTarget, destination: nil, expected: .folder))
     #expect(!FileManager.default.fileExists(atPath: remote.appending(path: newFile).path))
 
+    if kind == .rsync {
+        let guarded = unique + "-file123.txt"
+        try Data([22]).write(to: remote.appending(path: guarded))
+        for suffix in ["file*.txt", ##"literal\#012]?"##, "line\nbreak"] {
+            let literal = unique + "-" + suffix
+            try Data([77]).write(to: remote.appending(path: literal))
+            let stamp = try #require(try await fixture.engine.listDirectory("")[literal])
+            #expect(try Data(contentsOf: await fixture.engine.fetch(literal)) == Data([77]))
+            try await fixture.engine.relocate(.init(source: literal, destination: nil, expected: stamp))
+            #expect(!FileManager.default.fileExists(atPath: remote.appending(path: literal).path))
+            #expect(try Data(contentsOf: remote.appending(path: guarded)) == Data([22]))
+        }
+        #expect(try Data(contentsOf: await fixture.engine.fetch(video)) == bytes)
+        let trace = RemoteLog(stateDirectory: fixture.engine.stateDirectory, profileID: fixture.engine.profile.id)
+        #expect(try String(contentsOf: trace.file, encoding: .utf8).contains("rsync operations/list"))
+        return
+    }
     let source = try await fixture.engine.videoSource(video.decomposedStringWithCanonicalMapping, reads: DownloadReadQueue())
     #expect(source.length == Int64(bytes.count))
     #expect(try await source.bytes(at: Int64(chunk * 2), until: source.length) == Data([1, 3, 5, 7]))
@@ -508,6 +642,63 @@ private func waitForSyncState(_ description: String, _ condition: () -> Bool) as
     #expect(trace.contains("connected · \(kind.rawValue) 127.0.0.1"))
     #expect(trace.contains("operations/list · finished"))
     #expect(trace.contains("Copied ("))
+}
+
+@Test func additionalNetworkAuthentication() async throws {
+    let env = ProcessInfo.processInfo.environment
+    if let config = env["DIMHOP_TEST_SFTP_CONFIG"], let root = env["DIMHOP_TEST_SFTP_ROOT"] {
+        let fixture = try Fixture(network: .sftp)
+        defer { fixture.cleanUp() }
+        let name = UUID().uuidString + ".txt"
+        try Data([42]).write(to: URL.local(root).appending(path: name))
+        for auth in [Configuration.Remote.Auth.password, .agent, .openssh] {
+            var profile = fixture.engine.profile
+            profile.auth = auth
+            profile.key_file = nil
+            if auth == .openssh {
+                profile.host = "dimhop-fixture"
+                profile.ssh_config = config
+                profile.user = nil
+                profile.port = nil
+                profile.known_hosts = nil
+            }
+            let engine = SyncEngine(profile: profile, iCloud: fixture.remote, executable: fixture.engine.executable,
+                                    stateDirectory: fixture.engine.stateDirectory, lookupPassword: { _ in
+                #expect(auth == .password)
+                return env["DIMHOP_TEST_SFTP_PASSWORD"]
+            })
+            #expect(try await engine.listDirectory("")[name]?.size == 1)
+            await engine.session.shutdown()
+        }
+    }
+    if let port = env["DIMHOP_TEST_SMB_NTLM_PORT"].flatMap(Int.init), let root = env["DIMHOP_TEST_SMB_ROOT"] {
+        let fixture = try Fixture(network: .smb)
+        defer { fixture.cleanUp() }
+        let name = UUID().uuidString + ".txt"
+        try Data([42]).write(to: URL.local(root).appending(path: name))
+        var profile = fixture.engine.profile
+        profile.auth = .password
+        profile.user = "fixture"
+        profile.domain = "WORKGROUP"
+        profile.port = port
+        let engine = SyncEngine(profile: profile, iCloud: fixture.remote, executable: fixture.engine.executable,
+                                stateDirectory: fixture.engine.stateDirectory, lookupPassword: fixture.engine.lookupPassword)
+        #expect(try await engine.listDirectory("")[name]?.size == 1)
+        await engine.session.shutdown()
+    }
+    if let port = env["DIMHOP_TEST_FTPS_IMPLICIT_PORT"].flatMap(Int.init), let root = env["DIMHOP_TEST_FTPS_ROOT"] {
+        let fixture = try Fixture(network: .ftps)
+        defer { fixture.cleanUp() }
+        let name = UUID().uuidString + ".txt"
+        try Data([42]).write(to: URL.local(root).appending(path: name))
+        var profile = fixture.engine.profile
+        profile.tls_mode = .implicit
+        profile.port = port
+        let engine = SyncEngine(profile: profile, iCloud: fixture.remote, executable: fixture.engine.executable,
+                                stateDirectory: fixture.engine.stateDirectory, lookupPassword: fixture.engine.lookupPassword)
+        #expect(try await engine.listDirectory("")[name]?.size == 1)
+        await engine.session.shutdown()
+    }
 }
 
 @Test @MainActor func foregroundDownloadBypassesBlockedBackgroundScan() async throws {

@@ -9,7 +9,7 @@
 open dist/dimhop.app
 ```
 
-初回はホームフォルダが開き、設定ファイルが `~/.config/dimhop/config.toml` に作られます。SFTP・SMB に使う rclone はアプリに同梱されています。NAS を使うには接続先を設定し、名前からのジャンプも使う場合は zoxide をインストールしてください。[接続と転送](sync.md)
+初回はホームフォルダが開き、設定ファイルが `~/.config/dimhop/config.toml` に作られます。SFTP・SMB・FTPS に使う rclone はアプリに同梱されています。NAS を使うには接続先を設定し、名前からのジャンプも使う場合は zoxide をインストールしてください。[接続と転送](sync.md)
 
 ## 作業用フォルダで試す
 

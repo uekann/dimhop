@@ -284,7 +284,7 @@ struct Configuration: Decodable, Equatable {
     }
 
     struct Sidebar: Decodable, Equatable {
-        enum CodingKeys: String, CodingKey, CaseIterable { case visible, groups, place }
+        enum CodingKeys: String, CodingKey, CaseIterable { case visible, translucent, groups, place }
 
         struct Place: Decodable, Equatable {
             enum CodingKeys: String, CodingKey, CaseIterable { case name, path, key, icon, group, source }
@@ -298,6 +298,7 @@ struct Configuration: Decodable, Equatable {
             var source: Source?
         }
         var visible: Bool?
+        var translucent: Bool?
         var groups: [String]?
         var place: [Place]?
     }
@@ -309,9 +310,11 @@ struct Configuration: Decodable, Equatable {
     }
 
     struct Remote: Decodable, Equatable, Identifiable, Sendable {
-        enum CodingKeys: String, CodingKey, CaseIterable { case id, name, type, host, user, port, domain, remote_path, keep_days, key_file, known_hosts, enabled }
+        enum CodingKeys: String, CodingKey, CaseIterable { case id, name, type, host, user, port, domain, remote_path, keep_days, key_file, known_hosts, enabled, auth, ssh_config, kerberos_ccache, spn, workstation, tls_mode, ca_cert, mount_port, nfs_version }
 
-        enum Kind: String, Decodable, Sendable { case sftp, smb, icloud }
+        enum Kind: String, Decodable, Sendable { case sftp, smb, icloud, nfs, ftps, rsync }
+        enum Auth: String, Decodable, Sendable { case auto, password, key, agent, openssh, guest, kerberos }
+        enum TLSMode: String, Decodable, Sendable { case explicit, implicit }
 
         let id: String
         var name: String?
@@ -328,6 +331,33 @@ struct Configuration: Decodable, Equatable {
         var known_hosts: String?
         var enabled: Bool?
 
+        var auth: Auth?
+        var ssh_config: String?
+        var kerberos_ccache: String?
+        var spn: String?
+        var workstation: String?
+        var tls_mode: TLSMode?
+        var ca_cert: String?
+        var mount_port: Int?
+        var nfs_version: Int?
+        var authentication: Auth { auth ?? (ssh_config == nil ? .auto : .openssh) }
+        var usesPassword: Bool {
+            switch type {
+            case .sftp, .smb, .ftps, .rsync: return [.auto, .password].contains(authentication)
+            case .icloud, .nfs: return false
+            }
+        }
+        var defaultPort: Int {
+            switch type {
+            case .sftp: 22
+            case .smb: 445
+            case .ftps: tls_mode == .implicit ? 990 : 21
+            case .rsync: 873
+            case .nfs: 2049
+            case .icloud: 0
+            }
+        }
+
         static var mirrors: URL { URL.dimhopSupport.appending(path: "Mirrors", directoryHint: .isDirectory) }
         var root: URL { backingRoot ?? Self.mirrors.appending(path: id, directoryHint: .isDirectory) }
         var title: String { name ?? id }
@@ -335,9 +365,12 @@ struct Configuration: Decodable, Equatable {
         var symbol: String { type == .icloud ? "icloud" : "externaldrive.connected.to.line.below" }
 
         func identity(icloud: URL) -> String {
-            [type.rawValue, host ?? "", user ?? "", port.map(String.init) ?? "", domain ?? "",
+            var parts = [type.rawValue, host ?? "", user ?? "", port.map(String.init) ?? "", domain ?? "",
              remote_path, root.canonicalDirectory.path, type == .icloud ? icloud.canonicalDirectory.path : ""]
-                .joined(separator: "\u{001F}")
+            if authentication == .openssh { parts.append(ssh_config ?? "~/.ssh/config") }
+            if [.guest, .kerberos].contains(authentication) { parts.append(authentication.rawValue) }
+            if type == .ftps { parts.append((tls_mode ?? .explicit).rawValue) }
+            return parts.joined(separator: "\u{001F}")
         }
     }
 
@@ -388,7 +421,7 @@ struct Configuration: Decodable, Equatable {
         return (try? TOMLDecoder().decode(Configuration.self, from: data))?.sidebar?.place ?? []
     }()
 
-    var sidebarPlaces: [Sidebar.Place] { sidebar.map { $0.place ?? [] } ?? Self.defaultSidebarPlaces }
+    var sidebarPlaces: [Sidebar.Place] { sidebar?.place ?? Self.defaultSidebarPlaces }
 
     var zoxideEnvironment: [String: String]? {
         guard let directory = general?.zoxide_data_dir else { return nil }
@@ -478,15 +511,44 @@ struct Configuration: Decodable, Equatable {
             guard !components.contains("."), !components.contains(".."), !profile.remote_path.contains("\0") else {
                 throw invalid("remote_path に . または .. は使用できません")
             }
+            if profile.type != .sftp && (profile.key_file != nil || profile.known_hosts != nil || profile.ssh_config != nil) {
+                throw invalid("key_file、known_hosts、ssh_config は SFTP 用です")
+            }
+            if profile.type != .smb && (profile.domain != nil || profile.workstation != nil || profile.kerberos_ccache != nil || profile.spn != nil) {
+                throw invalid("domain、workstation、kerberos_ccache、spn は SMB 用です")
+            }
+            if profile.type != .ftps && (profile.ca_cert != nil || profile.tls_mode != nil) { throw invalid("ca_cert と tls_mode は FTPS 用です") }
+            if let version = profile.nfs_version, profile.type != .nfs || ![3, 4].contains(version) { throw invalid("nfs_version は 3 または 4 です") }
+            if let port = profile.mount_port, profile.type != .nfs || !(1...65535).contains(port) { throw invalid("mount_port は NFS の mountd ポートです") }
             if profile.type == .icloud {
+                guard profile.auth == nil || profile.auth == .auto else { throw invalid("iCloud の認証は macOS が管理します") }
                 guard !profile.remote_path.hasPrefix("/") else { throw invalid("remote_path は iCloud Drive からの相対パスです") }
             } else {
-                guard let host = profile.host, !host.isEmpty, let user = profile.user, !user.isEmpty else {
-                    throw invalid("host と user が必要です")
+                guard let host = profile.host, !host.isEmpty, !host.hasPrefix("-"),
+                      host.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+                      !host.contains("/"), !host.contains("@") else { throw invalid("host にホスト名を指定してください") }
+                let allowed: [Remote.Auth]
+                switch profile.type {
+                case .sftp: allowed = [.auto, .password, .agent, .key, .openssh]
+                case .smb: allowed = [.auto, .password, .guest, .kerberos]
+                case .ftps, .rsync: allowed = [.auto, .password]
+                case .nfs, .icloud: allowed = [.auto]
                 }
-                if profile.type == .smb && (components.isEmpty || profile.remote_path.hasPrefix("/")) {
-                    throw invalid("remote_path は共有名から始めてください")
+                guard allowed.contains(profile.authentication) else { throw invalid("この接続で使えない auth です") }
+                if (profile.type == .sftp && profile.authentication != .openssh) || profile.type == .ftps {
+                    guard profile.user?.isEmpty == false else { throw invalid("user が必要です") }
                 }
+                if profile.authentication == .key && profile.key_file == nil { throw invalid("auth = key には key_file が必要です") }
+                if profile.ssh_config != nil && profile.authentication != .openssh { throw invalid("ssh_config は openssh 認証で指定してください") }
+                if profile.type == .smb || profile.type == .rsync {
+                    guard !components.isEmpty, !profile.remote_path.hasPrefix("/") else { throw invalid("remote_path は共有名またはモジュール名から始めてください") }
+                }
+                if profile.type == .rsync, let user = profile.user,
+                   user.rangeOfCharacter(from: CharacterSet(charactersIn: "@:/").union(.whitespacesAndNewlines).union(.controlCharacters)) != nil {
+                    throw invalid("rsync の user にはログイン名を指定してください")
+                }
+                if profile.type == .nfs && !profile.remote_path.hasPrefix("/") { throw invalid("NFS の remote_path はエクスポートの絶対パスです") }
+                if profile.kerberos_ccache != nil && profile.authentication != .kerberos { throw invalid("kerberos_ccache は Kerberos 用です") }
                 if profile.type == .sftp, let knownHosts = profile.known_hosts,
                    knownHosts.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || knownHosts.lowercased() == "none" {
                     throw invalid("known_hosts に OpenSSH のファイルを指定してください")
@@ -623,7 +685,7 @@ final class ConfigurationStore: ObservableObject {
 enum Credentials {
     private static func query(_ profile: Configuration.Remote) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "dimhop.\(profile.type.rawValue).\(profile.host ?? "").\(profile.port ?? (profile.type == .smb ? 445 : 22))",
+         kSecAttrService as String: "dimhop.\(profile.type.rawValue).\(profile.host ?? "").\(profile.port ?? profile.defaultPort)",
          kSecAttrAccount as String: profile.user ?? profile.id]
     }
 

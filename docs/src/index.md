@@ -9,6 +9,6 @@ dimhop は macOS 14 以降で動くファイルマネージャーです。キー
 | 自分用のキーを決める。修飾キー、記号、連打の記法を調べる | [キーの書き方と操作名](keybindings.md) |
 | 設定項目を一つずつ調べる | [TOML リファレンス](configuration.md) |
 | 実際に読み込まれる既定設定を見る | [既定の設定ファイル](defaults.md) |
-| SFTP・SMB を追加して Finder や「開く」から使う | [接続と転送](sync.md) |
+| SFTP・SMB・FTPS・NFS・rsync の接続を追加して Finder や「開く」から使う | [接続と転送](sync.md) |
 | 接続失敗、未取得ファイル、Finder の有効化やキーチェーンの表示で困った | [トラブルシューティング](troubleshooting.md) |
 | 同期やプレビューを実装している型を調べる | [構成と UML](architecture.md) |

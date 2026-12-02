@@ -18,6 +18,7 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
 
     private var roots: [Node] = []
     private let outline = NSOutlineView()
+    private let scroll = NSScrollView()
     private var selecting = false
     var onVisit: ((URL) -> Void)?
     var onDrop: (([URL], URL) -> Void)?
@@ -41,7 +42,6 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
         outline.action = #selector(openClicked)
         outline.registerForDraggedTypes([.fileURL])
         outline.setAccessibilityLabel(tr("サイドバー", "Sidebar"))
-        let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
@@ -57,6 +57,9 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
     }
 
     func update(_ config: Configuration) {
+        _ = view
+        scroll.drawsBackground = config.sidebar?.translucent == false
+        scroll.backgroundColor = .windowBackgroundColor
         var groupNames = config.sidebar?.groups ?? [Configuration.favoriteGroup, Configuration.locationGroup]
         var entries: [String: [Node]] = [:]
         for place in config.sidebarPlaces {
@@ -76,7 +79,6 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
             }
         }
 
-        _ = view
         selecting = true
         let collapsed = Set(roots.filter { !outline.isItemExpanded($0) }.map(\.title))
         roots = groupNames.compactMap { name in

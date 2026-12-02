@@ -51,7 +51,7 @@ final class MediaPreviewController: NSViewController {
     private var header: NSView?
     private var separator: NSView?
     private let positionLabel = NSTextField(labelWithString: "")
-    private var fitButton: NSButton?
+    private var hideControls: Task<Void, Never>?
     private var headerTop: NSLayoutConstraint?
     private var headerBottom: NSLayoutConstraint?
     private var bodyBelowHeader: NSLayoutConstraint?
@@ -99,19 +99,10 @@ final class MediaPreviewController: NSViewController {
         positionLabel.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
         positionLabel.textColor = .secondaryLabelColor
         positionLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let fit = NSButton(image: NSImage(systemSymbolName: "arrow.down.right.and.arrow.up.left", accessibilityDescription: nil) ?? NSImage(),
-                           target: self, action: #selector(resetZoom))
-        fit.bezelStyle = .accessoryBarAction
-        fit.setContentHuggingPriority(.required, for: .horizontal)
-        fit.setContentCompressionResistancePriority(.required, for: .horizontal)
         positionLabel.setContentHuggingPriority(.required, for: .horizontal)
         label.setContentHuggingPriority(.defaultLow, for: .horizontal)
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        fit.toolTip = tr("表示領域に合わせる (0)", "Fit to View (0)")
-        fit.setAccessibilityLabel(fit.toolTip)
-        fit.isHidden = true
-        fitButton = fit
-        let row = NSStackView(views: [label, positionLabel, fit, fullScreen, close])
+        let row = NSStackView(views: [label, positionLabel, fullScreen, close])
         let header = NSVisualEffectView()
         header.blendingMode = .withinWindow
         header.material = .headerView
@@ -138,9 +129,15 @@ final class MediaPreviewController: NSViewController {
         self.separator = separator
         headerTop = header.topAnchor.constraint(equalTo: root.topAnchor)
         headerBottom = header.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+        root.onMotion = { [weak self] in
+            guard let self, isFullScreen else { return }
+            if playerView?.controlsStyle == AVPlayerViewControlsStyle.none { playerView?.controlsStyle = .floating }
+            scheduleHidingControls()
+        }
         root.edgeHover = { [weak self] inside in
             guard let self, isFullScreen else { return }
             self.header?.isHidden = !inside
+            if inside { scheduleHidingControls() }
         }
         NSLayoutConstraint.activate([
             headerTop!,
@@ -154,6 +151,7 @@ final class MediaPreviewController: NSViewController {
 
     func setFullScreenAppearance(_ enabled: Bool) {
         _ = view
+        hideControls?.cancel()
         isFullScreen = enabled
         (enabled ? headerTop : headerBottom)?.isActive = false
         (enabled ? headerBottom : headerTop)?.isActive = true
@@ -162,15 +160,25 @@ final class MediaPreviewController: NSViewController {
         (enabled ? bodyBelowHeader : bodyAtTop)?.isActive = false
         (enabled ? bodyAtTop : bodyBelowHeader)?.isActive = true
         playerView?.controlsStyle = enabled ? .floating : .inline
+        if enabled { scheduleHidingControls() }
     }
 
     private func showPosition(_ page: Int, _ total: Int, _ zoom: CGFloat) {
         positionLabel.stringValue = "\(page) / \(total)  ·  \(Int((zoom * 100).rounded()))%"
         positionLabel.toolTip = tr("現在位置と表示領域に対する拡大率", "Current position and zoom relative to fit")
-        fitButton?.isHidden = false
     }
 
-    @objc private func resetZoom() { _ = handle("0") }
+    private func scheduleHidingControls() {
+        hideControls?.cancel()
+        guard isFullScreen else { return }
+        let deadline = ContinuousClock.now + .seconds(2)
+        hideControls = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.header?.isHidden = true
+            self?.playerView?.controlsStyle = AVPlayerViewControlsStyle.none
+        }
+    }
 
     private func show(_ child: NSView) {
         _ = view
@@ -224,7 +232,7 @@ final class MediaPreviewController: NSViewController {
                     self?.show(preview)
                     preview.reportPosition()
                 case .video(let item):
-                    if item.remoteOnly {
+                    if item.remoteOnly && sync.supportsRangeReads(for: item.url) {
                         let source = try await sync.videoSource(for: item.url)
                         guard let self, !Task.isCancelled else { sync.releaseVideo(source); return }
                         self.releaseVideo = { [weak sync] in sync?.releaseVideo(source) }
@@ -277,6 +285,7 @@ final class MediaPreviewController: NSViewController {
         let player = AVPlayer(playerItem: item)
         playerView.player = player
         self.playerView = playerView
+        if isFullScreen { scheduleHidingControls() }
         show(playerView)
         playerStatus = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             guard item.status == .failed else { return }
@@ -299,6 +308,7 @@ final class MediaPreviewController: NSViewController {
     func pause() { playerView?.player?.pause() }
 
     func stop() {
+        hideControls?.cancel()
         load?.cancel()
         editor?.stop()
         editor = nil
@@ -312,6 +322,7 @@ final class MediaPreviewController: NSViewController {
     }
 
     func handle(_ key: String) -> Bool {
+        if key == "f", !isEditor { toggleFullScreen(); return true }
         if let imagePreview { return imagePreview.handle(key) }
         if let pdf { return pdf.handle(key) }
         switch key {
@@ -344,6 +355,7 @@ final class MediaPreviewController: NSViewController {
         // Re-present AVKit's own transport, with its current playback position and menus.
         playerView.controlsStyle = .none
         playerView.controlsStyle = isFullScreen ? .floating : .inline
+        scheduleHidingControls()
         if let window = playerView.window,
            let movement = NSEvent.mouseEvent(with: .mouseMoved,
                location: playerView.convert(NSPoint(x: playerView.bounds.midX, y: playerView.bounds.midY), to: nil),
@@ -358,18 +370,27 @@ final class MediaPreviewController: NSViewController {
 
     private final class FocusSurface: NSView {
         var edgeHover: ((Bool) -> Void)?
+        var onMotion: (() -> Void)?
+        private var motion: NSTrackingArea?
         private var edge: NSTrackingArea?
         override var acceptsFirstResponder: Bool { true }
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
+            if let motion { removeTrackingArea(motion) }
+            let tracking = NSTrackingArea(rect: .zero, options: [.mouseMoved, .inVisibleRect, .activeInKeyWindow], owner: self, userInfo: nil)
+            addTrackingArea(tracking)
+            motion = tracking
             if let edge { removeTrackingArea(edge) }
             let rect = NSRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: min(42, bounds.height))
-            let area = NSTrackingArea(rect: rect, options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow], owner: self, userInfo: nil)
+            let area = NSTrackingArea(rect: rect, options: [.mouseEnteredAndExited, .activeInKeyWindow], owner: self, userInfo: nil)
             addTrackingArea(area)
             edge = area
         }
         override func mouseEntered(with event: NSEvent) { edgeHover?(true) }
-        override func mouseMoved(with event: NSEvent) { edgeHover?(true) }
+        override func mouseMoved(with event: NSEvent) {
+            if convert(event.locationInWindow, from: nil).y <= bounds.minY + 42 { edgeHover?(true) }
+            onMotion?()
+        }
         override func mouseExited(with event: NSEvent) { edgeHover?(false) }
     }
 

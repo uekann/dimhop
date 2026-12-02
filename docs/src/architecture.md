@@ -18,7 +18,7 @@ Swift のクラス・構造体・列挙型・アクターから、構成と処�
 
 [![SyncCoordinator、SyncEngine、SyncJournal、FileStamp の UML クラス図](architecture/sync-classes.svg)](architecture/sync-classes.svg)
 
-`SyncCoordinator` がメインアクター上で接続先ごとのタスク、進捗、一覧を管理し、`SyncEngine` が接続先専用の `RcloneSession` を通じて `RcloneDaemon` に操作を依頼します。ジョブは `_async` で開始し、`job/status` で結果を受け取り、中断時は `job/stop` を送ります。`RemoteInventory` がファイル一覧、直下・再帰一覧の取得日時を原子的にディスクへ記録します。`SyncJournal.Entry` に最後に確認したローカルとリモートの `FileStamp` を保存し、それぞれの現在値との差で転送や競合を判定します。通常の一覧取得ではリモートにだけある項目のメタデータを表示します。ファイル本体を取得した時は別途 `DownloadReceipt` を保存し、次の同期でジャーナルに取り込みます。 [Mermaid ソース](architecture/sync-classes.mmd)
+`SyncCoordinator` がメインアクター上で接続先ごとのタスク、進捗、一覧を管理し、`SyncEngine` が接続先専用の `RcloneSession` を通じて `RcloneDaemon` に操作を依頼します。NFS は `NFSShare` が準備したマウントをデーモンから利用します。rsync デーモン接続では `RsyncTransport` が同じインターフェースで macOS の rsync を呼びます。rclone のジョブは `_async` で開始し、`job/status` で結果を受け取り、中断時は `job/stop` を送ります。`RemoteInventory` がファイル一覧、直下・再帰一覧の取得日時を原子的にディスクへ記録します。`SyncJournal.Entry` に最後に確認したローカルとリモートの `FileStamp` を保存し、それぞれの現在値との差で転送や競合を判定します。通常の一覧取得ではリモートにだけある項目のメタデータを表示します。ファイル本体を取得した時は別途 `DownloadReceipt` を保存し、次の同期でジャーナルに取り込みます。 [Mermaid ソース](architecture/sync-classes.mmd)
 
 [![同期ジョブの開始、rclone の実行、完了または停止を示す UML シーケンス図](architecture/sync-sequence.svg)](architecture/sync-sequence.svg)
 

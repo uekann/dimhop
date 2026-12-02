@@ -37,6 +37,7 @@ file_icons = true              # ファイルとフォルダのアイコンを�
 # alternating_rows = true     # リストの交互背景。省略時は背景色を指定していなければ有効
 
 [sidebar]
+translucent = true # 背景を透かす。macOS の「透明度を下げる」に従います
 visible = true
 groups = ["よく使う項目", "場所"] # グループの表示順。名前は自由
 
@@ -242,9 +243,19 @@ interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モ
 # user = "your-user"
 # port = 22
 # remote_path = "/home/your-user/projects"
-# key_file = "~/.ssh/id_ed25519" # SSH エージェントなどを使う場合は省略可
+# auth = "key"               # auto / key / password / agent / openssh
+# key_file = "~/.ssh/id_ed25519" # auth = "key" の場合は必須
 # known_hosts = "~/.ssh/known_hosts"
 # keep_days = 30
+
+# SSH の Host 別名を使う例。User・Port・IdentityFile・ProxyJump などは OpenSSH が解釈します。
+# [[remote]]
+# id = "ssh-alias"
+# type = "sftp"
+# host = "work-nas"          # ~/.ssh/config の Host 名
+# auth = "openssh"
+# ssh_config = "~/.ssh/config" # 省略時は OpenSSH 標準の設定
+# remote_path = "projects"
 
 # [[remote]]
 # id = "nas"
@@ -254,9 +265,50 @@ interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モ
 # host = "nas.local"
 # user = "your-user"
 # port = 445
+# auth = "password"          # auto / password / guest / kerberos
+# workstation = "MY-MAC"     # NTLM 用。必要なドメインで指定
 # domain = "WORKGROUP"       # SMB のドメイン。省略時は rclone の既定
 # remote_path = "Shared/Projects" # 共有名から始まるパス
 # keep_days = 14
+
+# Kerberos を使う SMB 接続の例。事前に取得したサービス用チケットを読みます。
+# [[remote]]
+# id = "office-smb"
+# type = "smb"
+# host = "files.example.net"
+# auth = "kerberos"
+# kerberos_ccache = "FILE:/path/to/krb5cc" # ファイルパス、FILE:、DIR:。省略時は rclone の既定
+# spn = "cifs/files.example.net" # サーバーが指定するサービス名。通常は省略可
+# remote_path = "Projects"
+
+# [[remote]]
+# id = "archive"
+# type = "ftps"
+# host = "ftp.example.net"
+# user = "account"
+# auth = "password"          # 設定画面で保存するパスワード。auto も可
+# tls_mode = "explicit"      # explicit は通常 21、implicit は通常 990
+# port = 21
+# ca_cert = "~/certs/company-ca.pem" # プライベート CA を使う場合
+# remote_path = "/files"
+
+# [[remote]]
+# id = "exports"
+# type = "nfs"
+# host = "storage.example.net"
+# remote_path = "/exports/projects" # サーバーが公開するエクスポートの絶対パス
+# nfs_version = 3            # 3 / 4。省略時は macOS が交渉
+# port = 2049                # 省略時は macOS の既定
+# mount_port = 20048         # NFSv3 の mountd が固定ポートの場合だけ指定
+
+# [[remote]]
+# id = "rsync-archive"
+# type = "rsync"
+# host = "backup.example.net"
+# remote_path = "archive/projects" # rsync デーモンのモジュール名、またはモジュール名/サブフォルダ
+# port = 873
+# user = "account"           # 公開モジュールでは省略可
+# auth = "password"          # 認証必須の場合。公開モジュールは auto
 
 # [[remote]]
 # id = "icloud-work"

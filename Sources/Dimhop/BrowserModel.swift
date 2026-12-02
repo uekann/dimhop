@@ -149,6 +149,7 @@ final class BrowserModel: ObservableObject {
     private var prefetch: Task<Void, Never>?
     private var thumbnailItems: [BrowserItem] = []
     var showsThumbnails = true { didSet { if oldValue != showsThumbnails { prefetchThumbnails(items) } } }
+    func cachedThumbnail(_ item: BrowserItem) -> NSImage? { sync?.cachedThumbnail(for: item) }
     func thumbnail(_ item: BrowserItem) async -> NSImage? { await sync?.thumbnail(for: item) }
     private func prefetchThumbnails(_ items: [BrowserItem]) {
         let next = showsThumbnails ? items.filter { !$0.directory && $0.remoteOnly && [.image, .video].contains(MediaSelection.Kind($0.url)) } : []
@@ -361,6 +362,20 @@ final class BrowserModel: ObservableObject {
     func toggleHidden() {
         showHidden.toggle()
         reload()
+    }
+
+    func uploadActivityChanged() {
+        guard let sync, let profile = directoryProfile, let folder = directory.relativePath(in: profile.root) else { return }
+        let prefix = folder.isEmpty ? "" : folder + "/"
+        let known = sync.files(for: profile)
+        let updated = items.map { original in
+            var item = original
+            let path = prefix + item.name
+            item.uploading = sync.isUploading(path, in: profile, directory: item.directory)
+            if !item.directory && !item.remoteOnly && known[path] != nil { item.syncStorage = .available }
+            return item
+        }
+        if updated != items { items = updated }
     }
 
     func syncChanged() {
@@ -1173,7 +1188,7 @@ final class BrowserModel: ObservableObject {
             item.uploading = direction == .upload
         } else if let profile = remoteProfile(for: item.url), let path = item.url.relativePath(in: profile.root) {
             item.downloading = sync?.isDownloading(path, in: profile) == true
-            item.uploading = sync?.isUploading(path, in: profile) == true
+            item.uploading = sync?.isUploading(path, in: profile, directory: item.directory) == true
         }
         return item
     }

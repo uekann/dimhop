@@ -48,8 +48,12 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
         NSApp.applicationIconImage = configuration.value.appIcon.image
         buildMenus(configuration.value)
         if configuration.issue == nil { sync.configure(configuration.value); provider.configure(configuration.value) }
-        sync.$revision.dropFirst().sink { [weak self] _ in
+        sync.$revision.dropFirst().throttle(for: .milliseconds(180), scheduler: DispatchQueue.main, latest: true).sink { [weak self] _ in
             if let self { self.provider.changed(); for browser in self.browsers { browser.syncChanged() } }
+        }.store(in: &observation)
+        sync.uploadActivity.throttle(for: .milliseconds(150), scheduler: DispatchQueue.main, latest: true).sink { [weak self] in
+            guard let self else { return }
+            for browser in browsers { browser.uploadActivityChanged() }
         }.store(in: &observation)
         sync.$providerRoots.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
             if let self { for browser in self.browsers { browser.syncChanged() } }

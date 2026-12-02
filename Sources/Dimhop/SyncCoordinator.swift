@@ -34,6 +34,7 @@ final class SyncCoordinator: ObservableObject {
     @Published private(set) var phases: [String: Phase] = [:]
     @Published private(set) var conflicts: [String: Int] = [:]
     @Published private(set) var revision = 0
+    let uploadActivity = PassthroughSubject<Void, Never>()
     @Published private(set) var transfers: [String: FileTransferProgress] = [:]
     @Published var providerRoots: [String: URL] = [:]
     @Published var providerIssues: [String: String] = [:]
@@ -48,6 +49,7 @@ final class SyncCoordinator: ObservableObject {
     private let makeSession: () -> RcloneSession
     private let thumbnails = NSCache<NSString, NSImage>()
     private var thumbnailTasks: [URL: Task<NSImage?, Never>] = [:]
+    private var thumbnailIdentities: [String: String] = [:]
     private var thumbnailMisses: [URL: Date] = [:]
     private var online: Bool?
     private var power: NSObjectProtocol?
@@ -64,6 +66,7 @@ final class SyncCoordinator: ObservableObject {
         var key: String { "upload-now/" + progress.id.uuidString }
     }
     private var manualUploads: [String: UploadRequest] = [:]
+    private var retryUploads: [String: Set<String>] = [:]
     private var manualWorkers: [String: String] = [:]
     private struct Directory: Hashable {
         let profile: String
@@ -148,6 +151,7 @@ final class SyncCoordinator: ObservableObject {
         if old.remotes != config.remotes || old.iCloud != config.iCloud { directoryCache.clear() }
         for task in thumbnailTasks.values { task.cancel() }
         thumbnails.removeAllObjects()
+        thumbnailIdentities = Dictionary(uniqueKeysWithValues: config.remotes.filter(\.active).map { ($0.id, $0.identity(icloud: config.iCloud)) })
         thumbnailMisses.removeAll()
         let closing = Array(downloads.jobs.values)
         let closingOperations = activeDownloads.values.map(\.wait)
@@ -162,6 +166,7 @@ final class SyncCoordinator: ObservableObject {
         let closingVideo = videos.values.compactMap(\.completion)
         self.config = config
         activeUploadSelections = [:]
+        retryUploads.removeAll()
         requested.removeAll()
         queued = Set(config.remotes.filter(\.active).map(\.id))
         paused.formIntersection(config.remotes.filter(\.active).map(\.id))
@@ -295,6 +300,7 @@ final class SyncCoordinator: ObservableObject {
             requestSync()
         } else {
             queued.formUnion(workers.keys)
+            for (id, paths) in activeUploadSelections { retryUploads[id, default: []].formUnion(paths) }
             for worker in workers.values { worker.cancel() }
             cancelListings(clearCache: false)
             for (id, phase) in phases where phase == .syncing { phases[id] = .idle }
@@ -357,6 +363,7 @@ final class SyncCoordinator: ObservableObject {
             guard let profile = config.remotes.first(where: { $0.id == id }) else { continue }
             let title = tr("\(profile.title) にアップロード", "Uploading to \(profile.title)")
             var request = manualUploads[id] ?? UploadRequest(progress: FileTransferProgress(id: UUID(), title: title, total: 1, cancellable: true))
+            request.paths.formUnion(retryUploads.removeValue(forKey: id) ?? [])
             request.paths.formUnion(paths)
             request.progress.total = request.paths.count
             manualUploads[id] = request
@@ -367,7 +374,7 @@ final class SyncCoordinator: ObservableObject {
                 worker.cancel()
             }
         }
-        if !changes.isEmpty { revision += 1; startSyncWorkers() }
+        if !changes.isEmpty { uploadActivity.send(); startSyncWorkers() }
     }
 
     var logsDirectory: URL { RemoteLog.directory(for: stateDirectory) }
@@ -389,6 +396,7 @@ final class SyncCoordinator: ObservableObject {
         let ids = config.remotes.filter { $0.active && (id == nil || $0.id == id) }.map(\.id)
         for id in ids {
             paused.remove(id)
+            resumePendingUploads(id)
             if !requested.contains(id) { requested.append(id) }
             queued.insert(id)
         }
@@ -406,9 +414,16 @@ final class SyncCoordinator: ObservableObject {
         startSyncWorkers()
     }
 
+    private func resumePendingUploads(_ id: String) {
+        guard let paths = retryUploads.removeValue(forKey: id),
+              let profile = config.remotes.first(where: { $0.id == id }) else { return }
+        prioritizeUploads(paths.map { profile.root.appending(path: $0) }, force: false)
+    }
+
     func requestSync() {
         for profile in config.remotes where profile.active && !paused.contains(profile.id) && workers[profile.id] == nil {
             queued.insert(profile.id)
+            resumePendingUploads(profile.id)
         }
         startSyncWorkers()
         startVideoCompletion()
@@ -450,7 +465,10 @@ final class SyncCoordinator: ObservableObject {
                 workers[id] = nil
                 activeUploadSelections[id] = nil
                 manualWorkers[id] = nil
-                if upload != nil { revision += 1 }
+                if let upload, self.config == current, !paused.contains(id), case .failed = phases[id] {
+                    retryUploads[id, default: []].formUnion(upload.paths)
+                }
+                if upload != nil { uploadActivity.send() }
                 startSyncWorkers()
             }
         }
@@ -513,13 +531,13 @@ final class SyncCoordinator: ObservableObject {
         try Task.checkCancellation()
         if !manual && manualUploads[id] != nil { throw CancellationError() }
         uploadPaths[id] = path
-        revision += 1
+        uploadActivity.send()
     }
 
     private func endUpload(_ path: String, stamp: FileStamp?, for id: String) {
         if uploadPaths[id] == path { uploadPaths[id] = nil }
         if let stamp { inventories[id, default: [:]][path] = stamp }
-        revision += 1
+        uploadActivity.send()
     }
 
     private func backgroundDownload(_ path: String, for id: String, started: Bool) {
@@ -606,8 +624,14 @@ final class SyncCoordinator: ObservableObject {
         revision += 1
     }
 
+    private func awaitingFolderUpload(_ path: String, in profile: Configuration.Remote) -> Bool {
+        guard !path.isEmpty, inventories[profile.id]?[path] == nil else { return false }
+        return isUploading(path, in: profile) || retryUploads[profile.id]?.contains(path) == true
+    }
+
     func browse(_ folder: URL, in profile: Configuration.Remote, force: Bool = false) {
         guard gate == .open, !mutatingProfiles.contains(profile.id), let relative = folder.relativePath(in: profile.root) else { return }
+        guard !awaitingFolderUpload(relative, in: profile) else { return }
         let path = files(for: profile).remoteSpelling(of: relative)
         let key = Directory(profile: profile.id, path: path)
         if !force {
@@ -670,6 +694,7 @@ final class SyncCoordinator: ObservableObject {
 
     func listingStatus(for folder: URL, profile: Configuration.Remote) -> (label: String, detail: String?)? {
         guard let path = folder.relativePath(in: profile.root) else { return nil }
+        if awaitingFolderUpload(path, in: profile) { return (tr("フォルダの送信待ち", "Folder queued for upload"), nil) }
         if gate != .open { return (gate.message, nil) }
         let key = Directory(profile: profile.id, path: path)
         if listings[key] != nil {
@@ -764,6 +789,8 @@ final class SyncCoordinator: ObservableObject {
             }
         }
     }
+
+    func supportsRangeReads(for file: URL) -> Bool { profile(for: file)?.type != .rsync }
 
     func videoSource(for file: URL) async throws -> RemoteVideoSource {
         guard gate == .open else { throw DimhopError(gate.message) }
@@ -1135,7 +1162,7 @@ final class SyncCoordinator: ObservableObject {
         }
         let retry = entry.copiedTo != nil
         guard retry || (!fm.fileExists(atPath: target.path) && !remotePath(target)) else { throw CocoaError(.fileWriteFileExists) }
-        if !retry, let destination = profile(for: target), destination.id != entry.remote {
+        if entry.trashURL == nil, !retry, let destination = profile(for: target), destination.id != entry.remote {
             guard gate == .open, !paused.contains(destination.id), let path = target.relativePath(in: destination.root) else {
                 throw ProviderBridge.Failure.unavailable
             }
@@ -1211,12 +1238,17 @@ final class SyncCoordinator: ObservableObject {
         for completion in completions { await completion.value }
     }
 
+    func cachedThumbnail(for item: BrowserItem) -> NSImage? {
+        let identity = profile(for: item.url).flatMap { thumbnailIdentities[$0.id] } ?? ""
+        return thumbnails.object(forKey: MediaThumbnail.cacheName(for: item, identity: identity) as NSString)
+    }
+
     func thumbnail(for item: BrowserItem) async -> NSImage? {
         guard !item.directory, let kind = MediaSelection.Kind(item.url), kind != .pdf else { return nil }
         let remote = profile(for: item.url)
         if item.iCloudOnly || (remote == nil && ICloudTransfers.isDataless(item.url)) { return nil }
         if item.remoteOnly, gate != .open { return nil }
-        let key = MediaThumbnail.cacheName(for: item, identity: remote?.identity(icloud: config.iCloud) ?? "")
+        let key = MediaThumbnail.cacheName(for: item, identity: remote.flatMap { thumbnailIdentities[$0.id] } ?? "")
         if let cached = thumbnails.object(forKey: key as NSString) { return cached }
         let dir = remote.map { stateDirectory.appending(path: "Thumbnails/" + $0.id) } ??
             URL.cachesDirectory.appending(path: "dimhop/Thumbnails")
@@ -1397,10 +1429,18 @@ final class SyncCoordinator: ObservableObject {
         backgroundReads[profile.id].map { $0 == path || $0.hasPrefix(path + "/") } == true
     }
 
-    func isUploading(_ path: String, in profile: Configuration.Remote) -> Bool {
-        let selections = (manualUploads[profile.id]?.paths ?? []).union(activeUploadSelections[profile.id] ?? [])
-        return uploadPaths[profile.id].map { $0 == path || $0.hasPrefix(path + "/") } == true ||
-            selections.contains { $0.isEmpty || path == $0 || path.hasPrefix($0 + "/") || $0.hasPrefix(path + "/") }
+    func isUploading(_ path: String, in profile: Configuration.Remote, directory: Bool = true) -> Bool {
+        let queued = manualUploads[profile.id]?.paths ?? []
+        let active = activeUploadSelections[profile.id] ?? []
+        if let current = uploadPaths[profile.id], current == path || (directory && current.hasPrefix(path + "/")) { return true }
+        var ancestor = path
+        while true {
+            if queued.contains(ancestor) || active.contains(ancestor) { return true }
+            guard let slash = ancestor.lastIndex(of: "/") else { break }
+            ancestor = String(ancestor[..<slash])
+        }
+        if queued.contains("") || active.contains("") { return true }
+        return directory && (queued.contains { $0.hasPrefix(path + "/") } || active.contains { $0.hasPrefix(path + "/") })
     }
 
 }
