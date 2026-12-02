@@ -255,6 +255,181 @@ private func waitForSyncState(_ description: String, _ condition: () -> Bool) as
     }
 }
 
+@Test(arguments: [Configuration.Remote.Kind.icloud, .smb, .sftp])
+func selectedUploadsFindEveryNestedFileAmongUnselectedSiblings(_ kind: Configuration.Remote.Kind) async throws {
+    let backing = ProcessInfo.processInfo.environment["DIMHOP_TEST_\(kind.rawValue.uppercased())_ROOT"]
+    guard kind == .icloud || backing != nil else { return }
+    let fixture = try Fixture(network: kind == .icloud ? nil : kind)
+    defer { fixture.cleanUp() }
+    let fm = FileManager.default
+    let destination = backing.map(URL.local) ?? fixture.remote
+    let collection = "Photos-\(UUID())"
+    defer { try? fm.removeItem(at: destination.appending(path: collection)) }
+    var selected = Set<String>()
+    for index in 0..<12 {
+        let album = collection + "/\(index)-album"
+        let file = album + "/Originals/写真 #1.png"
+        try fm.createDirectory(at: fixture.local.appending(path: album + "/Originals"), withIntermediateDirectories: true)
+        try Data([UInt8(index)]).write(to: fixture.local.appending(path: file))
+        try Data().write(to: fixture.local.appending(path: collection + "/\(index)-notes.txt"))
+        try Data().write(to: fixture.local.appending(path: album + "/.DS_Store"))
+        selected.insert(file)
+    }
+    var requested = selected
+    if try fixture.local.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames == false,
+       let path = requested.sorted().first {
+        requested.remove(path)
+        requested.insert(path.uppercased())
+        requested.insert(collection + "/0-album/.DS_STORE")
+    }
+    let result = try await fixture.engine.run(inventory: [:], uploadSelection: requested)
+    #expect(result.errors.isEmpty)
+    let uploaded = Set(result.remote.compactMap { $0.value.isDirectory == true ? nil : $0.key })
+    #expect(uploaded == selected)
+    for path in uploaded {
+        #expect(try Data(contentsOf: destination.appending(path: path)) == Data(contentsOf: fixture.local.appending(path: path)))
+        #expect(try fixture.engine.isUploaded(path))
+    }
+}
+
+@Test func queuedUploadRechecksRenamesAndLinksWithoutCreatingStaleParents() async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanUp() }
+    let fm = FileManager.default
+    let old = "Old/Before.txt", new = "After.txt", link = "Outside"
+    try fm.createDirectory(at: fixture.local.appending(path: "Old"), withIntermediateDirectories: false)
+    let bytes = Data("queued bytes".utf8)
+    try bytes.write(to: fixture.local.appending(path: old))
+    try fm.moveItem(at: fixture.local.appending(path: old), to: fixture.local.appending(path: new))
+    try fm.createSymbolicLink(at: fixture.local.appending(path: link), withDestinationURL: fixture.root)
+    let stale: Set<String> = [old, link, link + "/cloud"]
+    let mixed = try await fixture.engine.run(inventory: [:], uploadSelection: stale.union([new]))
+    #expect(mixed.errors.isEmpty)
+    #expect(try Data(contentsOf: fixture.remote.appending(path: new)) == bytes)
+    #expect(Set(try fm.contentsOfDirectory(atPath: fixture.remote.path)) == [new])
+    let logURL = RemoteLog(stateDirectory: fixture.engine.stateDirectory, profileID: fixture.engine.profile.id).file
+    let before = try String(contentsOf: logURL, encoding: .utf8)
+    let nothingLeft = try await fixture.engine.run(inventory: mixed.remote, uploadSelection: stale)
+    #expect(nothingLeft.errors.isEmpty)
+    #expect(nothingLeft.remote == mixed.remote)
+    let skipped = try String(contentsOf: logURL, encoding: .utf8).dropFirst(before.count)
+    #expect(skipped.contains("skipped · \(old) · source no longer exists"))
+    #expect(skipped.contains("skipped · \(link) · symbolic link"))
+    #expect(!skipped.contains("rcd["))
+}
+
+@Test func folderUploadsAndVerificationIncludeSubtreesBesideIgnoredFiles() async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanUp() }
+    let fm = FileManager.default
+    let folder = fixture.local.appending(path: "Folder")
+    try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+    for index in 0..<8 {
+        try Data().write(to: folder.appending(path: ".dimhop-partial-\(index)"))
+        let child = folder.appending(path: "album-\(index)")
+        try fm.createDirectory(at: child, withIntermediateDirectories: false)
+        try Data([UInt8(index)]).write(to: child.appending(path: "Photo.jpg"))
+    }
+    let first = try await fixture.engine.run(inventory: [:], uploadSelection: ["Folder", "Folder/album-0", "Folder/album-0/Photo.jpg"])
+    #expect(first.errors.isEmpty)
+    for index in 0..<8 {
+        let path = "Folder/album-\(index)/Photo.jpg"
+        #expect(try Data(contentsOf: fixture.remote.appending(path: path)) == Data([UInt8(index)]))
+    }
+    #expect(!first.remote.keys.contains { $0.contains(".dimhop-partial-") })
+    #expect(try fixture.engine.isUploaded("Folder"))
+    let added = "Folder/album-5/Later.txt"
+    try Data([9]).write(to: fixture.local.appending(path: added))
+    #expect(try !fixture.engine.isUploaded("Folder"))
+    let full = try await fixture.engine.run(inventory: first.remote)
+    #expect(full.errors.isEmpty)
+    #expect(try Data(contentsOf: fixture.remote.appending(path: added)) == Data([9]))
+    #expect(try fixture.engine.isUploaded("Folder"))
+}
+
+@Test func retryOnlyUploadsTheFailedSelectionAndLeavesOtherSiblingsAlone() async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanUp() }
+    let fm = FileManager.default
+    let release = fixture.root.appending(path: "resume")
+    var engine = fixture.engine
+    engine.session = fixtureSession { method, params, next in
+        if method == "operations/mkdir", params["remote"] as? String == "Album", !FileManager.default.fileExists(atPath: release.path) {
+            throw DimhopError("fixture failure")
+        }
+        return try await next()
+    }
+    try fm.createDirectory(at: fixture.local.appending(path: "Album"), withIntermediateDirectories: false)
+    try fm.createSymbolicLink(at: fixture.local.appending(path: "Link"), withDestinationURL: fixture.root)
+    for path in ["OK.txt", "Album/Retry.txt", "Album/Unselected.txt"] {
+        try Data([7]).write(to: fixture.local.appending(path: path))
+    }
+    let first = try await engine.run(inventory: [:], uploadSelection: ["OK.txt", "Link", "Album/Retry.txt"])
+    #expect(first.errors == ["Album · fixture failure"])
+    #expect(first.retryUploads == ["Album/Retry.txt"])
+    #expect(try Data(contentsOf: fixture.remote.appending(path: "OK.txt")) == Data([7]))
+    try Data().write(to: release)
+    let retry = try await engine.run(inventory: first.remote, uploadSelection: first.retryUploads)
+    #expect(retry.errors.isEmpty && retry.retryUploads.isEmpty)
+    #expect(try Data(contentsOf: fixture.remote.appending(path: "Album/Retry.txt")) == Data([7]))
+    #expect(!fm.fileExists(atPath: fixture.remote.appending(path: "Album/Unselected.txt").path))
+    #expect(!fm.fileExists(atPath: fixture.remote.appending(path: "Link").path))
+}
+
+@Test(arguments: ["connect: no route to host", "i/o timeout"])
+func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanUp() }
+    let reachable = fixture.root.appending(path: "reconnected")
+    let files = ["A.txt", "B.txt", "C.txt"]
+    var engine = fixture.engine
+    engine.session = fixtureSession { method, params, next in
+        if method == "operations/stat", let path = params["remote"] as? String, path != "A.txt",
+           !FileManager.default.fileExists(atPath: reachable.path) {
+            throw DimhopError(reason)
+        }
+        return try await next()
+    }
+    for name in files { try Data(name.utf8).write(to: fixture.local.appending(path: name)) }
+    let first = try await engine.run(inventory: [:], uploadSelection: Set(files))
+    #expect(first.errors == ["B.txt · " + reason])
+    #expect(first.retryUploads == ["B.txt", "C.txt"])
+    #expect(Set(try FileManager.default.contentsOfDirectory(atPath: fixture.remote.path)) == ["A.txt"])
+
+    try Data().write(to: reachable)
+    let retry = try await engine.run(inventory: first.remote, uploadSelection: first.retryUploads)
+    #expect(retry.errors.isEmpty && retry.retryUploads.isEmpty)
+    for name in files { #expect(try Data(contentsOf: fixture.remote.appending(path: name)) == Data(name.utf8)) }
+}
+
+@Test @MainActor func skippedUploadDoesNotRepeatOnTheNextSync() async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanUp() }
+    let profile = fixture.engine.profile
+    let sync = SyncCoordinator(stateDirectory: fixture.engine.stateDirectory)
+    defer { sync.stopSync(profile.id) }
+    sync.configure(Configuration(general: .init(icloud_path: fixture.remote.path), remote: [profile]))
+    try await waitForSyncState("initial sync") { if case .ready = sync.phases[profile.id] { true } else { false } }
+    let link = fixture.local.appending(path: "Link")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: fixture.root)
+    sync.prioritizeUploads([link], force: true)
+    let log = sync.logsDirectory.appending(path: profile.id + ".log")
+    let skipped = "skipped · Link · symbolic link"
+    try await waitForSyncState("stale upload finished") {
+        (try? String(contentsOf: log, encoding: .utf8))?.contains(skipped) == true && !sync.isUploading("Link", in: profile)
+    }
+    let previous = sync.phases[profile.id]
+    sync.requestSync()
+    try await waitForSyncState("next scheduled sync finished") {
+        if case .ready = sync.phases[profile.id] { return previous != sync.phases[profile.id] }
+        return false
+    }
+    let messages = try String(contentsOf: log, encoding: .utf8)
+    #expect(messages.components(separatedBy: skipped).count == 2)
+    #expect(!messages.contains("ERROR · upload"))
+    #expect(!FileManager.default.fileExists(atPath: fixture.remote.appending(path: "Link").path))
+}
+
 @Test @MainActor func photoBatchKeepsThumbnailsAndDoesNotInvalidateTheListingPerFile() async throws {
     let fixture = try Fixture()
     defer { fixture.cleanUp() }
@@ -1079,8 +1254,9 @@ private func waitForSyncState(_ description: String, _ condition: () -> Bool) as
     defer { fixture.cleanUp() }
     let marker = fixture.root.appending(path: "scanning")
     let inserted = fixture.local.appending(path: "Dropped.txt")
+    let oldName = fixture.local.appending(path: "Renamed-away.txt")
     let src = fixture.root.appending(path: "source.txt")
-    try Data("event".utf8).write(to: src)
+    try Data("event".utf8).write(to: oldName)
     let profile = fixture.engine.profile
     let sync = SyncCoordinator(stateDirectory: fixture.engine.stateDirectory) {
         fixtureSession { method, params, next in
@@ -1095,6 +1271,7 @@ private func waitForSyncState(_ description: String, _ condition: () -> Bool) as
     defer { sync.stopSync(profile.id) }
     sync.configure(Configuration(general: .init(icloud_path: fixture.remote.path), remote: [profile]))
     try await waitForSyncState("background inventory started") { FileManager.default.fileExists(atPath: marker.path) }
+    _ = try await Subprocess.run(URL(fileURLWithPath: "/bin/mv"), [oldName.path, src.path]).checked("fixture rename")
     _ = try await Subprocess.run(URL(fileURLWithPath: "/bin/cp"), [src.path, inserted.path]).checked("fixture copy")
     try await waitForSyncState("file event schedules scoped upload with badge and progress") {
         sync.isUploading(inserted.lastPathComponent, in: profile) && sync.transfers.values.contains { !$0.finished }
@@ -1102,6 +1279,8 @@ private func waitForSyncState(_ description: String, _ condition: () -> Bool) as
     try await waitForSyncState("server received external drop") {
         (try? Data(contentsOf: fixture.remote.appending(path: inserted.lastPathComponent))) == Data("event".utf8)
     }
+    let log = try String(contentsOf: sync.logsDirectory.appending(path: profile.id + ".log"), encoding: .utf8)
+    #expect(!log.contains("skipped · Renamed-away.txt"))
 }
 
 @Test @MainActor func remoteOnlySiblingSurvivesRelaunchExpiryAndFailedRefresh() async throws {

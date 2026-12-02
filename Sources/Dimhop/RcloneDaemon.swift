@@ -194,10 +194,12 @@ final class RcloneDaemon: RcloneServing, @unchecked Sendable {
         if let nfsMount, !NFSShare.isMounted(nfsMount) { stop(); throw DimhopError("NFS mount disconnected") }
     }
 
-    static func connectionTimedOut(_ error: Error) -> Bool {
+    static func connectionInterrupted(_ error: Error) -> Bool {
+        if let code = (error as? URLError)?.code,
+           [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost].contains(code) { return true }
         let message = error.localizedDescription.lowercased()
-        return (error as? URLError)?.code == .timedOut || message.contains("timeout") || message.contains("timed out")
-            || message.contains("タイムアウト") || message.contains("connection reset by peer")
+        return ["timeout", "timed out", "タイムアウト", "connection reset by peer", "no route to host", "network is unreachable"]
+            .contains(where: message.contains)
     }
 
     func job(_ method: String, _ parameters: [String: Any], timeout: TimeInterval?) async throws -> [String: Any] {
@@ -235,9 +237,8 @@ final class RcloneDaemon: RcloneServing, @unchecked Sendable {
             _ = await Task { try? await post("job/stop", ["jobid": id]) }.value
             trace.write(Task.isCancelled ? "INFO" : "ERROR", operation: label, messages: [Task.isCancelled ? "cancelled" : error.localizedDescription])
             if Task.isCancelled { throw CancellationError() }
-            // A pooled SMB connection can keep returning the same timeout on every retry.
-            // Evict this daemon's cached filesystems so the next request establishes a fresh session.
-            if Self.connectionTimedOut(error) { _ = try? await post("fscache/clear", [:]) }
+            // After a network interruption, reconnect instead of reusing the failed SMB session.
+            if Self.connectionInterrupted(error) { _ = try? await post("fscache/clear", [:]) }
             throw error
         }
     }

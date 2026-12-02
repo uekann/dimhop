@@ -9,6 +9,11 @@ struct FileStamp: Codable, Equatable, Sendable {
     var isDirectory: Bool? = nil
     static let folder = FileStamp(size: 0, date: .distantPast, isDirectory: true)
 
+    fileprivate static func regular(_ metadata: stat) -> Self {
+        let time = Double(metadata.st_mtimespec.tv_sec) + Double(metadata.st_mtimespec.tv_nsec) / 1_000_000_000
+        return Self(size: metadata.st_size, date: Date(timeIntervalSince1970: time))
+    }
+
     func matchesCopy(of other: Self) -> Bool {
         size == other.size && abs(date.timeIntervalSince(other.date)) <= 1
     }
@@ -59,6 +64,7 @@ struct SyncOutcome: Sendable {
     var remote: [String: FileStamp]
     var conflicts = 0
     var errors: [String] = []
+    var retryUploads: Set<String> = []
 }
 
 struct RemoteRelocation: Sendable {
@@ -134,18 +140,22 @@ struct SyncEngine: Sendable {
         }
     }
 
-    private func stamp(_ url: URL) throws -> FileStamp? {
+    private func localMetadata(_ url: URL) throws -> stat? {
         var metadata = stat()
         guard lstat(url.path, &metadata) == 0 else {
             let code = POSIXErrorCode(rawValue: errno) ?? .EIO
-            if code == .ENOENT { return nil }
+            if code == .ENOENT || code == .ENOTDIR { return nil }
             throw POSIXError(code)
         }
+        return metadata
+    }
+
+    private func stamp(_ url: URL) throws -> FileStamp? {
+        guard let metadata = try localMetadata(url) else { return nil }
         guard metadata.st_mode & S_IFMT == S_IFREG else {
             throw DimhopError(tr("通常ファイルが必要です", "Expected a regular file") + " · " + url.path)
         }
-        let time = Double(metadata.st_mtimespec.tv_sec) + Double(metadata.st_mtimespec.tv_nsec) / 1_000_000_000
-        return FileStamp(size: metadata.st_size, date: Date(timeIntervalSince1970: time))
+        return .regular(metadata)
     }
 
     private struct PathSelection {
@@ -174,24 +184,31 @@ struct SyncEngine: Sendable {
         }
     }
 
-    private func localFiles(at root: URL, scope: PathSelection? = nil) throws -> [String: FileStamp] {
+    private static func isMissingLocalItem(_ error: Error) -> Bool {
+        if let error = error as? CocoaError { return [.fileNoSuchFile, .fileReadNoSuchFile].contains(error.code) }
+        if let error = error as? POSIXError { return [.ENOENT, .ENOTDIR].contains(error.code) }
+        return false
+    }
+
+    private func localFiles(at root: URL, under directory: URL? = nil) throws -> [String: FileStamp] {
         var failure: Error?
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
-        guard let sequence = fm.enumerator(at: root, includingPropertiesForKeys: Array(keys), errorHandler: { _, error in
+        let directory = directory ?? root
+        guard let sequence = fm.enumerator(at: directory, includingPropertiesForKeys: Array(keys), errorHandler: { url, error in
+            if url != directory && Self.isMissingLocalItem(error) { return true }
             failure = error
             return false
-        }) else { throw DimhopError("Could not read \(root.path)") }
+        }) else { throw DimhopError("Could not read \(directory.path)") }
         var result: [String: FileStamp] = [:]
         for case let file as URL in sequence {
             try Task.checkCancellation()
             guard let path = file.relativePath(in: root) else { continue }
-            if Self.ignored(path) || scope?.includes(path) == false {
-                sequence.skipDescendants()
-                continue
-            }
-            let values = try file.resourceValues(forKeys: keys)
-            if values.isSymbolicLink == true {
-                sequence.skipDescendants()
+            let values: URLResourceValues
+            do { values = try file.resourceValues(forKeys: keys) }
+            catch where Self.isMissingLocalItem(error) { continue }
+            if Self.ignored(path) || values.isSymbolicLink == true {
+                // On macOS, pruning a regular file can skip the next directory's children.
+                if values.isDirectory == true { sequence.skipDescendants() }
                 continue
             }
             let metadata = values.isDirectory == true ? FileStamp.folder : (values.isRegularFile == true ? try stamp(file) : nil)
@@ -202,6 +219,78 @@ struct SyncEngine: Sendable {
         }
         if let failure { throw failure }
         return result
+    }
+
+    private enum UploadSource {
+        case item(String, FileStamp)
+        case skipped(String)
+    }
+
+    private func uploadSource(_ path: String, in root: URL, folders: inout [String: String]) throws -> UploadSource {
+        guard Self.validRelative(path) else { throw DimhopError("Invalid upload path · " + path) }
+        if Self.ignored(path) { return .skipped("excluded item") }
+        let components = path.split(separator: "/")
+        var parent = ""
+        for (index, component) in components.enumerated() {
+            let prefix = parent.isEmpty ? "" : parent + "/"
+            let requested = prefix + component
+            if let folder = folders[requested] { parent = folder; continue }
+            let url = root.appending(path: requested, directoryHint: .notDirectory)
+            guard let metadata = try localMetadata(url) else { return .skipped("source no longer exists") }
+            let type = metadata.st_mode & S_IFMT
+            if type == S_IFLNK { return .skipped("symbolic link") }
+            // A case-insensitive Mac may resolve a spelling different from the queued event.
+            let storedName: String
+            do { storedName = try url.resourceValues(forKeys: [.nameKey]).name ?? String(component) }
+            catch where Self.isMissingLocalItem(error) { return .skipped("source no longer exists") }
+            if Self.ignored(storedName) { return .skipped("excluded item") }
+            let stored = prefix + storedName
+            if type == S_IFDIR {
+                folders[requested] = stored
+                parent = stored
+                continue
+            }
+            guard index == components.count - 1 else { return .skipped("parent is no longer a folder") }
+            guard type == S_IFREG else { return .skipped("unsupported file type") }
+            return .item(stored, .regular(metadata))
+        }
+        return .item(parent, .folder)
+    }
+
+    private func localUploads(_ requested: Set<String>, at root: URL, logSkipped: Bool) throws
+        -> (files: [String: FileStamp], selected: Set<String>) {
+        if requested.contains("") { return (try localFiles(at: root), [""]) }
+        var targets: [String: FileStamp] = [:]
+        var folders: [String: String] = [:]
+        var skipped: [String] = []
+        for path in requested.sorted() {
+            try Task.checkCancellation()
+            let source: UploadSource
+            do { source = try uploadSource(path, in: root, folders: &folders) }
+            catch { throw DimhopError("\(path) · \(error.localizedDescription)") }
+            switch source {
+            case let .item(name, metadata): targets[name] = metadata
+            case let .skipped(reason): skipped.append("skipped · \(path) · \(reason)")
+            }
+        }
+        if logSkipped && !skipped.isEmpty {
+            RemoteLog(stateDirectory: stateDirectory, profileID: profile.id).write("INFO", operation: "upload", messages: skipped)
+        }
+        var files = targets
+        target: for (path, metadata) in targets {
+            var ancestor = path[...]
+            while let slash = ancestor.lastIndex(of: "/") {
+                ancestor = ancestor[..<slash]
+                // A selected parent will enumerate this entire subtree once.
+                if targets[String(ancestor)] != nil { continue target }
+                files[String(ancestor)] = .folder
+            }
+            if metadata.isDirectory == true {
+                let children = try localFiles(at: root, under: safeFile(in: root, path: path))
+                files.merge(children) { _, latest in latest }
+            }
+        }
+        return (files, Set(targets.keys))
     }
 
     private struct Endpoint: Sendable {
@@ -762,6 +851,10 @@ struct SyncEngine: Sendable {
         let root = profile.root.canonicalDirectory
         var journal = try SyncJournal.read(at: journalFile, identity: identity)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let batch = try uploadSelection.map { try localUploads($0, at: root, logSkipped: true) }
+        if let batch, batch.files.isEmpty {
+            return SyncOutcome(remote: inventory ?? [:], conflicts: journal.entries.values.filter(\.conflict).count)
+        }
         let endpoint = try await endpoint()
         let manualUpload = uploadSelection != nil
         let remote: [String: FileStamp]
@@ -769,11 +862,8 @@ struct SyncEngine: Sendable {
         else if manualUpload { remote = [:] }
         else { remote = try await remoteFiles(endpoint); await didList(remote) }
         var outcome = SyncOutcome(remote: remote)
-        let scope = uploadSelection.map(PathSelection.init)
-        let local = try localFiles(at: root, scope: scope)
-        if let uploadSelection, !uploadSelection.contains(""), !uploadSelection.contains(where: { local[$0] != nil }) {
-            throw DimhopError(tr("アップロードするローカル項目が見つかりません。", "The selected items are no longer available locally."))
-        }
+        let scope = batch.map { PathSelection($0.selected) }
+        let local = try batch?.files ?? localFiles(at: root)
         let paths = manualUpload ? Set(local.keys) : Set(local.keys).union(outcome.remote.keys)
         try checkNameCollisions(paths.union(scope.map { remote.keys.filter($0.includes) } ?? []), root: root)
         let previousCount = journal.entries.count
@@ -800,11 +890,13 @@ struct SyncEngine: Sendable {
         var progress = FileTransferProgress(id: UUID(), title: tr("\(profile.title) を同期中", "Syncing \(profile.title)"),
                                             total: transfers.count, priority: 2)
 
+        var failedPaths = Set<String>()
         var failedFolders = Set<String>()
         let ordered = paths.sorted()
         let priority = PathSelection(priorityPaths)
         let prioritized = priorityPaths.isEmpty ? [] : Set(ordered.filter(priority.includes))
-        for name in ordered.filter(prioritized.contains) + ordered.filter({ !prioritized.contains($0) }) {
+        let work = ordered.filter(prioritized.contains) + ordered.filter { !prioritized.contains($0) }
+        for (index, name) in work.enumerated() {
             var path = outcome.remote.remoteSpelling(of: name)
             try Task.checkCancellation()
             if failedFolders.contains(where: { path.hasPrefix($0 + "/") }) { continue }
@@ -835,6 +927,7 @@ struct SyncEngine: Sendable {
                     if lhs != nil, rhs == nil, manualUpload || old?.local != lhs {
                         try await beforeUpload(path)
                         do {
+                            guard let metadata = try localMetadata(file), metadata.st_mode & S_IFMT == S_IFDIR else { throw changed(path) }
                             _ = try await endpoint.client.job("operations/mkdir", ["fs": endpoint.prefix, "remote": path], timeout: 18)
                             outcome.remote[path] = .folder
                             await didUpload(path, .folder)
@@ -898,10 +991,19 @@ struct SyncEngine: Sendable {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                if RcloneDaemon.connectionTimedOut(error) { throw error }
-                if lhs?.isDirectory == true { failedFolders.insert(path) }
                 outcome.errors.append("\(path) · \(error.localizedDescription)")
+                if RcloneDaemon.connectionInterrupted(error) {
+                    guard manualUpload else { throw error }
+                    failedPaths.formUnion(work[index...])
+                    break
+                }
+                failedPaths.insert(path)
+                if lhs?.isDirectory == true { failedFolders.insert(path) }
             }
+        }
+        if let batch, !failedPaths.isEmpty {
+            let failures = PathSelection(failedPaths)
+            outcome.retryUploads = batch.selected.contains("") ? failedPaths : batch.selected.filter(failures.includes)
         }
         if !transfers.isEmpty { await didTransfer(progress) }
         if inventoryChanged { try journal.save(at: journalFile) }
@@ -929,10 +1031,10 @@ struct SyncEngine: Sendable {
     }
 
     func isUploaded(_ path: String) throws -> Bool {
-        let local = try localFiles(at: profile.root, scope: PathSelection([path]))
-        guard local[path] != nil else { return false }
+        let batch = try localUploads([path], at: profile.root.canonicalDirectory, logSkipped: false)
+        guard let name = batch.selected.first, batch.files[name] != nil else { return false }
         let journal = try SyncJournal.read(at: journalFile, identity: profile.identity(icloud: iCloud))
-        return local.filter { $0.key == path || $0.key.hasPrefix(path + "/") }.allSatisfy { key, stamp in
+        return batch.files.filter { $0.key == name || $0.key.hasPrefix(name + "/") }.allSatisfy { key, stamp in
             guard let record = journal.entries[key] else { return false }
             return !record.conflict && record.local == stamp && record.remote != nil
         }

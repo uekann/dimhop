@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import CoreServices
+import Darwin
 import Foundation
 import Network
 import ProviderBridge
@@ -331,8 +332,12 @@ final class SyncCoordinator: ObservableObject {
             let events = Unmanaged<NSArray>.fromOpaque(eventPaths).takeUnretainedValue() as? [String] ?? []
             let changes = UInt32(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRenamed |
                                  kFSEventStreamEventFlagItemModified | kFSEventStreamEventFlagMustScanSubDirs)
-            let paths = events.prefix(count).enumerated().compactMap { index, path in
-                flags[index] & changes != 0 && !SyncEngine.ignored(path) ? path : nil
+            let paths = events.prefix(count).enumerated().compactMap { index, path -> String? in
+                guard flags[index] & changes != 0, !SyncEngine.ignored(path) else { return nil }
+                // Renames also report the old name. A vanished entry needn't interrupt an active scan.
+                var metadata = stat()
+                if lstat(path, &metadata) != 0 && (errno == ENOENT || errno == ENOTDIR) { return nil }
+                return path
             }
             guard !paths.isEmpty else { return }
             let owner = Unmanaged<SyncCoordinator>.fromOpaque(context).takeUnretainedValue()
@@ -355,8 +360,7 @@ final class SyncCoordinator: ObservableObject {
             guard let profile = profile(for: file) ?? config.remotes.first(where: {
                 $0.active && file.relativePath(in: $0.root.canonicalDirectory) != nil
             }), let path = file.relativePath(in: profile.root) ?? file.relativePath(in: profile.root.canonicalDirectory),
-                  (force || !paused.contains(profile.id)), !SyncEngine.ignored(path),
-                  FileManager.default.fileExists(atPath: file.path) else { continue }
+                  (force || !paused.contains(profile.id)), !SyncEngine.ignored(path) else { continue }
             changes[profile.id, default: []].insert(path)
         }
         for (id, paths) in changes {
@@ -465,9 +469,6 @@ final class SyncCoordinator: ObservableObject {
                 workers[id] = nil
                 activeUploadSelections[id] = nil
                 manualWorkers[id] = nil
-                if let upload, self.config == current, !paused.contains(id), case .failed = phases[id] {
-                    retryUploads[id, default: []].formUnion(upload.paths)
-                }
                 if upload != nil { uploadActivity.send() }
                 startSyncWorkers()
             }
@@ -509,7 +510,10 @@ final class SyncCoordinator: ObservableObject {
             try Task.checkCancellation()
             guard self.config == config, gate == .open else { return }
             conflicts[id] = outcome.conflicts
-            phases[id] = outcome.errors.first.map(Phase.failed) ?? .ready(Date())
+            if !paused.contains(id), !outcome.retryUploads.isEmpty {
+                retryUploads[id, default: []].formUnion(outcome.retryUploads)
+            }
+            phases[id] = outcome.errors.first.map(Phase.failed) ?? (retryUploads[id]?.isEmpty == false ? .queued : .ready(Date()))
             log(id, manual == nil ? "sync" : "upload", outcome.errors)
             revision += 1
         } catch {
@@ -519,6 +523,8 @@ final class SyncCoordinator: ObservableObject {
             } else if self.config == config, gate == .open {
                 phases[id] = .failed(error.localizedDescription)
                 log(id, manual == nil ? "sync" : "upload", [error.localizedDescription])
+                // Setup or a local read can fail before the engine can identify individual items.
+                if let manual, !paused.contains(id) { retryUploads[id, default: []].formUnion(manual.paths) }
             }
             revision += 1
         }
