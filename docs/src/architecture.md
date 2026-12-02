@@ -42,3 +42,5 @@ Swift のクラス・構造体・列挙型・アクターから、構成と処�
 `ProviderHost` が有効な ID ごとに `NSFileProviderDomain` を登録し、そのドメイン限定の `NSFileProviderService` に接続します。拡張と本体が互いの署名を検証した後、拡張から同じ接続を通じてルートの属性を問い合わせます。応答を確認すると、そのドメインの再列挙を通知します。資格情報と `RcloneSession` は本体が保持します。[Mermaid ソース](architecture/provider-sequence.mmd)
 
 `ProviderCatalog` はパスと Finder の識別子を対応づけ、同じ接続先での名前変更を追跡します。macOS が背景で取得する working set には、ルート直下と列挙済みのフォルダの項目を返します。まだ一覧を確認できないフォルダの項目は保持します。接続先が変わると新しい一覧に識別子を割り当て、旧識別子の取り消しを `ProviderEnumerator` が変更として通知します。macOS がその通知のアンカーを次の要求で返すまで、取り消し情報を保存します。[Apple の File Provider 同期仕様](https://developer.apple.com/documentation/fileprovider/synchronizing-the-file-provider-extension)
+
+ファイル本体の取得は接続 ID とパスごとに `DownloadRequests` が共有します。Finder から要求された版と一致するかを `SyncEngine` が受領記録または同期記録で照合します。dimhop から先に取得すると、`ProviderHost` は macOS にその項目のダウンロードを要求し、拡張へローカルの内容を渡します。接続時には macOS の materialized set を取得し、版が一致する保存済みファイルを照合します。ファイルを照合するスレッドでは、プレースホルダの読み出しによるダウンロードを無効にしています。[Apple のダウンロード要求 API](https://developer.apple.com/documentation/fileprovider/nsfileprovidermanager/requestdownloadforitem(withidentifier:requestedrange:))

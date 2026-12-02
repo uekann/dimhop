@@ -614,7 +614,7 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
         let window = try #require(browser.window)
         let toolbar = try #require(window.toolbar)
         let controller = try #require(window.contentViewController)
-        let split = try #require(controller.children.first as? NSSplitViewController)
+        let split = try #require(controller as? NSSplitViewController)
         window.setContentSize(.init(width: 900, height: 540))
         @MainActor func button(_ action: Action) throws -> (NSToolbarItem, NSButton) {
             let built = browser.toolbar(toolbar, itemForItemIdentifier: .init(action.rawValue), willBeInsertedIntoToolbar: true)

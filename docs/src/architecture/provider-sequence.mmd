@@ -1,7 +1,7 @@
 sequenceDiagram
     participant F as Finder / macOS
     participant X as FileProviderExtension
-    participant H as Backend (dimhop)
+    participant H as ProviderHost / Backend
     participant C as SyncCoordinator
     participant E as SyncEngine
     participant R as rclone rcd
@@ -18,11 +18,26 @@ sequenceDiagram
     F->>X: fetchContents(itemID, version)
     X->>H: XPC perform(fetch, output FD)
     H->>C: providerRequest
-    C->>E: providerFetch(path, version)
-    E->>R: operations/stat, operations/copyfile
-    R-->>E: 一時ファイル
+    C->>E: copyProviderCache(path, version)
+    alt 同じ版を保存済み
+        E-->>C: 一時ファイルにローカルの内容をコピー
+    else 作業用コピーがない
+        C->>C: materialize (dimhop と共有するダウンロード要求)
+        C->>E: fetch(path)
+        E->>R: operations/stat, operations/copyfile
+        R-->>E: リモートの内容と属性
+        E->>E: 作業用コピーを確定、取得記録を保存
+        C->>E: copyProviderCache(path, version)
+    else 未送信のローカル編集がある
+        C->>E: providerFetch(path, version)
+        E->>R: 要求された版を一時ファイルに取得
+    end
     H-->>X: FD に内容を書き込み、Reply
     X-->>F: 完成したファイルの URL
+    Note over F,C: dimhop 側で先に取得した場合
+    C->>H: 保存済みのファイルと版
+    H->>F: requestDownloadForItem
+    F->>X: fetchContents (保存済みの版を受け取る)
     F->>X: createItem / modifyItem
     X->>H: XPC perform(create / modify, input FD)
     H->>C: providerRequest

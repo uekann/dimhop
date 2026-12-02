@@ -62,6 +62,7 @@ struct SyncJournal: Codable, Sendable {
 
 struct SyncOutcome: Sendable {
     var remote: [String: FileStamp]
+    var residencyChanges: [String: Bool] = [:]
     var conflicts = 0
     var errors: [String] = []
     var retryUploads: Set<String> = []
@@ -670,16 +671,112 @@ struct SyncEngine: Sendable {
         return receiptsDirectory.appending(path: key + ".json")
     }
 
-    func fetch(_ path: String, now: Date = Date()) async throws -> URL {
+    private func verifiedVersion(of path: String, local: FileStamp, journal: () throws -> SyncJournal) throws -> FileStamp? {
+        let identity = profile.identity(icloud: iCloud)
+        if let data = try? Data(contentsOf: downloadReceipt(path)),
+           let receipt = try? JSONDecoder().decode(DownloadReceipt.self, from: data),
+           receipt.identity == identity, receipt.path == path, receipt.local == local { return receipt.remote }
+        let entry = try journal().entries[path]
+        return entry?.conflict == false && entry?.local == local ? entry?.remote : nil
+    }
+
+    enum CacheCopy { case copied, missing, unverified }
+
+    /// The system takes ownership of the returned contents. Give it an independent copy of the requested version.
+    func copyProviderCache(_ path: String, version: FileStamp, to destination: URL) throws -> CacheCopy {
         let file = try safeFile(in: profile.root.canonicalDirectory, path: path)
-        if try stamp(file) != nil { return file }
+        guard let local = try stamp(file) else { return .missing }
+        guard try verifiedVersion(of: path, local: local, journal: {
+            try SyncJournal.read(at: journalFile, identity: profile.identity(icloud: iCloud))
+        }) == version else { return .unverified }
+        try Task.checkCancellation()
+        try fm.copyItem(at: file, to: destination)
+        guard try stamp(file) == local, try stamp(destination) == local else {
+            try fm.removeItem(at: destination)
+            return .unverified
+        }
+        return .copied
+    }
+
+    func verifiedLocalFiles() throws -> [String: FileStamp] {
+        let journal = try SyncJournal.read(at: journalFile, identity: profile.identity(icloud: iCloud))
+        var result: [String: FileStamp] = [:]
+        for (path, local) in try localFiles(at: profile.root.canonicalDirectory) where local.isDirectory != true {
+            try Task.checkCancellation()
+            result[path] = try verifiedVersion(of: path, local: local) { journal }
+        }
+        return result
+    }
+
+    /// Run synchronously on this thread. Even if storage pressure evicts a file mid-read, never trigger a hydration here.
+    private func withProviderFile(_ path: String, in root: URL, flags: Int32,
+                                  _ body: (Int32, stat) throws -> Bool) rethrows -> Bool {
+        guard Self.validRelative(path), !Self.ignored(path) else { return false }
+        let policy = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES
+        let previous = getiopolicy_np(policy, IOPOL_SCOPE_THREAD)
+        guard previous >= 0, setiopolicy_np(policy, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0 else { return false }
+        defer { _ = setiopolicy_np(policy, IOPOL_SCOPE_THREAD, previous) }
+        let directory = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard directory >= 0 else { return false }
+        defer { close(directory) }
+        let fd = openat(directory, path, flags | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return false }
+        return try body(fd, info)
+    }
+
+    func providerPlaceholder(_ path: String, in root: URL) -> Bool {
+        withProviderFile(path, in: root, flags: O_EVTONLY) { _, info in info.st_flags & UInt32(SF_DATALESS) != 0 }
+    }
+
+    func adoptProviderFile(_ path: String, version: FileStamp, from root: URL) throws -> Bool {
+        let file = try safeFile(in: profile.root.canonicalDirectory, path: path)
+        guard try stamp(file) == nil else { return false }
+        return try withProviderFile(path, in: root, flags: O_RDONLY) { fd, info in
+            let before = FileStamp.regular(info)
+            guard info.st_flags & UInt32(SF_DATALESS) == 0, before.size == version.size,
+                  abs(before.date.timeIntervalSince(version.date)) < 0.001 else { return false }
+            let parent = file.deletingLastPathComponent()
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            let temporary = parent.appending(path: ".dimhop-partial-" + UUID().uuidString)
+            let output = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+            guard output >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { close(output); try? fm.removeItem(at: temporary) }
+            var after = stat()
+            guard fcopyfile(fd, output, nil, copyfile_flags_t(COPYFILE_DATA)) == 0,
+                  fstat(fd, &after) == 0, FileStamp.regular(after) == before else { return false }
+            try Task.checkCancellation()
+            try fm.setAttributes([.modificationDate: version.date], ofItemAtPath: temporary.path)
+            let local: FileStamp
+            do { local = try installDownloaded(temporary, at: file, expectedRemote: version, expectedLocal: nil) }
+            catch {
+                if try stamp(file) != nil { return false }
+                throw error
+            }
+            try recordDownload(path, local: local, remote: version, now: Date())
+            return true
+        }
+    }
+
+    func fetch(_ path: String, now: Date = Date()) async throws -> (url: URL, downloaded: FileStamp?) {
+        let file = try safeFile(in: profile.root.canonicalDirectory, path: path)
+        if try stamp(file) != nil { return (file, nil) }
         let endpoint = try await endpoint()
         guard let (remotePath, remote) = try await remoteFile(path, endpoint) else {
             throw DimhopError(tr("同期先にファイルがありません。", "The remote file is unavailable.") + " · " + path)
         }
-        let local = try await download(remotePath, to: file, from: endpoint, expectedRemote: remote, expectedLocal: nil)
+        let local: FileStamp
+        do { local = try await download(remotePath, to: file, from: endpoint, expectedRemote: remote, expectedLocal: nil) }
+        catch {
+            try Task.checkCancellation()
+            // A Finder reconciliation or a local edit can install the file while the transfer is in flight.
+            if try stamp(file) != nil { return (file, nil) }
+            throw error
+        }
         try recordDownload(remotePath, local: local, remote: remote, now: now)
-        return file
+        return (file, remote)
     }
 
     private func recordDownload(_ path: String, local: FileStamp, remote: FileStamp, now: Date) throws {
@@ -965,7 +1062,11 @@ struct SyncEngine: Sendable {
                     } else if !manualUpload, !protectedPaths.contains(where: { path == $0 || path.hasPrefix($0 + "/") }),
                               let days = profile.keep_days, let downloaded = old?.downloaded,
                               now.timeIntervalSince(downloaded) >= max(2, Double(days) * 86_400) {
-                        if try await !removeVerifiedLocalCopy(file, path: path, local: local, remote: remote, endpoint: endpoint) {
+                        if try await removeVerifiedLocalCopy(file, path: path, local: local, remote: remote, endpoint: endpoint) {
+                            journal.entries[path] = .init(remote: remote)
+                            inventoryChanged = true
+                            outcome.residencyChanges[path] = false
+                        } else {
                             journal.entries[path] = try await saveConflict(path, local: local, remote: remote, endpoint: endpoint)
                         }
                     }
@@ -987,6 +1088,7 @@ struct SyncEngine: Sendable {
                 if journal.entries[path]?.local != nil && (old?.local != journal.entries[path]?.local ||
                     old?.remote != journal.entries[path]?.remote || old?.conflict != journal.entries[path]?.conflict) {
                     try journal.save(at: journalFile)
+                    if journal.entries[path]?.conflict == false { outcome.residencyChanges[path] = true }
                 }
             } catch is CancellationError {
                 throw CancellationError()

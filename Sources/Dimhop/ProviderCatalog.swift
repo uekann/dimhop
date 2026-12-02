@@ -17,6 +17,14 @@ struct ProviderCatalog: Codable, Equatable {
         return pair.key
     }
 
+    func files(matching versions: [String: Data]) -> [String: FileStamp] {
+        guard !versions.isEmpty else { return [:] }
+        return records.compactMapValues { entry in
+            guard !entry.directory, versions[entry.id] == entry.contentVersion else { return nil }
+            return FileStamp(size: entry.size, date: entry.modified)
+        }
+    }
+
     func entry(_ id: String, title: String) throws -> Entry {
         if id == ProviderBridge.rootID {
             return Entry(id: id, parent: id, name: title, directory: true, size: 0, modified: .distantPast)

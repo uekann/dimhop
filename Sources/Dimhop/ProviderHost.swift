@@ -17,21 +17,52 @@ final class ProviderHost {
     private var profiles: [Configuration.Remote] = []
     private var started = false
     private var domainObserver: NSObjectProtocol?
+    private var disabledDomains: Set<String> = []
+    private var materializationObserver: NSObjectProtocol?
+    private var materialized: [String: [String: Data]] = [:]
+    private var scans: [String: Task<Void, Never>] = [:]
+    private var rescan: Set<String> = []
+    private struct Residency {
+        let version: FileStamp
+        let downloaded: Bool
+    }
+    private var pending: [String: [String: Residency]] = [:]
+    // A previously unvisited Finder folder may not yet contain placeholders for the working-set entries.
+    private var awaitingEnumeration: [String: [String: (id: String, version: FileStamp)]] = [:]
+    private var publications: [String: Task<Void, Never>] = [:]
 
     init(sync: SyncCoordinator) {
         self.sync = sync
+        sync.providerResidencyChanged = { [weak self] profile, path, version, downloaded in
+            self?.publish(profile, files: [path: version], downloaded: downloaded)
+        }
         domainObserver = NotificationCenter.default.addObserver(forName: .fileProviderDomainDidChange, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in await self?.updateAvailability() }
+        }
+        materializationObserver = NotificationCenter.default.addObserver(forName: .fileProviderMaterializedSetDidChange, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                for profile in self.profiles { self.scheduleScan(profile) }
+            }
         }
     }
 
     private func updateAvailability() async {
         guard !domains.isEmpty, let registered = try? await NSFileProviderManager.domains() else { return }
-        let disabled = tr("Finder の「場所」から開き「有効にする」を選んでください。", "Open this location in Finder and choose Enable.")
+        let enableMessage = tr("Finder の「場所」から開き「有効にする」を選んでください。", "Open this location in Finder and choose Enable.")
         for domain in registered where domains[domain.identifier.rawValue] != nil {
             let id = domain.identifier.rawValue
-            if !domain.userEnabled { sync.providerIssues[id] = disabled }
-            else if sync.providerIssues[id] == disabled { sync.providerIssues[id] = nil }
+            if !domain.userEnabled {
+                disabledDomains.insert(id)
+                sync.providerIssues[id] = enableMessage
+            } else {
+                if sync.providerIssues[id] == enableMessage { sync.providerIssues[id] = nil }
+                if disabledDomains.remove(id) != nil, let profile = profiles.first(where: { $0.id == id }) {
+                    materialized[id] = nil
+                    scheduleScan(profile)
+                    flush(profile)
+                }
+            }
         }
     }
 
@@ -39,6 +70,16 @@ final class ProviderHost {
         let active = config.remotes.filter(\.active)
         guard !started || profiles != active else { return }
         started = true
+        for profile in profiles where !active.contains(profile) {
+            let id = profile.id
+            scans.removeValue(forKey: id)?.cancel()
+            publications.removeValue(forKey: id)?.cancel()
+            rescan.remove(id)
+            materialized[id] = nil
+            disabledDomains.remove(id)
+            pending[id] = nil
+            awaitingEnumeration[id] = nil
+        }
         inventories = inventories.filter { pair in active.contains { $0.id == pair.key && profiles.contains($0) } }
         profiles = active
         let last = registration
@@ -93,6 +134,10 @@ final class ProviderHost {
             guard let domain = domains[profile.id] else { continue }
             let inventory = Inventory(rootIsListed: sync.hasListing(for: profile.root, in: profile), files: sync.files(for: profile))
             guard inventories[profile.id] != inventory else { continue }
+            if inventory.rootIsListed, inventories[profile.id]?.rootIsListed != true {
+                materialized[profile.id] = nil
+                scheduleScan(profile)
+            }
             inventories[profile.id] = inventory
             signal(domain)
         }
@@ -100,10 +145,11 @@ final class ProviderHost {
 
     private func signal(_ domain: NSFileProviderDomain, containers: [NSFileProviderItemIdentifier] = [.workingSet, .rootContainer]) {
         guard !containers.isEmpty, let manager = NSFileProviderManager(for: domain) else { return }
+        let id = domain.identifier.rawValue
         for container in containers {
             manager.signalEnumerator(for: container) { [weak self] error in
                 if let error {
-                    Task { @MainActor in self?.sync.logProvider(domain.identifier.rawValue, level: "ERROR",
+                    Task { @MainActor in self?.sync.logProvider(id, level: "ERROR",
                         "signal · \(container.rawValue) · \(error.localizedDescription)") }
                 }
             }
@@ -116,6 +162,105 @@ final class ProviderHost {
         let url = try await manager.getUserVisibleURL(for: .rootContainer)
         sync.providerRoots[domain.identifier.rawValue] = url
         try await connected
+        if let profile = profiles.first(where: { $0.id == domain.identifier.rawValue }) {
+            materialized[profile.id] = nil
+            scheduleScan(profile)
+            flush(profile)
+        }
+    }
+
+    private func scheduleScan(_ profile: Configuration.Remote) {
+        let id = profile.id
+        guard connections[id] != nil, !disabledDomains.contains(id), let root = sync.providerRoots[id], let domain = domains[id],
+              let manager = NSFileProviderManager(for: domain) else { return }
+        rescan.insert(id)
+        guard scans[id] == nil else { return }
+        scans[id] = Task {
+            defer { if !Task.isCancelled { scans[id] = nil } }
+            while rescan.remove(id) != nil {
+                do {
+                    try await Task.sleep(for: .milliseconds(200))
+                    guard !disabledDomains.contains(id) else { return }
+                    let versions = try await MaterializedPage.versions(in: manager)
+                    try Task.checkCancellation()
+                    let files = try await sync.reconcileProviderCopies(profile, root: root, resident: versions, previous: materialized[id])
+                    try Task.checkCancellation()
+                    materialized[id] = versions
+                    publish(profile, files: files, downloaded: true)
+                } catch {
+                    if !Task.isCancelled { sync.logProvider(id, level: "INFO", "materialized items · " + error.localizedDescription) }
+                    return
+                }
+            }
+        }
+    }
+
+    private func publish(_ profile: Configuration.Remote, files: [String: FileStamp], downloaded: Bool) {
+        guard !files.isEmpty, profiles.contains(profile) else { return }
+        for (path, version) in files {
+            awaitingEnumeration[profile.id]?[path] = nil
+            pending[profile.id, default: [:]][path] = Residency(version: version, downloaded: downloaded)
+        }
+        flush(profile)
+    }
+
+    private func flush(_ profile: Configuration.Remote) {
+        let id = profile.id
+        guard pending[id]?.isEmpty == false, publications[id] == nil, connections[id] != nil, !disabledDomains.contains(id),
+              let domain = domains[id], let manager = NSFileProviderManager(for: domain) else { return }
+        publications[id] = Task {
+            defer { if !Task.isCancelled { publications[id] = nil } }
+            while let changes = pending.removeValue(forKey: id) {
+                do { try await apply(changes, in: profile, using: manager) }
+                catch {
+                    if Task.isCancelled { return }
+                    sync.logProvider(id, level: "ERROR", "residency · " + error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func apply(_ changes: [String: Residency], in profile: Configuration.Remote, using manager: NSFileProviderManager) async throws {
+        let id = profile.id
+        var remaining = try sync.providerEntries(for: changes.mapValues(\.version), in: profile)
+        guard !remaining.isEmpty else { return }
+        if changes.values.contains(where: \.downloaded) { try await manager.signalEnumerator(for: .workingSet) }
+        // A working-set batch may introduce both an item and its parents. Give fileproviderd time to ingest it.
+        for delay in [0, 250, 1000, 3000] {
+            if remaining.isEmpty { return }
+            if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+            let batch = remaining
+            remaining.removeAll(keepingCapacity: true)
+            for (path, entry) in batch {
+                try Task.checkCancellation()
+                guard let change = changes[path], pending[id]?[path] == nil else { continue }
+                let item = NSFileProviderItemIdentifier(rawValue: entry.id)
+                do {
+                    if change.downloaded { try await manager.requestDownloadForItem(withIdentifier: item, requestedRange: nil) }
+                    else { try await manager.evictItem(identifier: item) }
+                } catch let error as NSFileProviderError where error.code == .noSuchItem {
+                    if change.downloaded { remaining[path] = entry }
+                } catch {
+                    sync.logProvider(id, level: "ERROR", "residency · " + path + " · " + error.localizedDescription)
+                    if !change.downloaded {
+                        materialized[id] = nil
+                        scheduleScan(profile)
+                    }
+                }
+            }
+        }
+        for (path, entry) in remaining where pending[id]?[path] == nil {
+            if let change = changes[path] {
+                awaitingEnumeration[id, default: [:]][path] = (entry.id, change.version)
+            }
+        }
+    }
+
+    private func didList(_ entries: [ProviderBridge.Entry], in id: String) {
+        guard let waiting = awaitingEnumeration[id], !waiting.isEmpty, let profile = profiles.first(where: { $0.id == id }) else { return }
+        let listedIDs = Set(entries.map(\.id))
+        let files = waiting.filter { listedIDs.contains($0.value.id) }.mapValues(\.version)
+        publish(profile, files: files, downloaded: true)
     }
 
     private func connect(_ domain: NSFileProviderDomain) async throws {
@@ -124,7 +269,7 @@ final class ProviderHost {
         guard let manager = NSFileProviderManager(for: domain), let plugins = Bundle.main.builtInPlugInsURL else { throw ProviderBridge.Failure.unavailable }
         guard let service = try await manager.service(named: ProviderBridge.service, for: .rootContainer) else { throw ProviderBridge.Failure.unavailable }
         let connection = try await service.fileProviderConnection()
-        let backend = Backend(domain: id, sync: sync) { [weak self] folders in
+        let backend = Backend(domain: id, sync: sync, didList: { [weak self] entries in self?.didList(entries, in: id) }) { [weak self] folders in
             self?.signal(domain, containers: folders.map(NSFileProviderItemIdentifier.init(rawValue:)))
         }
         connection.setCodeSigningRequirement(try ProviderBridge.requirement(for: plugins.appending(path: "DimhopFileProvider.appex")))
@@ -186,21 +331,59 @@ final class ProviderHost {
 
     deinit {
         if let domainObserver { NotificationCenter.default.removeObserver(domainObserver) }
+        if let materializationObserver { NotificationCenter.default.removeObserver(materializationObserver) }
+        for task in scans.values { task.cancel() }
+        for task in publications.values { task.cancel() }
         registration?.cancel()
         for task in reconnects.values { task.cancel() }
         for connection in connections.values { connection.invalidate() }
     }
 }
 
+private final class MaterializedPage: NSObject, NSFileProviderEnumerationObserver {
+    typealias Page = (versions: [String: Data], next: NSFileProviderPage?)
+    private var versions: [String: Data] = [:]
+    private let completion: CheckedContinuation<Page, Error>
+
+    init(_ completion: CheckedContinuation<Page, Error>) { self.completion = completion }
+
+    static func versions(in manager: NSFileProviderManager) async throws -> [String: Data] {
+        let enumerator = manager.enumeratorForMaterializedItems()
+        defer { enumerator.invalidate() }
+        var page: NSFileProviderPage? = NSFileProviderPage(Data())
+        var all: [String: Data] = [:]
+        while let current = page {
+            try Task.checkCancellation()
+            let batch: Page = try await withCheckedThrowingContinuation { wait in
+                enumerator.enumerateItems(for: MaterializedPage(wait), startingAt: current)
+            }
+            all.merge(batch.versions) { _, new in new }
+            page = batch.next
+        }
+        return all
+    }
+
+    func didEnumerate(_ items: [NSFileProviderItem]) {
+        for item in items where item.contentType?.conforms(to: .directory) != true && item.isUploaded != false {
+            versions[item.itemIdentifier.rawValue] = item.itemVersion?.contentVersion
+        }
+    }
+    func finishEnumerating(upTo nextPage: NSFileProviderPage?) { completion.resume(returning: (versions, nextPage)) }
+    func finishEnumeratingWithError(_ error: Error) { completion.resume(throwing: error) }
+}
+
 private final class Backend: NSObject, ProviderBackend {
     let domain: String
     private let sync: SyncCoordinator
+    private let didList: @MainActor ([ProviderBridge.Entry]) -> Void
     private let signalFolders: @MainActor (Set<String>) -> Void
     @MainActor private var jobs: [UUID: Task<Void, Never>] = [:]
 
-    init(domain: String, sync: SyncCoordinator, signalFolders: @escaping @MainActor (Set<String>) -> Void) {
+    init(domain: String, sync: SyncCoordinator, didList: @escaping @MainActor ([ProviderBridge.Entry]) -> Void,
+         signalFolders: @escaping @MainActor (Set<String>) -> Void) {
         self.domain = domain
         self.sync = sync
+        self.didList = didList
         self.signalFolders = signalFolders
     }
 
@@ -230,6 +413,7 @@ private final class Backend: NSObject, ProviderBackend {
                     }
                     response = try await sync.providerRequest(message, transaction: dir, signalFolders: signalFolders)
                     if message.operation == .list {
+                        if message.id != ProviderBridge.workingSetID { didList(response.entries) }
                         let reset = response.reset.map { " · \($0.removed.count) retired identifiers" } ?? ""
                         sync.logProvider(domain, level: "INFO", "\(operation) · \(response.entries.count) items" + reset)
                     }

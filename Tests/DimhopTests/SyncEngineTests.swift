@@ -587,7 +587,7 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
     try FileManager.default.removeItem(at: file)
     let engine = SyncEngine(profile: profile, iCloud: fixture.remote, executable: fixture.engine.executable, stateDirectory: fixture.engine.stateDirectory, session: fixtureSession(hook))
     let retried = try await engine.fetch(path)
-    #expect(try Data(contentsOf: retried) == data)
+    #expect(try Data(contentsOf: retried.url) == data)
 }
 
 @Test func subprocessPreservesPipedInputAndCanTimeOut() async throws {
@@ -649,7 +649,7 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
                                      mirror: fixture.local, inventory: inventory)
     #expect(rows.first?.url.path == local.path)
     #expect(rows.first?.storage == .remoteOnly)
-    #expect(try Data(contentsOf: await fixture.engine.fetch(path)) == contents)
+    #expect(try Data(contentsOf: await fixture.engine.fetch(path).url) == contents)
 
     let different = Data("edit".utf8)
     try different.write(to: local)
@@ -757,7 +757,7 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
     #expect(!FileManager.default.fileExists(atPath: remote.appending(path: unrelated).path))
     _ = try fixture.engine.removeLocalCopy(outbound)
     #expect(!FileManager.default.fileExists(atPath: fixture.local.appending(path: outbound).path))
-    #expect(try Data(contentsOf: await fixture.engine.fetch(outbound)) == Data("upload".utf8))
+    #expect(try Data(contentsOf: await fixture.engine.fetch(outbound).url) == Data("upload".utf8))
     let stamp = try #require(outcome.remote[path])
     let renamed = nested + "/Renamed.txt"
     try await fixture.engine.relocate(RemoteRelocation(source: path, destination: renamed, expected: stamp))
@@ -795,12 +795,12 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
             let literal = unique + "-" + suffix
             try Data([77]).write(to: remote.appending(path: literal))
             let stamp = try #require(try await fixture.engine.listDirectory("")[literal])
-            #expect(try Data(contentsOf: await fixture.engine.fetch(literal)) == Data([77]))
+            #expect(try Data(contentsOf: await fixture.engine.fetch(literal).url) == Data([77]))
             try await fixture.engine.relocate(.init(source: literal, destination: nil, expected: stamp))
             #expect(!FileManager.default.fileExists(atPath: remote.appending(path: literal).path))
             #expect(try Data(contentsOf: remote.appending(path: guarded)) == Data([22]))
         }
-        #expect(try Data(contentsOf: await fixture.engine.fetch(video)) == bytes)
+        #expect(try Data(contentsOf: await fixture.engine.fetch(video).url) == bytes)
         let trace = RemoteLog(stateDirectory: fixture.engine.stateDirectory, profileID: fixture.engine.profile.id)
         #expect(try String(contentsOf: trace.file, encoding: .utf8).contains("rsync operations/list"))
         return
@@ -1368,9 +1368,9 @@ func residentICloudFixtureHasASynchronizedFolderBadge() throws {
     let rows = try await sync.providerRequest(.init(.list, domain: profile.id, id: "root"), transaction: tx)
     let entry = try #require(rows.entries.first { $0.name == "existing.txt" })
     #expect(!FileManager.default.fileExists(atPath: fixture.local.appending(path: "existing.txt").path))
-    // A modified private mirror is not the server version requested by Finder.
     _ = try await sync.providerRequest(.init(.fetch, domain: profile.id, id: entry.id, version: entry.contentVersion), transaction: tx)
     #expect(try Data(contentsOf: tx.appending(path: "output")) == Data("body".utf8))
+    #expect(try Data(contentsOf: fixture.local.appending(path: "existing.txt")) == Data("body".utf8))
     try Data("created".utf8).write(to: tx.appending(path: "input"))
     let created = try await sync.providerRequest(.init(.create, domain: profile.id, id: "", parent: "root",
                                                        name: "item.txt", directory: false, hasContents: true), transaction: tx)
@@ -1517,7 +1517,129 @@ func residentICloudFixtureHasASynchronizedFolderBadge() throws {
     #expect(root.entries.first { $0.name == "Photos" }?.id == photos.id)
     let other = try await sync.providerRequest(.init(.list, domain: ovh.id, id: "working-set"), transaction: f.root)
     #expect(other.entries == [documents] && other.reset == nil)
-    #expect(!fm.fileExists(atPath: nas.root.appending(path: "Photos/image.jpg").path))
+    #expect(try Data(contentsOf: nas.root.appending(path: "Photos/image.jpg")) == Data([42]))
+    let ovhFile = ovh.root.appending(path: "Documents/note.txt")
+    _ = try await sync.materialize(ovhFile)
+    let version = try #require(sync.files(for: ovh)["Documents/note.txt"])
+    let published = try sync.providerEntries(for: ["Documents/note.txt": version], in: ovh)
+    let note = try #require(published["Documents/note.txt"])
+    let listing = try await sync.providerRequest(.init(.list, domain: ovh.id, id: documents.id), transaction: f.root)
+    #expect(listing.entries == [note])
+    let next = f.root.appending(path: "ovh-read")
+    try fm.createDirectory(at: next, withIntermediateDirectories: true)
+    _ = try await sync.providerRequest(.init(.fetch, domain: ovh.id, id: note.id, version: note.contentVersion), transaction: next)
+    #expect(try Data(contentsOf: next.appending(path: "output")) == Data([7]))
+}
+
+@Test @MainActor func finderAndDimhopShareOneTransferInEitherOrderAndConcurrently() async throws {
+    actor Transfers {
+        var count: [String: Int] = [:]
+        func record(_ name: String) { count[name, default: 0] += 1 }
+    }
+    let transfers = Transfers()
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let profile = f.engine.profile
+    let names = ["Finder.txt", "dimhop.txt", "both.txt"]
+    for name in names { try Data(name.utf8).write(to: f.remote.appending(path: name)) }
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory) {
+        fixtureSession { method, args, next in
+            if method == "operations/copyfile", let source = args["srcRemote"] as? String {
+                await transfers.record(source)
+                try await Task.sleep(for: .milliseconds(80))
+            }
+            return try await next()
+        }
+    }
+    let config = Configuration(general: .init(zoxide_path: "/usr/bin/true", icloud_path: f.remote.path), remote: [profile])
+    sync.configure(config)
+    try await waitForSyncState("remote available") { if case .ready = sync.phases[profile.id] { true } else { false } }
+    sync.stopSync(profile.id) // Hold pending edits for the conflict case below.
+    var published = Set<String>()
+    sync.providerResidencyChanged = { _, path, _, downloaded in
+        if downloaded { published.insert(path) } else { published.remove(path) }
+    }
+    let browser = BrowserModel()
+    browser.connect(config, sync: sync, at: profile.root)
+    let rows = try await sync.providerRequest(.init(.list, domain: profile.id, id: "root"), transaction: f.root)
+    @Sendable @MainActor func finderRead(_ name: String) async throws -> Data {
+        let entry = try #require(rows.entries.first { $0.name == name })
+        let tx = f.root.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: tx, withIntermediateDirectories: true)
+        _ = try await sync.providerRequest(.init(.fetch, domain: profile.id, id: entry.id, version: entry.contentVersion), transaction: tx)
+        return try Data(contentsOf: tx.appending(path: "output"))
+    }
+    @Sendable @MainActor func openInDimhop(_ name: String) async throws -> Data {
+        let url = try await sync.materialize(profile.root.appending(path: name))
+        return try Data(contentsOf: url)
+    }
+    let finder = names[0], dimhop = names[1], both = names[2]
+    try await waitForSyncState("cloud-only badge") { browser.items.first { $0.name == finder }?.storage == .remoteOnly }
+    #expect(try await finderRead(finder) == Data(finder.utf8))
+    #expect(published.isEmpty)
+    browser.syncChanged()
+    try await waitForSyncState("Finder download updates the browser badge") { browser.items.first { $0.name == finder }?.storage == .available }
+    #expect(try await openInDimhop(finder) == Data(finder.utf8))
+    #expect(try await openInDimhop(dimhop) == Data(dimhop.utf8))
+    #expect(published.contains(dimhop))
+    #expect(try await finderRead(dimhop) == Data(dimhop.utf8))
+    async let appBytes = openInDimhop(both)
+    async let finderBytes = finderRead(both)
+    let pair = try await (appBytes, finderBytes)
+    #expect(pair.0 == Data(both.utf8) && pair.1 == pair.0)
+    #expect(await transfers.count == [finder: 1, dimhop: 1, both: 1])
+    let mirror = profile.root.appending(path: finder)
+    try Data("unsent local edit".utf8).write(to: mirror)
+    #expect(try await finderRead(finder) == Data(finder.utf8))
+    #expect(try Data(contentsOf: mirror) == Data("unsent local edit".utf8))
+    try await sync.removeLocalCopies([profile.root.appending(path: dimhop)], title: "Evict")
+    #expect(!published.contains(dimhop))
+    #expect(await transfers.count == [finder: 2, dimhop: 1, both: 1])
+    let updated = Data("newer server revision".utf8)
+    try updated.write(to: f.remote.appending(path: dimhop))
+    #expect(try await openInDimhop(dimhop) == updated)
+    let version = try #require(sync.files(for: profile)[dimhop])
+    let entries = try sync.providerEntries(for: [dimhop: version], in: profile)
+    let current = try #require(entries[dimhop])
+    let tx = f.root.appending(path: "new-version")
+    try FileManager.default.createDirectory(at: tx, withIntermediateDirectories: true)
+    _ = try await sync.providerRequest(.init(.fetch, domain: profile.id, id: current.id, version: current.contentVersion), transaction: tx)
+    #expect(try Data(contentsOf: tx.appending(path: "output")) == updated)
+    #expect(await transfers.count[dimhop] == 2)
+}
+
+@Test @MainActor func reconnectReusesOnlyVerifiedContentsInTheRegisteredDomain() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let profile = f.engine.profile
+    let root = f.root.appending(path: "registered-domain")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    for name in ["app", "finder", "placeholder", "old-version", "dirty"] {
+        try Data(name.utf8).write(to: f.remote.appending(path: name))
+    }
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory)
+    sync.configure(Configuration(general: .init(icloud_path: f.remote.path), remote: [profile]))
+    try await waitForSyncState("inventory") { if case .ready = sync.phases[profile.id] { true } else { false } }
+    sync.stopSync(profile.id)
+    let rows = try await sync.providerRequest(.init(.list, domain: profile.id, id: "root"), transaction: f.root)
+    _ = try await sync.materialize(profile.root.appending(path: "app"))
+    var native: [String: Data] = [:]
+    for entry in rows.entries where entry.name != "app" && entry.name != "placeholder" {
+        let visible = root.appending(path: entry.name)
+        try Data(entry.name.utf8).write(to: visible)
+        try FileManager.default.setAttributes([.modificationDate: entry.modified], ofItemAtPath: visible.path)
+        native[entry.id] = entry.name == "old-version" ? Data() : entry.contentVersion
+    }
+    try Data("unpublished".utf8).write(to: profile.root.appending(path: "dirty"))
+    let publish = try await sync.reconcileProviderCopies(profile, root: root, resident: native, previous: nil)
+    #expect(Set(publish.keys) == ["app"])
+    #expect(try Data(contentsOf: profile.root.appending(path: "finder")) == Data("finder".utf8))
+    #expect(try Data(contentsOf: profile.root.appending(path: "dirty")) == Data("unpublished".utf8))
+    for name in ["placeholder", "old-version"] { #expect(!FileManager.default.fileExists(atPath: profile.root.appending(path: name).path)) }
+    let local = profile.root.appending(path: "finder")
+    let entry = try #require(rows.entries.first { $0.name == "finder" })
+    let receipt = try f.engine.copyProviderCache("finder", version: .init(size: entry.size, date: entry.modified), to: f.root.appending(path: "copy"))
+    #expect(receipt == .copied && FileManager.default.fileExists(atPath: local.path))
 }
 
 @Test func partialFinderInventoryKeepsChildrenUntilTheirFolderIsListed() throws {

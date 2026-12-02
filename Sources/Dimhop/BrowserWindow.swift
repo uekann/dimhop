@@ -4,6 +4,7 @@ import QuickLookUI
 @MainActor
 final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSToolbarItemValidation, NSSearchFieldDelegate {
     private static let navigationItem = NSToolbarItem.Identifier("Navigation")
+    private static let sidebarDivider = NSToolbarItem.Identifier("dimhop.SidebarDivider")
     private static let searchID = NSToolbarItem.Identifier("FolderSearch")
     private static let directoryID = NSToolbarItem.Identifier("Directory")
     private static let toolbarActions: [(action: Action, symbol: String)] = [
@@ -22,6 +23,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     private let workspace = WorkspaceHost()
     private var tabs: [PaneWorkspace] = []
     private var tabIndex = 0
+    private var appearanceObservation: NSKeyValueObservation?
     private var fullScreenChrome: (sidebarCollapsed: Bool, toolbar: NSToolbar?)?
     private var isNativeFullScreen = false
     private let sidebar = SidebarController()
@@ -56,7 +58,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         self.application = application
         sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebar)
         let browser = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 950, height: 590),
-                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                backing: .buffered, defer: false)
         super.init(window: browser)
         browser.minSize = NSSize(width: 560, height: 345)
@@ -70,6 +72,11 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         browser.title = "dimhop"
         browser.titleVisibility = .hidden
         browser.setFrameAutosaveName("dimhopBrowser")
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(updateSidebarBackdrop(_:)),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+        appearanceObservation = browser.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in self?.updateSidebarBackdrop(nil) }
+        }
 
         sidebarItem.minimumThickness = 178
         sidebarItem.preferredThicknessFraction = 0.23
@@ -84,19 +91,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         container.addSplitViewItem(main)
         container.splitView.isVertical = true
         container.splitView.dividerStyle = .thin
-        let frame = NSViewController()
-        frame.view = NSView()
-        frame.addChild(container)
-        browser.contentViewController = frame
-        let split = container.view
-        split.translatesAutoresizingMaskIntoConstraints = false
-        frame.view.addSubview(split)
-        NSLayoutConstraint.activate([
-            split.topAnchor.constraint(equalTo: frame.view.topAnchor),
-            split.leadingAnchor.constraint(equalTo: frame.view.leadingAnchor),
-            split.trailingAnchor.constraint(equalTo: frame.view.trailingAnchor),
-            split.bottomAnchor.constraint(equalTo: frame.view.bottomAnchor)
-        ])
+        browser.contentViewController = container
 
         sidebar.onVisit = { [weak self] url in self?.visit(url) }
         sidebar.onDrop = { [weak self] urls, destination in self?.model.receive(urls, at: destination) }
@@ -136,20 +131,27 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         searchItem.searchField.action = #selector(submitSearch)
         searchItem.searchField.setAccessibilityLabel(searchItem.toolTip ?? searchItem.label)
         window.toolbar = toolbar
+        if let index = toolbar.items.firstIndex(where: { $0.itemIdentifier == .sidebarTrackingSeparator }) {
+            toolbar.removeItem(at: index)
+            toolbar.insertItem(withItemIdentifier: Self.sidebarDivider, at: index)
+        }
         toolbar.isVisible = true
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, .sidebarTrackingSeparator, Self.navigationItem, Self.directoryID, Self.searchID, .space, .flexibleSpace]
+        [.toggleSidebar, Self.sidebarDivider, Self.navigationItem, Self.directoryID, Self.searchID, .space, .flexibleSpace]
             + Self.toolbarActions.map { .init($0.action.rawValue) }
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, .sidebarTrackingSeparator, Self.navigationItem, Self.directoryID, .flexibleSpace, Self.searchID]
+        [.toggleSidebar, Self.sidebarDivider, Self.navigationItem, Self.directoryID, .flexibleSpace, Self.searchID]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemID: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        if itemID == Self.sidebarDivider {
+            return NSTrackingSeparatorToolbarItem(identifier: itemID, splitView: container.splitView, dividerIndex: 0)
+        }
         if itemID == Self.searchID {
             if flag { return searchItem }
             let copy = NSSearchToolbarItem(itemIdentifier: itemID)
@@ -361,10 +363,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
 
     func updateConfiguration(_ config: Configuration, previous: Configuration?) {
         if previous == nil || previous?.sidebar?.translucent != config.sidebar?.translucent {
-            // AppKit's split item supplies the sidebar material. An opaque window backing hides its backdrop.
-            let translucent = config.sidebar?.translucent != false
-            window?.isOpaque = !translucent
-            window?.backgroundColor = translucent ? .clear : .windowBackgroundColor
+            setSidebarBackdrop(translucent: config.sidebar?.translucent != false)
         }
         if previous?.appearance?.scheme != config.appearance?.scheme || previous == nil {
             let appearance: NSAppearance?
@@ -387,6 +386,20 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             for pane in tab.panes { pane.connect(config, sync: application.sync, directory: nil) }
         }
         updateChrome()
+    }
+
+    @objc private func updateSidebarBackdrop(_ notification: Notification?) {
+        setSidebarBackdrop(translucent: application.configuration.value.sidebar?.translucent != false)
+    }
+
+    private func setSidebarBackdrop(translucent: Bool) {
+        guard let window else { return }
+        let blend = translucent && !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        window.isOpaque = !blend
+        window.effectiveAppearance.performAsCurrentDrawingAppearance {
+            let base = NSColor.windowBackgroundColor.usingColorSpace(.sRGB) ?? .windowBackgroundColor
+            window.backgroundColor = base.withAlphaComponent(blend ? 0.72 : 1)
+        }
     }
 
     func updateSidebar(_ config: Configuration) {

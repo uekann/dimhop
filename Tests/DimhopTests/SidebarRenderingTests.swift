@@ -27,9 +27,30 @@ import Testing
     defer { window.orderOut(nil); backdrop.orderOut(nil) }
     browser.openTab(at: files)
     window.contentView?.layoutSubtreeIfNeeded()
-    let split = try #require(window.contentViewController?.children.first as? NSSplitViewController)
+    let split = try #require(window.contentViewController as? NSSplitViewController)
     let host = try #require(split.splitViewItems.last?.viewController as? WorkspaceHost)
     let strip = try #require(host.view.subviews.first { $0.accessibilityIdentifier() == "dimhop.tabs" })
+    let navigation = try #require(window.toolbar?.items.first { $0.itemIdentifier.rawValue == "Navigation" }?.view)
+    for width: CGFloat in [215, 290] {
+        split.splitViewItems[0].minimumThickness = width
+        split.splitView.setPosition(width, ofDividerAt: 0)
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        try await Task.sleep(for: .milliseconds(200))
+        let sidebar = split.splitViewItems[0].viewController.view
+        let divider = sidebar.convert(sidebar.bounds, to: nil).maxX
+        #expect(divider >= width - 1)
+        #expect(sidebar.convert(sidebar.bounds, to: nil).maxY <= window.contentLayoutRect.maxY + 1)
+        let history = navigation.convert(navigation.bounds, to: nil)
+        #expect(history.minX >= divider, "History starts at \(history.minX) while the sidebar ends at \(divider)")
+    }
+    let expandedX = navigation.convert(navigation.bounds, to: nil).minX
+    browser.perform(.toggleSidebar)
+    try await Task.sleep(for: .milliseconds(350))
+    #expect(!browser.sidebarVisible && navigation.convert(navigation.bounds, to: nil).minX < expandedX)
+    browser.perform(.toggleSidebar)
+    try await Task.sleep(for: .milliseconds(350))
+    #expect(browser.sidebarVisible)
     let sampleFile = root.appending(path: "sample.png")
 
     // Sample a few pixels inside the test windows after the Window Server composites them.
@@ -64,11 +85,20 @@ import Testing
         let blue = try await sample(over: .blue)
         #expect(red.back > 0.5 && blue.back < -0.5)
         if translucent && !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
-            #expect(red.sidebar - blue.sidebar > 0.03)
+            let contrast = red.sidebar - blue.sidebar
+            #expect(contrast > 0.03 && contrast < (red.back - blue.back) * 0.25)
         } else {
             #expect(abs(red.sidebar - blue.sidebar) < 0.02)
         }
         #expect(abs(red.list - blue.list) < 0.02)
         #expect(abs(red.tabs - blue.tabs) < 0.02)
+    }
+    if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+        let tintedRed = try await sample(over: .red)
+        let tintedBlue = try await sample(over: .blue)
+        window.backgroundColor = .clear
+        let clearRed = try await sample(over: .red)
+        let clearBlue = try await sample(over: .blue)
+        #expect(tintedRed.sidebar - tintedBlue.sidebar < (clearRed.sidebar - clearBlue.sidebar) * 0.65)
     }
 }

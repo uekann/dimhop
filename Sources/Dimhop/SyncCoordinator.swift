@@ -39,6 +39,7 @@ final class SyncCoordinator: ObservableObject {
     @Published private(set) var transfers: [String: FileTransferProgress] = [:]
     @Published var providerRoots: [String: URL] = [:]
     @Published var providerIssues: [String: String] = [:]
+    var providerResidencyChanged: ((Configuration.Remote, String, FileStamp, Bool) -> Void)?
     let iCloud = ICloudTransfers()
     let directoryCache = DirectoryListingCache()
 
@@ -510,6 +511,9 @@ final class SyncCoordinator: ObservableObject {
             try Task.checkCancellation()
             guard self.config == config, gate == .open else { return }
             conflicts[id] = outcome.conflicts
+            for (path, downloaded) in outcome.residencyChanges {
+                if let stamp = outcome.remote[path] { providerResidencyChanged?(profile, path, stamp, downloaded) }
+            }
             if !paused.contains(id), !outcome.retryUploads.isEmpty {
                 retryUploads[id, default: []].formUnion(outcome.retryUploads)
             }
@@ -758,7 +762,7 @@ final class SyncCoordinator: ObservableObject {
         activeDownloads[id]?.cancel()
     }
 
-    func materialize(_ file: URL, priority: DownloadPriority = .normal) async throws -> URL {
+    func materialize(_ file: URL, priority: DownloadPriority = .normal, notifyFinder: Bool = true) async throws -> URL {
         try Task.checkCancellation()
         guard gate == .open else { throw DimhopError(gate.message) }
         guard let profile = profile(for: file), let relative = file.relativePath(in: profile.root),
@@ -778,22 +782,30 @@ final class SyncCoordinator: ObservableObject {
         }
         let readID = fileReads[key]?.id ?? UUID()
         defer { if !downloads.contains(key), fileReads[key]?.id == readID { fileReads[key] = nil } }
-        return try await downloads.request(key) { [self] in
+        let local = try await downloads.request(key) { [self] in
             defer { if fileReads[key]?.id == readID { fileReads[key] = nil } }
             do {
                 let engine = try makeEngine(profile, config: config)
-                let url = try await reads.run(fileReads[key]?.priority ?? priority, id: readID) {
+                let result = try await reads.run(fileReads[key]?.priority ?? priority, id: readID) {
                     try await Task.detached(priority: .userInitiated) { try await engine.fetch(path) }.valueCancellable()
                 }
                 try Task.checkCancellation()
+                if let version = result.downloaded, version != remote, inventories[profile.id]?[path] == remote {
+                    inventories[profile.id]?[path] = version
+                    saveInventory(profile.id)
+                }
                 pinnedPaths[key] = Date().addingTimeInterval(120)
                 if !paused.contains(profile.id) { queued.insert(profile.id); startSyncWorkers() }
-                return url
+                return result.url
             } catch {
                 if !Task.isCancelled, !(error is CancellationError) { log(profile.id, "download", [error.localizedDescription]) }
                 throw error
             }
         }
+        if notifyFinder, config.remotes.contains(profile), let version = inventories[profile.id]?[path] {
+            providerResidencyChanged?(profile, path, version, true)
+        }
+        return local
     }
 
     func supportsRangeReads(for file: URL) -> Bool { profile(for: file)?.type != .rsync }
@@ -869,6 +881,9 @@ final class SyncCoordinator: ObservableObject {
                 }
                 guard videos[key]?.source === video.source else { return }
                 pinnedPaths[key] = Date().addingTimeInterval(120)
+                if let profile = profile(for: video.file), let version = inventories[key.profile]?[key.path] {
+                    providerResidencyChanged?(profile, key.path, version, true)
+                }
                 if videos[key]?.viewers == 0 { videos[key] = nil }
             } catch {
                 guard videos[key]?.source === video.source else { return }
@@ -968,7 +983,7 @@ final class SyncCoordinator: ObservableObject {
         }
     }
 
-    func removeLocalCopies(_ files: [URL], title: String) async throws {
+    func removeLocalCopies(_ files: [URL], title: String, notifyFinder: Bool = true) async throws {
         guard let first = files.first, let profile = profile(for: first) else { return }
         let id = profile.id
         guard !mutatingProfiles.contains(id) else {
@@ -1004,6 +1019,7 @@ final class SyncCoordinator: ObservableObject {
                 try engine.removeLocalCopy(path, expectedRemote: remote)
             }.valueCancellable()
             pinnedPaths[Directory(profile: id, path: path)] = nil
+            if notifyFinder { providerResidencyChanged?(profile, path, remote, false) }
             progress.completed += 1
             publishTransfer(progress, for: transferKey)
             revision += 1
@@ -1314,7 +1330,60 @@ final class SyncCoordinator: ObservableObject {
         guard config.remotes.contains(profile), hasListing(for: folder, in: profile) else { throw ProviderBridge.Failure.unavailable }
     }
 
-    // Finder and dimhop share the same engines, credentials, rcd sessions, download queue and sync gate.
+    private func catalogURL(_ profile: Configuration.Remote) -> URL {
+        stateDirectory.appending(path: "Provider").appending(path: profile.id + ".json")
+    }
+
+    func providerEntries(for files: [String: FileStamp], in profile: Configuration.Remote) throws -> [String: ProviderBridge.Entry] {
+        guard config.remotes.contains(profile) else { throw ProviderBridge.Failure.missing }
+        let url = catalogURL(profile)
+        var catalog = try ProviderCatalog.read(url, identity: profile.identity(icloud: config.iCloud))
+        let previous = catalog
+        let inventory = self.files(for: profile)
+        var entries: [String: ProviderBridge.Entry] = [:]
+        for (path, version) in files where inventory[path] == version && version.isDirectory != true {
+            entries[path] = catalog.observe(path, stamp: version)
+        }
+        if catalog != previous { try catalog.save(url) }
+        return entries
+    }
+
+    /// Reconcile only this domain's confirmed versions. An ordinary folder listing never reads file contents.
+    func reconcileProviderCopies(_ profile: Configuration.Remote, root: URL, resident: [String: Data],
+                                 previous: [String: Data]?) async throws -> [String: FileStamp] {
+        guard config.remotes.contains(profile), !mutatingProfiles.contains(profile.id) else { throw CancellationError() }
+        guard previous != resident else { return [:] }
+        let engine = try makeEngine(profile, config: config)
+        let catalog = try ProviderCatalog.read(catalogURL(profile), identity: profile.identity(icloud: config.iCloud))
+        let inventory = files(for: profile)
+        let added = previous.map { old in resident.filter { old[$0.key] != $0.value } } ?? resident
+        let candidates = catalog.files(matching: added).filter { inventory[$0.key] == $0.value }
+        let removed = catalog.files(matching: (previous ?? [:]).filter { resident[$0.key] == nil })
+        let result = try await Task.detached(priority: .utility) {
+            var adopted = false
+            for (path, version) in candidates {
+                try Task.checkCancellation()
+                if try engine.adoptProviderFile(path, version: version, from: root) { adopted = true }
+            }
+            let evicted = removed.filter { path, version in
+                inventory[path] == version && engine.providerPlaceholder(path, in: root)
+            }
+            let missing = previous == nil
+                ? try engine.verifiedLocalFiles().filter { inventory[$0.key] == $0.value && candidates[$0.key] != $0.value }
+                : [:]
+            return (adopted: adopted, missing: missing, evicted: evicted)
+        }.valueCancellable()
+        guard config.remotes.contains(profile), !mutatingProfiles.contains(profile.id) else { throw CancellationError() }
+        if result.adopted { revision += 1 }
+        for (path, version) in result.evicted where files(for: profile)[path] == version {
+            let url = profile.root.appending(path: path, directoryHint: .notDirectory)
+            guard !isDownloading(path, in: profile), FileManager.default.fileExists(atPath: url.path) else { continue }
+            // removeLocalCopies rechecks the receipt and the local stamp, preserving edits made during the scan.
+            try await removeLocalCopies([url], title: tr("ダウンロードを削除", "Remove Download"), notifyFinder: false)
+        }
+        return result.missing
+    }
+
     func providerRequest(_ request: ProviderBridge.Request, transaction: URL,
                          signalFolders: (Set<String>) -> Void = { _ in }) async throws -> ProviderBridge.Reply {
         guard let profile = config.remotes.first(where: { $0.active && $0.id == request.domain }) else {
@@ -1322,7 +1391,7 @@ final class SyncCoordinator: ObservableObject {
         }
         let id = profile.id
         let identity = profile.identity(icloud: config.iCloud)
-        let file = stateDirectory.appending(path: "Provider").appending(path: id + ".json")
+        let file = catalogURL(profile)
         func read() throws -> ProviderCatalog { try ProviderCatalog.read(file, identity: identity) }
         func commit(_ catalog: ProviderCatalog) throws {
             guard self.config.remotes.contains(profile) else { throw ProviderBridge.Failure.missing }
@@ -1366,13 +1435,45 @@ final class SyncCoordinator: ObservableObject {
         let source = try original.map { try catalog.path(for: $0.id) }
         let engine = try makeEngine(profile, config: config)
         if request.operation == .fetch, let source, let original {
+            guard !original.directory else { throw ProviderBridge.Failure.unsupported }
+            let version = FileStamp(size: original.size, date: original.modified)
+            let destination = transaction.appending(path: "output")
+            if let listed = files(for: profile)[source] {
+                guard listed == version else { throw ProviderBridge.Failure.changed }
+            } else if hasListing(for: profile.root.appending(path: source).deletingLastPathComponent(), in: profile) {
+                throw ProviderBridge.Failure.missing
+            }
+            func copyCached() async throws -> SyncEngine.CacheCopy {
+                try await Task.detached(priority: .userInitiated) {
+                    try engine.copyProviderCache(source, version: version, to: destination)
+                }.valueCancellable()
+            }
+            let cached = try await copyCached()
+            if cached == .copied {
+                guard config.remotes.contains(profile) else { throw ProviderBridge.Failure.missing }
+                logProvider(id, level: "INFO", "fetch · local copy · " + source)
+                return .init([original])
+            }
             guard gate == .open else { throw ProviderBridge.Failure.unavailable }
+            let local = profile.root.appending(path: source, directoryHint: .notDirectory)
+            if files(for: profile)[source] == nil {
+                let parent = source.lastIndex(of: "/").map { String(source[..<$0]) } ?? ""
+                try await ensureProviderListing(parent, in: profile)
+                guard let listed = files(for: profile)[source] else { throw ProviderBridge.Failure.missing }
+                guard listed == version else { throw ProviderBridge.Failure.changed }
+            }
             try await withDownload(title: tr("ダウンロード ", "Downloading ") + original.name, count: 1) { _ in
+                if self.files(for: profile)[source] == version,
+                   cached == .missing || self.downloads.contains(Directory(profile: id, path: source)) {
+                    _ = try await self.materialize(local, notifyFinder: false)
+                    if try await copyCached() == .copied { return }
+                }
+                // A pending local edit belongs to the user. Fetch Finder's version separately.
                 try await self.reads.run(.normal) {
-                    try await engine.providerFetch(source, version: FileStamp(size: original.size, date: original.modified),
-                                                   to: transaction.appending(path: "output"))
+                    try await engine.providerFetch(source, version: version, to: destination)
                 }
             }
+            guard config.remotes.contains(profile) else { throw ProviderBridge.Failure.missing }
             return .init([original])
         }
         guard gate == .open, !paused.contains(id), !mutatingProfiles.contains(id) else { throw ProviderBridge.Failure.unavailable }
