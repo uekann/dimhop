@@ -7,6 +7,7 @@ struct ProviderCatalog: Codable, Equatable {
     var identity: String
     private var records: [String: Entry] = [:]
     private var enumerated: Set<String>?
+    private(set) var reset: ProviderBridge.CatalogReset?
 
     init(identity: String) { self.identity = identity }
 
@@ -45,25 +46,29 @@ struct ProviderCatalog: Codable, Equatable {
                 let isChild = prefix.map { path.hasPrefix($0) && !path.dropFirst($0.count).contains("/") } ?? true
                 return isChild && files[path] == nil
             }
-            for path in missing { remove(path) }
+            remove(Set(missing))
         }
         return files.sorted { $0.key < $1.key }.map { observe($0.key, stamp: $0.value) }
     }
 
-    /// Finder's working set tracks browsed directories. A recursive NAS inventory can contain millions of unrelated entries.
-    mutating func workingSet(_ files: [String: FileStamp], complete: Bool) -> [Entry] {
-        let folders = enumerated ?? []
-        let visible = files.filter { path, _ in
-            if records[path] != nil { return true }
-            let parent = path.lastIndex(of: "/").map { String(path[..<$0]) } ?? ""
-            return folders.contains(parent)
-        }
+    /// macOS can ask for the working set before it ever enumerates the root.
+    /// Include root children and browsed branches without exporting the whole NAS.
+    mutating func workingSet(_ files: [String: FileStamp], complete: Bool, folderIsListed: (String) -> Bool = { _ in false }) -> [Entry] {
+        func parent(_ path: String) -> String { path.lastIndex(of: "/").map { String(path[..<$0]) } ?? "" }
         if complete {
-            // Prune in one pass, even when a large directory disappeared between enumerations.
             records = records.filter { files[$0.key] != nil }
             enumerated = enumerated?.filter { $0.isEmpty || files[$0]?.isDirectory == true }
+        } else {
+            // A partial inventory can't establish that an item in an unlisted folder was deleted.
+            let missing = records.keys.filter { files[$0] == nil && folderIsListed(parent($0)) }
+            remove(Set(missing))
         }
-        return apply(visible, in: nil, complete: false)
+        let folders = (enumerated ?? []).union([""])
+        for (path, stamp) in files where records[path] != nil || folders.contains(parent(path)) {
+            _ = observe(path, stamp: stamp)
+        }
+        // A working-set batch can introduce a parent and its children together.
+        return records.sorted { $0.key < $1.key }.map(\.value)
     }
 
     mutating func move(_ source: String, to target: String) {
@@ -78,15 +83,45 @@ struct ProviderCatalog: Codable, Equatable {
         }
     }
 
-    mutating func remove(_ path: String) {
-        records = records.filter { $0.key != path && !$0.key.hasPrefix(path + "/") }
-        enumerated = enumerated?.filter { $0 != path && !$0.hasPrefix(path + "/") }
+    mutating func remove(_ path: String) { remove([path]) }
+
+    private mutating func remove(_ paths: Set<String>) {
+        guard !paths.isEmpty else { return }
+        func retained(_ path: String) -> Bool {
+            var ancestor = path[...]
+            while !paths.contains(String(ancestor)) {
+                guard let slash = ancestor.lastIndex(of: "/") else { return true }
+                ancestor = ancestor[..<slash]
+            }
+            return false
+        }
+        records = records.filter { retained($0.key) }
+        enumerated = enumerated?.filter(retained)
+    }
+
+    mutating func acknowledgeReset(_ id: UUID?) {
+        if let id, reset?.id == id { reset = nil }
+    }
+
+    func changedFolderIDs(since previous: Self) -> Set<String> {
+        let browsed = Set((enumerated ?? []).compactMap { records[$0]?.id })
+        guard !browsed.isEmpty else { return [] }
+        var parents = Set<String>()
+        for (path, entry) in records where previous.records[path] != entry && browsed.contains(entry.parent) { parents.insert(entry.parent) }
+        for (path, entry) in previous.records where records[path] == nil && browsed.contains(entry.parent) { parents.insert(entry.parent) }
+        return parents
     }
 
     static func read(_ file: URL, identity: String) throws -> Self {
         guard FileManager.default.fileExists(atPath: file.path) else { return Self(identity: identity) }
         let catalog = try JSONDecoder().decode(Self.self, from: Data(contentsOf: file))
-        return catalog.identity == identity ? catalog : Self(identity: identity)
+        if catalog.identity == identity { return catalog }
+        var current = Self(identity: identity)
+        // Finder can still have placeholders from the old endpoint even with an empty working-set anchor.
+        let removed = Set(catalog.records.values.map(\.id)).union(catalog.reset?.removed ?? [])
+        if !removed.isEmpty { current.reset = .init(removed: removed.sorted()) }
+        try current.save(file)
+        return current
     }
 
     func save(_ file: URL) throws {

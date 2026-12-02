@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Foundation
+import ProviderBridge
 import Testing
 import TOMLDecoder
 @testable import Dimhop
@@ -1436,7 +1437,7 @@ func residentICloudFixtureHasASynchronizedFolderBadge() throws {
 @Test func providerWorkingSetTracksBrowsedBranchesAndStableIdentities() throws {
     var catalog = ProviderCatalog(identity: "fixture")
     let files: [String: FileStamp] = ["alpha": .folder, "beta": .folder, "alpha/seen": .folder, "beta/deep": .folder, "beta/deep/hidden": .folder]
-    #expect(catalog.workingSet(files, complete: true).isEmpty)
+    #expect(Set(catalog.workingSet(files, complete: true).map(\.name)) == ["alpha", "beta"])
     _ = catalog.apply(["alpha": .folder, "beta": .folder], in: "", complete: true)
     let seen = try #require(catalog.apply(["alpha/seen": .folder], in: "alpha", complete: true).first)
     #expect(Set(catalog.workingSet(files, complete: true).map(\.name)) == ["alpha", "beta", "seen"])
@@ -1445,6 +1446,118 @@ func residentICloudFixtureHasASynchronizedFolderBadge() throws {
     let listed = catalog.workingSet(moved, complete: true)
     #expect(listed.first { $0.name == "seen" }?.id == seen.id)
     #expect(listed.contains { $0.name == "new" } && !listed.contains { $0.name == "deep" })
+}
+
+@Test @MainActor func finderRecoversAfterOnlyOneDomainsEndpointChanges() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let fm = FileManager.default
+    var nas = Configuration.Remote(id: "nas", type: .icloud, remote_path: "nas", backingRoot: f.local.appending(path: "nas"))
+    var ovh = Configuration.Remote(id: "ovh", type: .icloud, remote_path: "ovh", backingRoot: f.local.appending(path: "ovh"))
+    for path in ["nas/Photos", "nas/Untouched/Deep", "ovh/Documents"] {
+        try fm.createDirectory(at: f.remote.appending(path: path), withIntermediateDirectories: true)
+    }
+    try Data([42]).write(to: f.remote.appending(path: "nas/Photos/image.jpg"))
+    try Data([7]).write(to: f.remote.appending(path: "ovh/Documents/note.txt"))
+    let environment = ProcessInfo.processInfo.environment
+    if let port = environment["DIMHOP_TEST_PROVIDER_SMB_PORT"] {
+        nas.type = .smb
+        nas.host = "127.0.0.1"
+        nas.user = "guest"
+        nas.auth = .guest
+        nas.port = try #require(Int(port))
+        nas.remote_path = "DIMHOP"
+        ovh.type = .sftp
+        ovh.host = "127.0.0.1"
+        ovh.port = try #require(environment["DIMHOP_TEST_PROVIDER_SFTP_PORT"].flatMap(Int.init))
+        ovh.user = "fixture"
+        ovh.auth = .key
+        ovh.key_file = try #require(environment["DIMHOP_TEST_PROVIDER_SFTP_KEY"])
+        ovh.known_hosts = try #require(environment["DIMHOP_TEST_PROVIDER_SFTP_HOSTS"])
+        ovh.remote_path = ""
+    }
+    let settings = Configuration(general: .init(icloud_path: f.remote.path), remote: [nas, ovh])
+    let catalogs = f.engine.stateDirectory.appending(path: "Provider")
+    var old = ProviderCatalog(identity: "previous NAS address")
+    let oldRoot = old.apply(["Photos": .folder, "Removed": .folder], in: "", complete: true)
+    try old.save(catalogs.appending(path: "nas.json"))
+    var steady = ProviderCatalog(identity: ovh.identity(icloud: settings.iCloud))
+    let documents = try #require(steady.apply(["Documents": .folder], in: "", complete: true).first)
+    try steady.save(catalogs.appending(path: "ovh.json"))
+
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory)
+    sync.configure(settings)
+    defer { sync.stopSync(nas.id); sync.stopSync(ovh.id) }
+    try await waitForSyncState("both inventories are visible to dimhop") {
+        sync.files(for: nas)["Photos/image.jpg"] != nil && sync.files(for: ovh)["Documents/note.txt"] != nil
+    }
+    let working = try await sync.providerRequest(.init(.list, domain: nas.id, id: "working-set"), transaction: f.root)
+    #expect(Set(working.entries.map(\.name)) == ["Photos", "Untouched"])
+    let reset = try #require(working.reset)
+    let changes = working.changes(since: [])
+    #expect(changes.removed == Set(oldRoot.map(\.id)))
+    #expect(Set(changes.updated) == Set(working.entries))
+    let photos = try #require(working.entries.first { $0.name == "Photos" })
+    #expect(!oldRoot.contains { $0.id == photos.id })
+    let nested = try await sync.providerRequest(.init(.list, domain: nas.id, id: photos.id), transaction: f.root)
+    #expect(nested.entries.map(\.name) == ["image.jpg"])
+    let image = try #require(nested.entries.first)
+    _ = try await sync.providerRequest(.init(.fetch, domain: nas.id, id: image.id, version: image.contentVersion), transaction: f.root)
+    #expect(try Data(contentsOf: f.root.appending(path: "output")) == Data([42]))
+    let repeated = try await sync.providerRequest(.init(.list, domain: nas.id, id: "working-set"), transaction: f.root)
+    #expect(repeated.reset == reset)
+    let digest = String(repeating: "a", count: 64)
+    let accepted = try ProviderBridge.EnumerationAnchor(ProviderBridge.EnumerationAnchor(digest: digest, reset: reset.id).data)
+    let acknowledged = try await sync.providerRequest(.init(.list, domain: nas.id, id: "working-set", acknowledgedReset: accepted.reset), transaction: f.root)
+    #expect(acknowledged.reset == nil && acknowledged.changes(since: repeated.entries).removed.isEmpty)
+    await #expect(throws: ProviderBridge.Failure.missing) {
+        try await sync.providerRequest(.init(.delete, domain: nas.id, id: oldRoot[0].id), transaction: f.root)
+    }
+    let root = try await sync.providerRequest(.init(.list, domain: nas.id, id: "root"), transaction: f.root)
+    #expect(root.entries.first { $0.name == "Photos" }?.id == photos.id)
+    let other = try await sync.providerRequest(.init(.list, domain: ovh.id, id: "working-set"), transaction: f.root)
+    #expect(other.entries == [documents] && other.reset == nil)
+    #expect(!fm.fileExists(atPath: nas.root.appending(path: "Photos/image.jpg").path))
+}
+
+@Test func partialFinderInventoryKeepsChildrenUntilTheirFolderIsListed() throws {
+    var catalog = ProviderCatalog(identity: "one remote")
+    _ = catalog.apply(["Photos": .folder, "Other": .folder], in: "", complete: true)
+    let child = try #require(catalog.apply(["Photos/a": .folder], in: "Photos", complete: true).first)
+    let photoID = child.parent
+    let roots: [String: FileStamp] = ["Photos": .folder, "Other": .folder]
+    let prior = catalog
+    #expect(catalog.workingSet(roots, complete: false) { $0.isEmpty }.contains(child))
+    #expect(catalog.changedFolderIDs(since: prior).isEmpty)
+    let confirmed = catalog.workingSet(roots, complete: false) { $0.isEmpty || $0 == "Photos" }
+    #expect(!confirmed.contains(child))
+    #expect(catalog.changedFolderIDs(since: prior) == [photoID])
+}
+
+@Test @MainActor func finderDoesNotAcknowledgeAnEmptyWorkingSetBeforeTheRootCanBeListed() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let available = f.root.appending(path: "reachable")
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory) {
+        fixtureSession { method, _, next in
+            if method == "operations/list", !FileManager.default.fileExists(atPath: available.path) { throw URLError(.cannotConnectToHost) }
+            return try await next()
+        }
+    }
+    let profile = f.engine.profile
+    let request = ProviderBridge.Request(.list, domain: profile.id, id: ProviderBridge.workingSetID)
+    sync.configure(.init(general: .init(icloud_path: f.remote.path), remote: [profile]))
+    defer { sync.stopSync(profile.id) }
+    try await waitForSyncState("unreachable root") { if case .failed = sync.phases[profile.id] { true } else { false } }
+    await #expect(throws: ProviderBridge.Failure.unavailable) { try await sync.providerRequest(request, transaction: f.root) }
+    try Data().write(to: available)
+    let empty = try await sync.providerRequest(request, transaction: f.root)
+    #expect(empty.entries.isEmpty)
+    try Data([1]).write(to: f.remote.appending(path: "first.txt"))
+    sync.browse(profile.root, in: profile, force: true)
+    try await waitForSyncState("first item after an empty listing") { sync.files(for: profile)["first.txt"] != nil }
+    let populated = try await sync.providerRequest(request, transaction: f.root)
+    #expect(populated.entries.map(\.name) == ["first.txt"])
 }
 
 @Test @MainActor func expiryOnlyPurgesTheRegisteredRemoteNameAfterOneDay() async throws {

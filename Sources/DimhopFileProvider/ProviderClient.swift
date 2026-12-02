@@ -55,7 +55,7 @@ final class ProviderClient: @unchecked Sendable {
         return NSFileProviderError(code)
     }
 
-    func send(_ request: ProviderBridge.Request, input: URL? = nil, output: URL? = nil) async throws -> [ProviderBridge.Entry] {
+    func send(_ request: ProviderBridge.Request, input: URL? = nil, output: URL? = nil) async throws -> ProviderBridge.Reply {
         let connection = try await channel.backend()
         let token = UUID()
         let inputHandle = try input.map(FileHandle.init(forReadingFrom:))
@@ -90,7 +90,7 @@ final class ProviderClient: @unchecked Sendable {
         try Task.checkCancellation()
         let reply = try JSONDecoder().decode(ProviderBridge.Reply.self, from: response)
         if let failure = reply.failure { throw failure }
-        return reply.entries
+        return reply
     }
 }
 

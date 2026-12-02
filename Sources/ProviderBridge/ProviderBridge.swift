@@ -64,11 +64,13 @@ public enum ProviderBridge {
         public var directory: Bool?
         public var version: Data?
         public var hasContents: Bool
+        public var acknowledgedReset: UUID?
 
         public init(_ operation: Operation, domain: String, id: String, parent: String? = nil, name: String? = nil,
-                    directory: Bool? = nil, version: Data? = nil, hasContents: Bool = false) {
+                    directory: Bool? = nil, version: Data? = nil, hasContents: Bool = false, acknowledgedReset: UUID? = nil) {
             self.operation = operation; self.domain = domain; self.id = id; self.parent = parent
             self.name = name; self.directory = directory; self.version = version; self.hasContents = hasContents
+            self.acknowledgedReset = acknowledgedReset
         }
     }
 
@@ -87,11 +89,43 @@ public enum ProviderBridge {
         }
     }
 
+    public struct CatalogReset: Codable, Equatable, Sendable {
+        public let id: UUID
+        public let removed: [String]
+        public init(removed: [String]) { id = UUID(); self.removed = removed }
+    }
+
+    // The digest identifies a saved snapshot. The optional token records a reset delivered by enumerateChanges.
+    public struct EnumerationAnchor {
+        public let digest: String
+        public let reset: UUID?
+        public init(digest: String, reset: UUID?) { self.digest = digest; self.reset = reset }
+        public var data: Data { Data((digest + (reset.map { ":" + $0.uuidString } ?? "")).utf8) }
+
+        public init(_ data: Data) throws {
+            let parts = String(decoding: data, as: UTF8.self).split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let hash = parts.first, hash.utf8.count == 64,
+                  hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { throw Failure.expired }
+            digest = String(hash)
+            if parts.count == 2 {
+                guard let id = UUID(uuidString: String(parts[1])) else { throw Failure.expired }
+                reset = id
+            } else { reset = nil }
+        }
+    }
+
     public struct Reply: Codable, Sendable {
         public var entries: [Entry]
         public var failure: Failure?
-        public init(_ entries: [Entry] = [], failure: Failure? = nil) {
-            self.entries = entries; self.failure = failure
+        public var reset: CatalogReset?
+        public init(_ entries: [Entry] = [], failure: Failure? = nil, reset: CatalogReset? = nil) {
+            self.entries = entries; self.failure = failure; self.reset = reset
+        }
+
+        public func changes(since previous: [Entry]) -> (updated: [Entry], removed: Set<String>) {
+            let prior = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0) })
+            let removed = Set(prior.keys).union(reset?.removed ?? []).subtracting(entries.map(\.id))
+            return (entries.filter { prior[$0.id] != $0 }, removed)
         }
     }
 }

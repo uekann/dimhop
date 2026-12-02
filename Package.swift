@@ -22,7 +22,7 @@ let package = Package(
             ],
             resources: [.process("Resources")]
         ),
-        .testTarget(name: "DimhopTests", dependencies: ["Dimhop"])
+        .testTarget(name: "DimhopTests", dependencies: ["Dimhop", "ProviderBridge"])
     ],
     swiftLanguageModes: [.v5]
 )

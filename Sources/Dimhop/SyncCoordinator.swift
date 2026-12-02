@@ -1305,8 +1305,18 @@ final class SyncCoordinator: ObservableObject {
         return file
     }
 
+    private func ensureProviderListing(_ path: String, in profile: Configuration.Remote) async throws {
+        let folder = path.isEmpty ? profile.root : profile.root.appending(path: path)
+        let cached = hasListing(for: folder, in: profile)
+        browse(folder, in: profile)
+        if !cached { await listings[Directory(profile: profile.id, path: path)]?.value }
+        try Task.checkCancellation()
+        guard config.remotes.contains(profile), hasListing(for: folder, in: profile) else { throw ProviderBridge.Failure.unavailable }
+    }
+
     // Finder and dimhop share the same engines, credentials, rcd sessions, download queue and sync gate.
-    func providerRequest(_ request: ProviderBridge.Request, transaction: URL) async throws -> ProviderBridge.Reply {
+    func providerRequest(_ request: ProviderBridge.Request, transaction: URL,
+                         signalFolders: (Set<String>) -> Void = { _ in }) async throws -> ProviderBridge.Reply {
         guard let profile = config.remotes.first(where: { $0.active && $0.id == request.domain }) else {
             throw ProviderBridge.Failure.missing
         }
@@ -1322,28 +1332,29 @@ final class SyncCoordinator: ObservableObject {
             // The XPC handshake only needs the domain root, regardless of the size of the previous NAS listing.
             return .init([try ProviderCatalog(identity: identity).entry(request.id, title: profile.title)])
         }
+        if request.operation == .list, request.id == ProviderBridge.workingSetID {
+            try await ensureProviderListing("", in: profile)
+            var catalog = try read()
+            let previous = catalog
+            catalog.acknowledgeReset(request.acknowledgedReset)
+            let entries = catalog.workingSet(files(for: profile), complete: knowsTree("", in: profile)) { folder in
+                self.listed[Directory(profile: id, path: folder)] != nil || self.knowsTree(folder, in: profile)
+            }
+            if previous != catalog {
+                try commit(catalog)
+                signalFolders(catalog.changedFolderIDs(since: previous))
+            }
+            return .init(entries, reset: catalog.reset)
+        }
         var catalog = try read()
-        if request.operation == .list || request.operation == .item {
-            if request.operation == .item { return .init([try catalog.entry(request.id, title: profile.title)]) }
-            if request.id == ProviderBridge.workingSetID {
-                let known = files(for: profile)
-                let previous = catalog
-                let entries = catalog.workingSet(known, complete: knowsTree("", in: profile))
-                if previous != catalog { try commit(catalog) }
-                return .init(entries)
-            }
+        if request.operation == .item { return .init([try catalog.entry(request.id, title: profile.title)]) }
+        if request.operation == .list {
             let path = try catalog.path(for: request.id)
-            let folder = path.isEmpty ? profile.root : profile.root.appending(path: path)
-            let cached = hasListing(for: folder, in: profile)
-            browse(folder, in: profile)
-            if !cached {
-                let key = Directory(profile: id, path: path)
-                await listings[key]?.value
-                guard hasListing(for: folder, in: profile) else { throw ProviderBridge.Failure.unavailable }
-            }
+            try await ensureProviderListing(path, in: profile)
             let prefix = path.isEmpty ? "" : path + "/"
             let direct = files(for: profile).filter { $0.key.hasPrefix(prefix) && !$0.key.dropFirst(prefix.count).contains("/") }
             catalog = try read()
+            guard try catalog.path(for: request.id) == path else { throw ProviderBridge.Failure.changed }
             let previous = catalog
             let entries = catalog.apply(direct, in: path, complete: true)
             if previous != catalog { try commit(catalog) }

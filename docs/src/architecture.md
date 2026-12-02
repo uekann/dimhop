@@ -39,4 +39,6 @@ Swift のクラス・構造体・列挙型・アクターから、構成と処�
 
 [![File Provider 拡張、XPC サービス、dimhop 本体と rclone の UML シーケンス図](architecture/provider-sequence.svg)](architecture/provider-sequence.svg)
 
-`ProviderHost` が有効な ID ごとに `NSFileProviderDomain` を登録し、そのドメイン限定の `NSFileProviderService` に接続します。拡張と本体が互いの署名を検証した後、拡張から同じ接続を通じてルートの属性を問い合わせます。正しいドメインの応答を受け取ると接続が成立し、接続別のログに記録します。`ProviderCatalog` はパスと Finder の識別子を対応づけ、名前が変わっても同じ項目として追跡します。`ProviderEnumerator` は列挙結果と変更アンカーを保存して、追加・更新・削除を macOS に伝えます。Finder の working set には列挙済みのフォルダの項目を返します。資格情報と `RcloneSession` は本体が保持します。[Mermaid ソース](architecture/provider-sequence.mmd)
+`ProviderHost` が有効な ID ごとに `NSFileProviderDomain` を登録し、そのドメイン限定の `NSFileProviderService` に接続します。拡張と本体が互いの署名を検証した後、拡張から同じ接続を通じてルートの属性を問い合わせます。応答を確認すると、そのドメインの再列挙を通知します。資格情報と `RcloneSession` は本体が保持します。[Mermaid ソース](architecture/provider-sequence.mmd)
+
+`ProviderCatalog` はパスと Finder の識別子を対応づけ、同じ接続先での名前変更を追跡します。macOS が背景で取得する working set には、ルート直下と列挙済みのフォルダの項目を返します。まだ一覧を確認できないフォルダの項目は保持します。接続先が変わると新しい一覧に識別子を割り当て、旧識別子の取り消しを `ProviderEnumerator` が変更として通知します。macOS がその通知のアンカーを次の要求で返すまで、取り消し情報を保存します。[Apple の File Provider 同期仕様](https://developer.apple.com/documentation/fileprovider/synchronizing-the-file-provider-extension)

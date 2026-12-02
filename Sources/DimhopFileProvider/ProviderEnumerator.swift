@@ -13,8 +13,8 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
 
     func invalidate() { client.invalidate() }
 
-    private func list() async throws -> [ProviderBridge.Entry] {
-        try await client.send(.init(.list, domain: client.id, id: container.wire))
+    private func list(acknowledging reset: UUID? = nil) async throws -> ProviderBridge.Reply {
+        try await client.send(.init(.list, domain: client.id, id: container.wire, acknowledgedReset: reset))
     }
 
     // Anchors address immutable snapshots. A restarted enumerator can still report removals and moves.
@@ -31,7 +31,7 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
         return try work(dir)
     }
 
-    private func snapshot(_ entries: [ProviderBridge.Entry]) throws -> NSFileProviderSyncAnchor {
+    private func snapshot(_ entries: [ProviderBridge.Entry], deliveredReset: UUID? = nil) throws -> NSFileProviderSyncAnchor {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let data = try encoder.encode(entries.sorted { $0.id < $1.id })
@@ -45,37 +45,36 @@ final class ProviderEnumerator: NSObject, NSFileProviderEnumerator {
                 .sorted { $0.1 > $1.1 }
             for item in old.dropFirst(8) { try? FileManager.default.removeItem(at: item.0) }
         }
-        return .init(Data(hash.utf8))
+        return .init(ProviderBridge.EnumerationAnchor(digest: hash, reset: deliveredReset).data)
     }
 
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
         _ = client.run({ try await self.list() }) { result in
             switch result {
-            case .success(let items): observer.didEnumerate(items.map(ProviderItem.init)); observer.finishEnumerating(upTo: nil)
+            case .success(let reply): observer.didEnumerate(reply.entries.map(ProviderItem.init)); observer.finishEnumerating(upTo: nil)
             case .failure(let error): observer.finishEnumeratingWithError(error)
             }
         }
     }
 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
-        _ = client.run({ try await self.snapshot(self.list()) }) { result in completionHandler(try? result.get()) }
+        _ = client.run({ try await self.snapshot(self.list().entries) }) { result in completionHandler(try? result.get()) }
     }
 
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
         _ = client.run({
-            let hash = String(decoding: anchor.rawValue, as: UTF8.self)
-            guard hash.count == 64, hash.allSatisfy(\.isHexDigit),
-                  let data = try? self.withSnapshotDirectory({ try Data(contentsOf: $0.appending(path: hash)) }),
+            let previousAnchor = try ProviderBridge.EnumerationAnchor(anchor.rawValue)
+            guard let data = try? self.withSnapshotDirectory({ try Data(contentsOf: $0.appending(path: previousAnchor.digest)) }),
                   let previous = try? JSONDecoder().decode([ProviderBridge.Entry].self, from: data) else { throw ProviderBridge.Failure.expired }
-            let prior = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0) })
-            let next = try await self.list()
-            let present = Set(next.map(\.id))
-            return (next.filter { prior[$0.id] != $0 }, prior.keys.filter { !present.contains($0) }, try self.snapshot(next))
+            // Only an anchor supplied back by macOS acknowledges that its previous deletions were applied.
+            let next = try await self.list(acknowledging: previousAnchor.reset)
+            let changes = next.changes(since: previous)
+            return (changes.updated, changes.removed, try self.snapshot(next.entries, deliveredReset: next.reset?.id))
         }) { result in
             switch result {
             case .success(let (changes, removed, next)):
-                observer.didUpdate(changes.map(ProviderItem.init))
                 observer.didDeleteItems(withIdentifiers: removed.map(NSFileProviderItemIdentifier.init(wire:)))
+                observer.didUpdate(changes.map(ProviderItem.init))
                 observer.finishEnumeratingChanges(upTo: next, moreComing: false)
             case .failure(let error): observer.finishEnumeratingWithError(error)
             }

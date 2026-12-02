@@ -9,7 +9,11 @@ final class ProviderHost {
     private var reconnects: [String: Task<Void, Never>] = [:]
     private var registration: Task<Void, Never>?
     private var domains: [String: NSFileProviderDomain] = [:]
-    private var inventories: [String: [String: FileStamp]] = [:]
+    private struct Inventory: Equatable {
+        let rootIsListed: Bool
+        let files: [String: FileStamp]
+    }
+    private var inventories: [String: Inventory] = [:]
     private var profiles: [Configuration.Remote] = []
     private var started = false
     private var domainObserver: NSObjectProtocol?
@@ -35,6 +39,7 @@ final class ProviderHost {
         let active = config.remotes.filter(\.active)
         guard !started || profiles != active else { return }
         started = true
+        inventories = inventories.filter { pair in active.contains { $0.id == pair.key && profiles.contains($0) } }
         profiles = active
         let last = registration
         registration = Task { [weak self] in
@@ -85,12 +90,23 @@ final class ProviderHost {
 
     func changed() {
         for profile in profiles {
-            guard let domain = domains[profile.id], let manager = NSFileProviderManager(for: domain) else { continue }
-            let files = sync.files(for: profile)
-            guard inventories[profile.id] != files else { continue }
-            inventories[profile.id] = files
-            manager.signalEnumerator(for: .workingSet) { _ in }
-            manager.signalEnumerator(for: .rootContainer) { _ in }
+            guard let domain = domains[profile.id] else { continue }
+            let inventory = Inventory(rootIsListed: sync.hasListing(for: profile.root, in: profile), files: sync.files(for: profile))
+            guard inventories[profile.id] != inventory else { continue }
+            inventories[profile.id] = inventory
+            signal(domain)
+        }
+    }
+
+    private func signal(_ domain: NSFileProviderDomain, containers: [NSFileProviderItemIdentifier] = [.workingSet, .rootContainer]) {
+        guard !containers.isEmpty, let manager = NSFileProviderManager(for: domain) else { return }
+        for container in containers {
+            manager.signalEnumerator(for: container) { [weak self] error in
+                if let error {
+                    Task { @MainActor in self?.sync.logProvider(domain.identifier.rawValue, level: "ERROR",
+                        "signal · \(container.rawValue) · \(error.localizedDescription)") }
+                }
+            }
         }
     }
 
@@ -108,7 +124,9 @@ final class ProviderHost {
         guard let manager = NSFileProviderManager(for: domain), let plugins = Bundle.main.builtInPlugInsURL else { throw ProviderBridge.Failure.unavailable }
         guard let service = try await manager.service(named: ProviderBridge.service, for: .rootContainer) else { throw ProviderBridge.Failure.unavailable }
         let connection = try await service.fileProviderConnection()
-        let backend = Backend(domain: id, sync: sync)
+        let backend = Backend(domain: id, sync: sync) { [weak self] folders in
+            self?.signal(domain, containers: folders.map(NSFileProviderItemIdentifier.init(rawValue:)))
+        }
         connection.setCodeSigningRequirement(try ProviderBridge.requirement(for: plugins.appending(path: "DimhopFileProvider.appex")))
         connection.remoteObjectInterface = NSXPCInterface(with: ProviderPeer.self)
         connection.exportedInterface = NSXPCInterface(with: ProviderBackend.self)
@@ -139,6 +157,8 @@ final class ProviderHost {
                 }
             }
             sync.logProvider(id, level: "INFO", "XPC attached")
+            // An earlier inventory notification may have arrived before the extension could call us back.
+            signal(domain)
         } catch { connection.invalidate(); throw error }
     }
 
@@ -175,9 +195,14 @@ final class ProviderHost {
 private final class Backend: NSObject, ProviderBackend {
     let domain: String
     private let sync: SyncCoordinator
+    private let signalFolders: @MainActor (Set<String>) -> Void
     @MainActor private var jobs: [UUID: Task<Void, Never>] = [:]
 
-    init(domain: String, sync: SyncCoordinator) { self.domain = domain; self.sync = sync }
+    init(domain: String, sync: SyncCoordinator, signalFolders: @escaping @MainActor (Set<String>) -> Void) {
+        self.domain = domain
+        self.sync = sync
+        self.signalFolders = signalFolders
+    }
 
     func perform(_ token: UUID, request: Data, input: FileHandle?, output: FileHandle?, withReply reply: @escaping (Data) -> Void) {
         Task { @MainActor in
@@ -186,8 +211,10 @@ private final class Backend: NSObject, ProviderBackend {
                 let dir = FileManager.default.temporaryDirectory.appending(path: "dimhop-provider-" + UUID().uuidString)
                 defer { try? FileManager.default.removeItem(at: dir) }
                 let response: ProviderBridge.Reply
+                var operation = "request"
                 do {
                     let message = try JSONDecoder().decode(ProviderBridge.Request.self, from: request)
+                    operation = message.operation.rawValue + " · " + message.id
                     guard message.domain == domain, message.hasContents == (input != nil), (message.operation == .fetch) == (output != nil) else {
                         throw ProviderBridge.Failure.unsupported
                     }
@@ -201,8 +228,11 @@ private final class Backend: NSObject, ProviderBackend {
                             try Self.copy(input, file)
                         }.valueCancellable()
                     }
-                    response = try await sync.providerRequest(message, transaction: dir)
-                    if message.operation == .list { sync.logProvider(domain, level: "INFO", "list · " + String(response.entries.count) + " items") }
+                    response = try await sync.providerRequest(message, transaction: dir, signalFolders: signalFolders)
+                    if message.operation == .list {
+                        let reset = response.reset.map { " · \($0.removed.count) retired identifiers" } ?? ""
+                        sync.logProvider(domain, level: "INFO", "\(operation) · \(response.entries.count) items" + reset)
+                    }
                     if let output {
                         try await Task.detached {
                             let file = try FileHandle(forReadingFrom: dir.appending(path: "output"))
@@ -213,7 +243,8 @@ private final class Backend: NSObject, ProviderBackend {
                     reply(try JSONEncoder().encode(response))
                 } catch {
                     if !(error is CancellationError) {
-                        sync.logProvider(domain, level: "ERROR", error.localizedDescription)
+                        let detail = (error as? ProviderBridge.Failure)?.rawValue ?? error.localizedDescription
+                        sync.logProvider(domain, level: "ERROR", operation + " · " + detail)
                     }
                     let failure = ProviderBridge.Reply(failure: error as? ProviderBridge.Failure ?? .unavailable)
                     reply((try? JSONEncoder().encode(failure)) ?? Data())

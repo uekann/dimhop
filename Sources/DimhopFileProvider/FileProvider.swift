@@ -55,7 +55,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     }
 
     private func item(_ request: ProviderBridge.Request, input: URL? = nil, output: URL? = nil) async throws -> ProviderItem {
-        guard let entry = try await client.send(request, input: input, output: output).first else { throw ProviderBridge.Failure.missing }
+        guard let entry = try await client.send(request, input: input, output: output).entries.first else { throw ProviderBridge.Failure.missing }
         return ProviderItem(entry)
     }
 

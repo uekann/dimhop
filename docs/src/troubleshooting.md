@@ -8,9 +8,11 @@
 
 「設定…」で対象の接続を確認します。「Finder への登録」にエラーがあれば、アプリケーションフォルダに置いた dimhop を起動し、システム設定の「ログイン項目と機能拡張」でファイルプロバイダの許可を確認します。自分でビルドした場合は、同じビルドで署名した本体と拡張を使います。「Finder で開く」を押し、Finder に「有効にする」と表示されたら選んでください。CloudStorage 内の場所は macOS が作成します。[Finder 連携用ビルド](sync.md#自分でビルドして-finder-に登録する)
 
-## Finder に場所はあるが「読み込み中」が続く
+## dimhop では見えるのに Finder では空になる・読み込みが続く
 
-dimhop の設定で「ログを開く」を押し、接続 ID と同じ名前のログを開きます。`file-provider` の `XPC attached` は Finder 用の拡張と本体が双方向に応答した記録です。`list · 12 items` なら、本体が拡張に12件の一覧を返しています。`XPC reconnect` や `registration` にエラーが続く場合は、本体を終了して更新した dimhop.app を開きます。一覧の要求中に `operations/list` が失敗している場合は、次の節の接続別の診断を使います。
+dimhop の設定で「ログを開く」を押し、表示に問題がある接続 ID のログを開きます。`file-provider · XPC attached` は本体と Finder 用の拡張が通信できた記録です。`list · root · 7 items` なら、Finder にその接続の最上位の7項目を返しています。`list · working-set` は macOS が背景で確認した一覧で、最上位と Finder で開いたフォルダの項目を含みます。子フォルダを開いたときの `list` には、そのフォルダの識別子と件数が出ます。
+
+接続 ID を保ったまま NAS のアドレスなどを変更すると、dimhop は新しい接続先の一覧を確認し、Finder に以前の表示の更新を通知します。`retired identifiers` は以前の接続先に対応していた Finder の識別子の数です。`XPC reconnect` や `registration` のエラーが続く場合は、本体を終了して更新した dimhop.app を開きます。`operations/list` が失敗している場合は次の節で通信状況を確認してください。
 
 ## SFTP がタイムアウトする、一覧にあるファイルだけ開けない
 
