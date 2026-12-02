@@ -12,13 +12,32 @@ import Testing
     defer { try? FileManager.default.removeItem(at: root) }
 
     let settings = root.appending(path: "config.toml")
-    try Data("[general]\nzoxide_path = '/usr/bin/true'\n[sidebar]\nplace = []".utf8).write(to: settings)
+    func writeSettings(translucent: Bool) throws {
+        try Data("""
+        [general]
+        zoxide_path = '/usr/bin/true'
+        [sidebar]
+        translucent = \(translucent)
+        groups = ["場所", "お気に入り"]
+        [[sidebar.place]]
+        group = "場所"
+        name = "書類"
+        path = "\(root.appending(path: "書類").path)"
+        [[sidebar.place]]
+        group = "お気に入り"
+        name = "写真"
+        path = "\(root.appending(path: "写真").path)"
+        """.utf8).write(to: settings)
+    }
+    try writeSettings(translucent: true)
     let store = ConfigurationStore(file: settings)
     let app = DimhopApplication(configuration: store, sync: SyncCoordinator(stateDirectory: root.appending(path: "State")))
     let browser = BrowserWindow(application: app, directory: files, layout: .single)
     let window = try #require(browser.window)
     let frame = NSRect(x: screen.frame.midX - 360, y: screen.frame.midY - 180, width: 720, height: 360)
-    let backdrop = NSWindow(contentRect: frame.insetBy(dx: -18, dy: -18), styleMask: .borderless, backing: .buffered, defer: false)
+    // Keep even the top of the sidebar inside a uniform backdrop across the material's blur radius.
+    let backgroundFrame = frame.insetBy(dx: -100, dy: -100).intersection(screen.frame)
+    let backdrop = NSWindow(contentRect: backgroundFrame, styleMask: .borderless, backing: .buffered, defer: false)
     backdrop.level = .floating
     window.level = NSWindow.Level(rawValue: backdrop.level.rawValue + 1)
     window.setFrame(frame, display: true)
@@ -31,16 +50,20 @@ import Testing
     let host = try #require(split.splitViewItems.last?.viewController as? WorkspaceHost)
     let strip = try #require(host.view.subviews.first { $0.accessibilityIdentifier() == "dimhop.tabs" })
     let navigation = try #require(window.toolbar?.items.first { $0.itemIdentifier.rawValue == "Navigation" }?.view)
+    let sidebar = split.splitViewItems[0].viewController.view
+    let scroll = try #require(sidebar.subviews.compactMap { $0 as? NSScrollView }.first)
+    let outline = try #require(scroll.documentView as? NSOutlineView)
+    let zoom = try #require(window.standardWindowButton(.zoomButton))
     for width: CGFloat in [215, 290] {
         split.splitViewItems[0].minimumThickness = width
         split.splitView.setPosition(width, ofDividerAt: 0)
         window.contentView?.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
         try await Task.sleep(for: .milliseconds(200))
-        let sidebar = split.splitViewItems[0].viewController.view
         let divider = sidebar.convert(sidebar.bounds, to: nil).maxX
         #expect(divider >= width - 1)
-        #expect(sidebar.convert(sidebar.bounds, to: nil).maxY <= window.contentLayoutRect.maxY + 1)
+        #expect(sidebar.convert(sidebar.bounds, to: nil).contains(zoom.convert(zoom.bounds, to: nil)))
+        #expect(abs(scroll.convert(scroll.bounds, to: nil).maxY - window.contentLayoutRect.maxY) < 1)
         let history = navigation.convert(navigation.bounds, to: nil)
         #expect(history.minX >= divider, "History starts at \(history.minX) while the sidebar ends at \(divider)")
     }
@@ -53,34 +76,82 @@ import Testing
     #expect(browser.sidebarVisible)
     let sampleFile = root.appending(path: "sample.png")
 
-    // Sample a few pixels inside the test windows after the Window Server composites them.
-    func redMinusBlue(_ x: CGFloat, _ y: CGFloat) async throws -> CGFloat {
-        let region = "-R\(Int(x)),\(Int(screen.frame.maxY - y)),4,4"
-        let result = try await Subprocess.run(URL(fileURLWithPath: "/usr/sbin/screencapture"),
-                                              ["-x", region, sampleFile.path], timeLimit: 5)
-        _ = try result.checked("screencapture")
-        let bitmap = try #require(NSBitmapImageRep(data: Data(contentsOf: sampleFile)))
-        let color = try #require(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB))
-        return color.redComponent - color.blueComponent
-    }
-
-    func sample(over color: NSColor) async throws -> (back: CGFloat, sidebar: CGFloat, list: CGFloat, tabs: CGFloat) {
+    // One composited frame keeps even single-pixel separators observable at either display scale.
+    func capture(over color: NSColor) async throws -> NSBitmapImageRep {
         backdrop.backgroundColor = color
         backdrop.displayIfNeeded()
         window.displayIfNeeded()
         try await Task.sleep(for: .milliseconds(450))
+        let bounds = backdrop.frame
+        let region = "-R\(Int(bounds.minX)),\(Int(screen.frame.maxY - bounds.maxY)),\(Int(bounds.width)),\(Int(bounds.height))"
+        let result = try await Subprocess.run(URL(fileURLWithPath: "/usr/sbin/screencapture"),
+                                              ["-x", region, sampleFile.path], timeLimit: 5)
+        _ = try result.checked("screencapture")
+        return try #require(NSBitmapImageRep(data: Data(contentsOf: sampleFile)))
+    }
+
+    func pixel(_ bitmap: NSBitmapImageRep, _ x: CGFloat, _ y: CGFloat) throws -> NSColor {
+        let bounds = backdrop.frame
+        let column = Int((x - bounds.minX) * CGFloat(bitmap.pixelsWide) / bounds.width)
+        let row = Int((bounds.maxY - y) * CGFloat(bitmap.pixelsHigh) / bounds.height)
+        return try #require(bitmap.colorAt(x: column, y: row)?.usingColorSpace(.sRGB),
+                            "Screen point (\(x), \(y)) in window \(window.frame) fell outside capture \(bounds).")
+    }
+
+    func sample(over color: NSColor) async throws -> (back: CGFloat, sidebar: CGFloat, list: CGFloat, tabs: CGFloat) {
+        let bitmap = try await capture(over: color)
+        func redMinusBlue(_ x: CGFloat, _ y: CGFloat) throws -> CGFloat {
+            let value = try pixel(bitmap, x, y)
+            return value.redComponent - value.blueComponent
+        }
         let y = frame.minY + 80
         let tabFrame = window.convertToScreen(strip.convert(strip.bounds, to: nil)).intersection(frame)
         try #require(!strip.isHidden && !tabFrame.isEmpty)
-        return (try await redMinusBlue(frame.minX - 12, y), try await redMinusBlue(frame.minX + 65, y),
-                try await redMinusBlue(frame.midX, y), try await redMinusBlue(tabFrame.midX, tabFrame.minY + 4))
+        return try (redMinusBlue(frame.minX - 12, y), redMinusBlue(frame.minX + 65, y),
+                    redMinusBlue(frame.midX, y), redMinusBlue(tabFrame.midX, tabFrame.minY + 4))
+    }
+
+    func applyTranslucency(_ translucent: Bool) throws {
+        let previous = store.value
+        try writeSettings(translucent: translucent)
+        store.reload()
+        browser.updateConfiguration(store.value, previous: previous)
+    }
+
+    func checkContinuousBackground() async throws {
+        let bitmap = try await capture(over: .blue)
+        let button = window.convertToScreen(zoom.convert(zoom.bounds, to: nil))
+        let y = button.midY
+        let controls = try pixel(bitmap, button.maxX + 6, y)
+        let pixelHeight = backdrop.frame.height / CGFloat(bitmap.pixelsHigh)
+        func difference(_ a: NSColor, _ b: NSColor) -> CGFloat {
+            max(abs(a.redComponent - b.redComponent), abs(a.greenComponent - b.greenComponent), abs(a.blueComponent - b.blueComponent))
+        }
+        if browser.sidebarVisible {
+            // Cross the toolbar edge and both section headings through the empty trailing part of the sidebar.
+            try #require(outline.numberOfRows == 4)
+            let lastRow = window.convertToScreen(outline.convert(outline.rect(ofRow: 3), to: nil))
+            let x = lastRow.maxX - 50
+            let rows = stride(from: lastRow.midY, through: y, by: pixelHeight)
+            let colors = try rows.map { try pixel(bitmap, x, $0) }
+            let largestStep = zip(colors, colors.dropFirst()).map(difference).max() ?? 0
+            #expect(largestStep < 0.02, "Unexpected horizontal line in the sidebar.")
+            #expect(try difference(controls, pixel(bitmap, x, lastRow.midY)) < 0.03, "The controls should share the sidebar material.")
+        } else {
+            let directory = try #require(window.toolbar?.items.first { $0.itemIdentifier.rawValue == "Directory" }?.view)
+            let title = window.convertToScreen(directory.convert(directory.bounds, to: nil))
+            #expect(try difference(controls, pixel(bitmap, title.maxX - 7, y)) < 0.02, "The controls should share the toolbar background.")
+        }
+        let edge = window.convertToScreen(window.contentLayoutRect).maxY
+        let x = window.convertToScreen(host.view.convert(host.view.bounds, to: nil)).intersection(frame).midX
+        let toolbar = try pixel(bitmap, x, edge + 5)
+        let nearEdge = stride(from: edge, through: edge + 3, by: pixelHeight)
+        let border = try nearEdge.map { try difference(toolbar, pixel(bitmap, x, $0)) }.max() ?? 0
+        #expect(border > 0.03, "The workspace should have a separator under its toolbar.")
     }
 
     for translucent in [true, false, true] {
-        let previous = store.value
-        try Data("[general]\nzoxide_path = '/usr/bin/true'\n[sidebar]\nplace = []\ntranslucent = \(translucent)".utf8).write(to: settings)
-        store.reload()
-        browser.updateConfiguration(store.value, previous: previous)
+        try applyTranslucency(translucent)
         let red = try await sample(over: .red)
         let blue = try await sample(over: .blue)
         #expect(red.back > 0.5 && blue.back < -0.5)
@@ -92,6 +163,16 @@ import Testing
         }
         #expect(abs(red.list - blue.list) < 0.02)
         #expect(abs(red.tabs - blue.tabs) < 0.02)
+    }
+    for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+        window.appearance = NSAppearance(named: appearance)
+        for translucent in [false, true] {
+            try applyTranslucency(translucent)
+            try await checkContinuousBackground()
+            browser.perform(.toggleSidebar)
+            try await checkContinuousBackground()
+            browser.perform(.toggleSidebar)
+        }
     }
     if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
         let tintedRed = try await sample(over: .red)

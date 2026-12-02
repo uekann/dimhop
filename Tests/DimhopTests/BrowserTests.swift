@@ -949,12 +949,20 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
 }
 
 @Test @MainActor func sidebarUsesTheSystemMaterialAndCanBeMadeOpaque() throws {
-    let sidebar = SidebarController()
-    let config = try Configuration.decode(Data("[sidebar]\ntranslucent = true".utf8))
-    sidebar.update(config)
-    #expect(config.sidebarPlaces == Configuration().sidebarPlaces)
-    let scroll = try #require(sidebar.view as? NSScrollView)
-    #expect(!scroll.drawsBackground)
-    sidebar.update(try Configuration.decode(Data("[sidebar]\ntranslucent = false".utf8)))
-    #expect(scroll.drawsBackground)
+    try withDirectory { root in
+        let settings = root.appending(path: "config.toml")
+        try Data("[sidebar]\ntranslucent = true".utf8).write(to: settings)
+        let store = ConfigurationStore(file: settings)
+        let app = DimhopApplication(configuration: store, sync: .init(stateDirectory: root))
+        let browser = BrowserWindow(application: app, directory: root, layout: .single)
+        let window = try #require(browser.window)
+        #expect(store.value.sidebarPlaces == Configuration().sidebarPlaces)
+        #expect(window.isOpaque == NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
+        let previous = store.value
+        try Data("[sidebar]\ntranslucent = false".utf8).write(to: settings)
+        store.reload()
+        browser.updateConfiguration(store.value, previous: previous)
+        #expect(window.isOpaque)
+        withExtendedLifetime(app) {}
+    }
 }

@@ -313,6 +313,7 @@ final class PaneWorkspace: NSViewController {
 @MainActor
 final class WorkspaceHost: NSViewController {
     private let surface = WorkspaceBackground()
+    private let toolbarSeparator = NSBox()
     private let area = NSView()
     private lazy var paneTop = area.topAnchor.constraint(equalTo: surface.safeAreaLayoutGuide.topAnchor)
     private lazy var immersiveTop = area.topAnchor.constraint(equalTo: surface.topAnchor)
@@ -434,7 +435,14 @@ final class WorkspaceHost: NSViewController {
                 child.leadingAnchor.constraint(equalTo: surface.leadingAnchor).isActive = true
             }
         }
+        toolbarSeparator.boxType = .separator
+        toolbarSeparator.translatesAutoresizingMaskIntoConstraints = false
+        surface.addSubview(toolbarSeparator)
         NSLayoutConstraint.activate([
+            toolbarSeparator.leadingAnchor.constraint(equalTo: surface.leadingAnchor),
+            toolbarSeparator.trailingAnchor.constraint(equalTo: surface.trailingAnchor),
+            toolbarSeparator.bottomAnchor.constraint(equalTo: surface.safeAreaLayoutGuide.topAnchor),
+            toolbarSeparator.heightAnchor.constraint(equalToConstant: 1),
             strip.topAnchor.constraint(equalTo: surface.safeAreaLayoutGuide.topAnchor),
             transferStrip.bottomAnchor.constraint(equalTo: surface.bottomAnchor),
             paneTop, paneBottom
@@ -486,6 +494,7 @@ final class WorkspaceHost: NSViewController {
 
     func setImmersive(_ enabled: Bool) {
         // The full-screen player owns the entire surface, including the auto-hiding title bar area.
+        toolbarSeparator.isHidden = enabled
         if enabled { paneTop.isActive = false; immersiveTop.isActive = true }
         else { immersiveTop.isActive = false; paneTop.isActive = true }
     }

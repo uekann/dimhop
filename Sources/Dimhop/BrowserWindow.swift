@@ -58,7 +58,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         self.application = application
         sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebar)
         let browser = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 950, height: 590),
-                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                backing: .buffered, defer: false)
         super.init(window: browser)
         browser.minSize = NSSize(width: 560, height: 345)
@@ -67,7 +67,8 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         browser.isReleasedWhenClosed = false
         browser.tabbingMode = .disallowed
         browser.collectionBehavior.insert(.fullScreenPrimary)
-        browser.titlebarAppearsTransparent = false
+        browser.titlebarAppearsTransparent = true
+        browser.titlebarSeparatorStyle = .none
         browser.toolbarStyle = .unifiedCompact
         browser.title = "dimhop"
         browser.titleVisibility = .hidden
@@ -84,7 +85,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         sidebarItem.maximumThickness = 335
         sidebarItem.isCollapsed = application.configuration.value.sidebar?.visible == false
         sidebarItem.canCollapse = true
-        sidebarItem.allowsFullHeightLayout = false
+        sidebarItem.allowsFullHeightLayout = true
         let main = NSSplitViewItem(viewController: workspace)
         main.minimumThickness = 285
         container.addSplitViewItem(sidebarItem)

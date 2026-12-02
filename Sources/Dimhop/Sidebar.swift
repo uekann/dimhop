@@ -33,6 +33,7 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
         outline.outlineTableColumn = column
         outline.headerView = nil
         outline.style = .sourceList
+        outline.floatsGroupRows = false
         outline.rowSizeStyle = .default
         outline.backgroundColor = .clear
         outline.focusRingType = .none
@@ -46,7 +47,17 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.documentView = outline
-        view = scroll
+        // Extend the sidebar material under the window controls while keeping rows below the toolbar.
+        let surface = NSView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        surface.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: surface.safeAreaLayoutGuide.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: surface.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: surface.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: surface.bottomAnchor)
+        ])
+        view = surface
     }
 
     var initialWidth: CGFloat {
@@ -58,8 +69,6 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
 
     func update(_ config: Configuration) {
         _ = view
-        scroll.drawsBackground = config.sidebar?.translucent == false
-        scroll.backgroundColor = .windowBackgroundColor
         var groupNames = config.sidebar?.groups ?? [Configuration.favoriteGroup, Configuration.locationGroup]
         var entries: [String: [Node]] = [:]
         for place in config.sidebarPlaces {
