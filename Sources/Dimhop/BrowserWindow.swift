@@ -950,9 +950,10 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             if panes.count > 1 { add([.copyToOtherPane, .moveToOtherPane]) }
             if item.needsDownload {
                 add([.download])
-            } else if item.canRemoveLocalCopy {
+            }
+            if item.canRemoveLocalCopy {
                 add([.removeLocalCopy])
-            } else if item.url.relativePath(in: application.configuration.value.iCloud) != nil && !item.directory {
+            } else if !item.needsDownload, item.url.relativePath(in: application.configuration.value.iCloud) != nil && !item.directory {
                 let label = item.iCloudOnly ? tr("ダウンロード", "Download") : tr("ダウンロードを削除", "Remove Download")
                 menu.addItem(ClosureMenuItem(label) { [weak self] in self?.model.iCloudCopy(item, download: item.iCloudOnly) })
             }
@@ -1052,7 +1053,9 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     private func updatePreview() {
         guard let panel = previewPanel, let preview = panel.contentView as? QLPreviewView else { return }
         let item = model.selected.first { !$0.directory || !$0.remoteOnly }
-        guard previewItem?.id != item?.id || item == nil else { return }
+        if let previous = previewItem, let item, previous.id == item.id {
+            guard preview.previewItem != nil, previous.modified != item.modified || previous.size != item.size else { return }
+        }
         previewItem = item
         previewRequest?.cancel()
         preview.previewItem = nil
@@ -1061,7 +1064,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             return
         }
         panel.title = item.unavailable ? item.name + " — " + tr("ダウンロード中…", "Downloading…") : item.name
-        if !item.unavailable && !item.nativeCloud {
+        if !model.requiresRemoteRead(item) && !item.nativeCloud {
             preview.previewItem = item.url as NSURL
             return
         }

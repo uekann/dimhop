@@ -232,8 +232,12 @@ final class MediaPreviewController: NSViewController {
                     self?.show(preview)
                     preview.reportPosition()
                 case .video(let item):
-                    if item.remoteOnly && sync.supportsRangeReads(for: item.url) {
-                        let source = try await sync.videoSource(for: item.url)
+                    if model.isRemote(item) && sync.supportsRangeReads(for: item.url) {
+                        guard let source = try await sync.videoSource(for: item.url) else {
+                            try Task.checkCancellation()
+                            self?.showVideo(AVURLAsset(url: item.url), loader: nil)
+                            return
+                        }
                         guard let self, !Task.isCancelled else { sync.releaseVideo(source); return }
                         self.releaseVideo = { [weak sync] in sync?.releaseVideo(source) }
                         let loader = RemoteVideoLoader(source: source, file: item.url)

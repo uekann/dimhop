@@ -75,11 +75,11 @@ final class SyncCoordinator: ObservableObject {
         let path: String
     }
     private var listings: [Directory: Task<Void, Never>] = [:]
-    private var listingErrors: [Directory: String] = [:]
+    private var listingErrors: [Directory: (label: String, detail: String)] = [:]
     private var listed: [Directory: Date] = [:]
     private var listedTrees: [Directory: Date] = [:]
     private static let listingLifetime: TimeInterval = 600
-    private lazy var downloads = DownloadRequests<Directory> { [weak self] in self?.revision += 1 }
+    private lazy var downloads = DownloadRequests<Directory, SyncEngine.FetchResult> { [weak self] in self?.revision += 1 }
     private var folderDownloads: [Directory: Int] = [:]
     private let reads = DownloadReadQueue()
     private struct FileRead {
@@ -90,6 +90,7 @@ final class SyncCoordinator: ObservableObject {
     private struct VideoCache {
         let source: RemoteVideoSource
         let file: URL
+        let version: FileStamp
         var viewers = 1
         var completion: Task<Void, Never>?
         var retryAfter = Date.distantPast
@@ -575,6 +576,10 @@ final class SyncCoordinator: ObservableObject {
         inventories[profile.id] ?? [:]
     }
 
+    func cacheInspector(for profile: Configuration.Remote) -> SyncEngine? {
+        try? makeEngine(profile, config: config)
+    }
+
     private func makeEngine(_ profile: Configuration.Remote, config: Configuration) throws -> SyncEngine {
         if let engine = engines[profile.id] { return engine }
         let binary = try Executable.locate("rclone", configured: config.general?.rclone_path)
@@ -658,8 +663,10 @@ final class SyncCoordinator: ObservableObject {
         let current = config
         listings[key] = Task { [weak self] in
             guard let self else { return }
+            var receivedListing = false
             do {
-                let entries = try await makeEngine(profile, config: current).listDirectory(path)
+                let engine = try makeEngine(profile, config: current)
+                let entries = try await engine.listDirectory(path)
                 try Task.checkCancellation()
                 var inventory = inventories[profile.id] ?? [:]
                 let prefix = path.isEmpty ? "" : path + "/"
@@ -690,12 +697,35 @@ final class SyncCoordinator: ObservableObject {
                 listingErrors[key] = nil
                 listed[key] = Date()
                 saveInventory(profile.id)
+                receivedListing = true
+                if force {
+                    revision += 1
+                    let outdated = try await Task.detached(priority: .userInitiated) { try engine.changedCopies(in: entries).outdated }.valueCancellable()
+                    try Task.checkCancellation()
+                    if !outdated.isEmpty {
+                        try await withDownload(title: tr("ダウンロード済みのファイルを更新", "Updating Downloaded Files"), count: outdated.count) { operation in
+                            var firstError: Error?
+                            for path in outdated.sorted() {
+                                try Task.checkCancellation()
+                                let file = profile.root.appending(path: path)
+                                do {
+                                    if FileManager.default.fileExists(atPath: file.path) { _ = try await self.materialize(file) }
+                                } catch is CancellationError { throw CancellationError() }
+                                catch { if firstError == nil { firstError = error } }
+                                operation.finishFile()
+                            }
+                            if let firstError { throw firstError }
+                        }
+                    }
+                }
             } catch is CancellationError {
-                return
+                if Task.isCancelled { return } // A superseding listing owns the dictionary entry.
             } catch {
                 guard !Task.isCancelled else { return }
-                listingErrors[key] = error.localizedDescription
-                log(profile.id, "list", [error.localizedDescription])
+                let label = receivedListing ? tr("保存済みファイルを更新できません", "Could Not Update Downloaded Files")
+                                            : tr("一覧を取得できません", "Could Not List Remote Folder")
+                listingErrors[key] = (label, error.localizedDescription)
+                log(profile.id, receivedListing ? "refresh downloads" : "list", [error.localizedDescription])
             }
             listings[key] = nil
             revision += 1
@@ -710,7 +740,7 @@ final class SyncCoordinator: ObservableObject {
         if listings[key] != nil {
             return hasListing(for: folder, in: profile) ? nil : (tr("リモートの一覧を取得中…", "Loading remote folder…"), nil)
         }
-        if let error = listingErrors[key] { return (tr("一覧を取得できません", "Could Not List Remote Folder"), error) }
+        if let error = listingErrors[key] { return error }
         if listed[key] == nil && !knowsTree(path, in: profile) { return (tr("リモートの一覧を確認中…", "Checking remote folder…"), nil) }
         return nil
     }
@@ -782,7 +812,7 @@ final class SyncCoordinator: ObservableObject {
         }
         let readID = fileReads[key]?.id ?? UUID()
         defer { if !downloads.contains(key), fileReads[key]?.id == readID { fileReads[key] = nil } }
-        let local = try await downloads.request(key) { [self] in
+        let result = try await downloads.request(key) { [self] in
             defer { if fileReads[key]?.id == readID { fileReads[key] = nil } }
             do {
                 let engine = try makeEngine(profile, config: config)
@@ -790,28 +820,31 @@ final class SyncCoordinator: ObservableObject {
                     try await Task.detached(priority: .userInitiated) { try await engine.fetch(path) }.valueCancellable()
                 }
                 try Task.checkCancellation()
-                if let version = result.downloaded, version != remote, inventories[profile.id]?[path] == remote {
+                if let version = result.version, version != remote, inventories[profile.id]?[path] == remote {
                     inventories[profile.id]?[path] = version
                     saveInventory(profile.id)
                 }
                 pinnedPaths[key] = Date().addingTimeInterval(120)
-                if !paused.contains(profile.id) { queued.insert(profile.id); startSyncWorkers() }
-                return result.url
+                if result.newlyMaterialized, !paused.contains(profile.id) { queued.insert(profile.id); startSyncWorkers() }
+                return result
             } catch {
                 if !Task.isCancelled, !(error is CancellationError) { log(profile.id, "download", [error.localizedDescription]) }
                 throw error
             }
         }
-        if notifyFinder, config.remotes.contains(profile), let version = inventories[profile.id]?[path] {
+        if notifyFinder, config.remotes.contains(profile), let version = result.version, inventories[profile.id]?[path] == version {
             providerResidencyChanged?(profile, path, version, true)
         }
-        return local
+        return result.url
     }
 
     func supportsRangeReads(for file: URL) -> Bool { profile(for: file)?.type != .rsync }
 
-    func videoSource(for file: URL) async throws -> RemoteVideoSource {
-        guard gate == .open else { throw DimhopError(gate.message) }
+    func videoSource(for file: URL) async throws -> RemoteVideoSource? {
+        guard gate == .open else {
+            if FileManager.default.fileExists(atPath: file.path) { return nil }
+            throw DimhopError(gate.message)
+        }
         guard let profile = profile(for: file), let relative = file.relativePath(in: profile.root),
               !mutatingProfiles.contains(profile.id),
               let stamp = files(for: profile)[relative], stamp.isDirectory != true else {
@@ -819,27 +852,30 @@ final class SyncCoordinator: ObservableObject {
         }
         let path = files(for: profile).remoteSpelling(of: relative)
         let key = Directory(profile: profile.id, path: path)
-        if let saved = retainVideo(key) { return saved }
         let settings = config
         let engine = try makeEngine(profile, config: settings)
         do {
-            let source = try await reads.run(.preview) { try await engine.videoSource(path, reads: reads) }
+            let playback = try await reads.run(.preview) { try await engine.videoPlayback(path, reads: reads) }
             try Task.checkCancellation()
             guard settings == config, gate == .open, !mutatingProfiles.contains(profile.id) else { throw CancellationError() }
-            if let saved = retainVideo(key) { return saved }
-            videos[key] = VideoCache(source: source, file: file)
+            if let version = playback.version, version != stamp, inventories[profile.id]?[path] == stamp {
+                inventories[profile.id]?[path] = version
+                saveInventory(profile.id)
+                revision += 1
+            }
+            guard let source = playback.source, let version = playback.version else { return nil }
+            if let saved = videos[key], saved.version == version {
+                videos[key]?.viewers += 1
+                saved.completion?.cancel()
+                return saved.source
+            }
+            videos[key]?.completion?.cancel()
+            videos[key] = VideoCache(source: source, file: file, version: version)
             return source
         } catch {
             if !Task.isCancelled, !(error is CancellationError) { log(profile.id, "video", [error.localizedDescription]) }
             throw error
         }
-    }
-
-    private func retainVideo(_ key: Directory) -> RemoteVideoSource? {
-        guard let saved = videos[key] else { return nil }
-        videos[key]?.viewers += 1
-        saved.completion?.cancel()
-        return saved.source
     }
 
     func releaseVideo(_ source: RemoteVideoSource) {
@@ -865,8 +901,7 @@ final class SyncCoordinator: ObservableObject {
                 revision += 1
                 startVideoCompletion()
             }
-            guard await video.source.hasBytes, inventories[key.profile]?[key.path] != nil,
-                  !FileManager.default.fileExists(atPath: video.file.path) else {
+            guard await video.source.hasBytes, inventories[key.profile]?[key.path] == video.version else {
                 if videos[key]?.viewers == 0 { videos[key] = nil }
                 return
             }
@@ -881,8 +916,8 @@ final class SyncCoordinator: ObservableObject {
                 }
                 guard videos[key]?.source === video.source else { return }
                 pinnedPaths[key] = Date().addingTimeInterval(120)
-                if let profile = profile(for: video.file), let version = inventories[key.profile]?[key.path] {
-                    providerResidencyChanged?(profile, key.path, version, true)
+                if let profile = profile(for: video.file), inventories[key.profile]?[key.path] == video.version {
+                    providerResidencyChanged?(profile, key.path, video.version, true)
                 }
                 if videos[key]?.viewers == 0 { videos[key] = nil }
             } catch {
@@ -933,9 +968,12 @@ final class SyncCoordinator: ObservableObject {
         try await Task.detached(priority: .userInitiated) { try engine.prepareFolders(directories) }.valueCancellable()
         try Task.checkCancellation()
         pinnedPaths[key] = Date().addingTimeInterval(7200)
-        let missing = entries.filter { $0.value.isDirectory != true }.keys.sorted().filter { relative in
-            !FileManager.default.fileExists(atPath: profile.root.appending(path: relative).path)
-        }
+        let missing = try await Task.detached(priority: .userInitiated) {
+            let outdated = try engine.changedCopies(in: entries).outdated
+            return entries.filter { $0.value.isDirectory != true }.keys.sorted().filter { relative in
+                outdated.contains(relative) || !FileManager.default.fileExists(atPath: profile.root.appending(path: relative).path)
+            }
+        }.valueCancellable()
         operation.addFiles(missing.count - 1)
         try await withThrowingTaskGroup(of: Void.self) { group in
             var remaining = missing.makeIterator()
@@ -1269,7 +1307,8 @@ final class SyncCoordinator: ObservableObject {
         guard !item.directory, let kind = MediaSelection.Kind(item.url), kind != .pdf else { return nil }
         let remote = profile(for: item.url)
         if item.iCloudOnly || (remote == nil && ICloudTransfers.isDataless(item.url)) { return nil }
-        if item.remoteOnly, gate != .open { return nil }
+        let useRemote = item.remoteOnly || item.syncStorage == .outdated
+        if useRemote, gate != .open { return nil }
         let key = MediaThumbnail.cacheName(for: item, identity: remote.flatMap { thumbnailIdentities[$0.id] } ?? "")
         if let cached = thumbnails.object(forKey: key as NSString) { return cached }
         let dir = remote.map { stateDirectory.appending(path: "Thumbnails/" + $0.id) } ??
@@ -1281,7 +1320,7 @@ final class SyncCoordinator: ObservableObject {
             do {
                 var data = await Task.detached(priority: .utility) { try? Data(contentsOf: cache) }.value
                 if data == nil {
-                    if let remote, item.remoteOnly {
+                    if let remote, useRemote {
                         guard let path = item.url.relativePath(in: remote.root), let stamp = files(for: remote)[path] else { return nil }
                         let name = files(for: remote).remoteSpelling(of: path)
                         data = try await makeEngine(remote, config: config).thumbnail(name, stamp: stamp, reads: reads)
@@ -1464,7 +1503,7 @@ final class SyncCoordinator: ObservableObject {
             }
             try await withDownload(title: tr("ダウンロード ", "Downloading ") + original.name, count: 1) { _ in
                 if self.files(for: profile)[source] == version,
-                   cached == .missing || self.downloads.contains(Directory(profile: id, path: source)) {
+                   cached == .missing || cached == .outdated || self.downloads.contains(Directory(profile: id, path: source)) {
                     _ = try await self.materialize(local, notifyFinder: false)
                     if try await copyCached() == .copied { return }
                 }

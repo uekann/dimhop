@@ -112,11 +112,11 @@ final class DownloadOperation {
 }
 
 @MainActor
-final class DownloadRequests<Key: Hashable & Sendable> {
+final class DownloadRequests<Key: Hashable & Sendable, Value: Sendable> {
     private struct Request {
         let id: UUID
         let job: Task<Void, Never>
-        var clients: [UUID: CheckedContinuation<URL, Error>]
+        var clients: [UUID: CheckedContinuation<Value, Error>]
     }
 
     private var requests: [Key: Request] = [:]
@@ -132,18 +132,18 @@ final class DownloadRequests<Key: Hashable & Sendable> {
     func contains(_ key: Key) -> Bool { requests[key] != nil }
     func contains(where predicate: (Key) -> Bool) -> Bool { requests.keys.contains(where: predicate) }
 
-    func request(_ key: Key, start: @escaping @MainActor () async throws -> URL) async throws -> URL {
+    func request(_ key: Key, start: @escaping @MainActor () async throws -> Value) async throws -> Value {
         let client = UUID()
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            let result: URL = try await withCheckedThrowingContinuation { continuation in
+            let result: Value = try await withCheckedThrowingContinuation { continuation in
                 if requests[key] != nil {
                     requests[key]?.clients[client] = continuation
                     return
                 }
                 let id = UUID()
                 let job = Task { [weak self] in
-                    let result: Result<URL, Error>
+                    let result: Result<Value, Error>
                     do { result = .success(try await start()) }
                     catch { result = .failure(error) }
                     guard let self, requests[key]?.id == id,

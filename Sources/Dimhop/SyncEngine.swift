@@ -111,6 +111,53 @@ struct SyncEngine: Sendable {
     var lookupPassword: @Sendable (Configuration.Remote) throws -> String? = { try Credentials.password(for: $0) }
     private var fm: FileManager { .default }
     var journalFile: URL { stateDirectory.appending(path: "\(profile.id).json") }
+    private let cacheRecords = CacheRecords()
+
+    // The browser may redraw repeatedly during a transfer. Journal writes are atomic replacements.
+    private final class CacheRecords: @unchecked Sendable {
+        private struct Revision: Equatable {
+            let inode: ino_t
+            let stamp: FileStamp
+            init?(_ url: URL) {
+                var metadata = stat()
+                guard lstat(url.path, &metadata) == 0 else { return nil }
+                inode = metadata.st_ino
+                stamp = .regular(metadata)
+            }
+        }
+        private let lock = NSLock()
+        private var journal: (Revision, SyncJournal)?
+        private var receipts: (Revision, [String: DownloadReceipt])?
+
+        func read(_ url: URL, identity: String) throws -> SyncJournal {
+            try lock.withLock {
+                guard let revision = Revision(url) else {
+                    journal = nil
+                    return try SyncJournal.read(at: url, identity: identity)
+                }
+                if let (previous, value) = journal, previous == revision, value.identity == identity { return value }
+                let value = try SyncJournal.read(at: url, identity: identity)
+                journal = (revision, value)
+                return value
+            }
+        }
+
+        func readReceipts(in directory: URL) throws -> [String: DownloadReceipt] {
+            try lock.withLock {
+                guard let revision = Revision(directory) else { receipts = nil; return [:] }
+                if let (previous, value) = receipts, previous == revision { return value }
+                var value: [String: DownloadReceipt] = [:]
+                for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+                    try Task.checkCancellation()
+                    if let data = try? Data(contentsOf: file), let receipt = try? JSONDecoder().decode(DownloadReceipt.self, from: data) {
+                        value[receipt.path] = receipt
+                    }
+                }
+                receipts = (revision, value)
+                return value
+            }
+        }
+    }
 
     static func validRelative(_ path: String) -> Bool {
         !path.isEmpty && !path.contains("\0") && path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy {
@@ -532,35 +579,35 @@ struct SyncEngine: Sendable {
         }
     }
 
-    func videoSource(_ path: String, reads: DownloadReadQueue) async throws -> RemoteVideoSource {
+    func videoPlayback(_ path: String, reads: DownloadReadQueue) async throws -> (source: RemoteVideoSource?, version: FileStamp?) {
         guard Self.validRelative(path), !Self.ignored(path) else { throw changed(path) }
         let file = try safeFile(in: profile.root.canonicalDirectory, path: path)
+        let before = try self.stamp(file)
+        let saved = try before.flatMap { try verifiedVersion(of: path, local: $0) }
+        if before != nil && saved == nil { return (nil, nil) }
         let endpoint = try await endpoint()
         guard let (name, stamp) = try await remoteFile(path, endpoint), stamp.size > 0 else { throw changed(path) }
+        if saved == stamp, try self.stamp(file) == before { return (nil, stamp) }
         let parent = file.deletingLastPathComponent()
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
         let temporary = parent.appending(path: ".dimhop-partial-\(UUID())")
-        return try RemoteVideoSource(length: stamp.size, temporary: temporary) { offset, count, priority in
+        let source = try RemoteVideoSource(length: stamp.size, temporary: temporary) { offset, count, priority in
             try await reads.run(priority) {
                 try await endpoint.client.bytes(fs: endpoint.prefix, path: name, offset: offset, count: count)
             }
         } install: { completed in
-            if try self.stamp(file) != nil { return file }
             guard try await reads.run(.background, { try await remoteStamp(name, endpoint) }) == stamp else {
                 throw RemoteVideoSource.Stale()
             }
             try Task.checkCancellation()
+            if let current = try self.stamp(file), try verifiedVersion(of: path, local: current) == stamp { return file }
+            guard try self.stamp(file) == before else { throw RemoteVideoSource.Stale() }
             try fm.setAttributes([.modificationDate: stamp.date], ofItemAtPath: completed.path)
-            let local: FileStamp
-            do {
-                local = try installDownloaded(completed, at: file, expectedRemote: stamp, expectedLocal: nil)
-            } catch {
-                if try self.stamp(file) != nil { return file }
-                throw error
-            }
+            let local = try installDownloaded(completed, at: file, expectedRemote: stamp, expectedLocal: before)
             try recordDownload(name, local: local, remote: stamp, now: Date())
             return file
         }
+        return (source, stamp)
     }
 
     private func transfer(_ file: URL, path: String, uploading: Bool, endpoint: Endpoint, size: Int64) async throws {
@@ -629,15 +676,12 @@ struct SyncEngine: Sendable {
         let file = try safeFile(in: profile.root.canonicalDirectory, path: path)
         let identity = profile.identity(icloud: iCloud)
         var journal = try SyncJournal.read(at: journalFile, identity: identity)
-        let entry = journal.entries[path]
         let location = downloadReceipt(path)
-        let receipt = (try? Data(contentsOf: location)).flatMap { try? JSONDecoder().decode(DownloadReceipt.self, from: $0) }
-        let verifiedReceipt = receipt.flatMap { $0.identity == identity && $0.path == path ? $0 : nil }
         let local = try stamp(file)
-        let receiptMatches = verifiedReceipt != nil && verifiedReceipt?.local == local
-        let remote = receiptMatches ? verifiedReceipt?.remote : entry?.remote
-        guard let remote, remote.isDirectory != true, expectedRemote == nil || expectedRemote == remote,
-              local == nil || receiptMatches || (entry?.conflict == false && entry?.local == local) else {
+        let verified = try local.flatMap { try verifiedVersion(of: path, local: $0) { journal } }
+        // A newer server revision does not turn the unedited older download into a local edit.
+        guard let remote = expectedRemote ?? verified ?? journal.entries[path]?.remote, remote.isDirectory != true,
+              local == nil || verified != nil else {
             throw DimhopError(tr("同期済みのコピーを確認できません。", "Could not verify a synced copy.") + " · " + path)
         }
         guard let local else { return (path, remote) }
@@ -680,15 +724,41 @@ struct SyncEngine: Sendable {
         return entry?.conflict == false && entry?.local == local ? entry?.remote : nil
     }
 
-    enum CacheCopy { case copied, missing, unverified }
+    private func verifiedVersion(of path: String, local: FileStamp) throws -> FileStamp? {
+        try verifiedVersion(of: path, local: local) { try cacheRecords.read(journalFile, identity: profile.identity(icloud: iCloud)) }
+    }
+
+    /// Compare the listed versions with the last verified copies. Touch only potentially stale files on disk.
+    func changedCopies(in inventory: [String: FileStamp], under directory: String = "") throws -> (outdated: Set<String>, edited: Set<String>) {
+        var outdated = Set<String>(), edited = Set<String>()
+        guard !inventory.isEmpty else { return (outdated, edited) }
+        let identity = profile.identity(icloud: iCloud)
+        let journal = try cacheRecords.read(journalFile, identity: identity)
+        let receipts = try cacheRecords.readReceipts(in: receiptsDirectory)
+        let prefix = directory.isEmpty ? "" : directory + "/"
+        let root = profile.root.canonicalDirectory
+        for (path, listed) in inventory where path.hasPrefix(prefix) && listed.isDirectory != true {
+            try Task.checkCancellation()
+            let entry = journal.entries[path]
+            let receipt = receipts[path].flatMap { $0.identity == identity ? $0 : nil }
+            guard entry?.conflict == true || (entry?.local != nil && entry?.remote != listed) ||
+                    (receipt != nil && receipt?.remote != listed) else { continue }
+            guard let file = try? safeFile(in: root, path: path), let local = try? stamp(file) else { continue }
+            if let saved = try verifiedVersion(of: path, local: local, journal: { journal }) {
+                if saved != listed { outdated.insert(path) }
+            } else { edited.insert(path) }
+        }
+        return (outdated, edited)
+    }
+
+    enum CacheCopy { case copied, missing, outdated, unverified }
 
     /// The system takes ownership of the returned contents. Give it an independent copy of the requested version.
     func copyProviderCache(_ path: String, version: FileStamp, to destination: URL) throws -> CacheCopy {
         let file = try safeFile(in: profile.root.canonicalDirectory, path: path)
         guard let local = try stamp(file) else { return .missing }
-        guard try verifiedVersion(of: path, local: local, journal: {
-            try SyncJournal.read(at: journalFile, identity: profile.identity(icloud: iCloud))
-        }) == version else { return .unverified }
+        guard let saved = try verifiedVersion(of: path, local: local) else { return .unverified }
+        guard saved == version else { return .outdated }
         try Task.checkCancellation()
         try fm.copyItem(at: file, to: destination)
         guard try stamp(file) == local, try stamp(destination) == local else {
@@ -760,23 +830,33 @@ struct SyncEngine: Sendable {
         }
     }
 
-    func fetch(_ path: String, now: Date = Date()) async throws -> (url: URL, downloaded: FileStamp?) {
+    struct FetchResult: Sendable {
+        let url: URL
+        let version: FileStamp?
+        var newlyMaterialized = false
+    }
+
+    func fetch(_ path: String, now: Date = Date()) async throws -> FetchResult {
         let file = try safeFile(in: profile.root.canonicalDirectory, path: path)
-        if try stamp(file) != nil { return (file, nil) }
+        let before = try stamp(file)
+        let saved = try before.flatMap { try verifiedVersion(of: path, local: $0) }
+        if before != nil && saved == nil { return FetchResult(url: file, version: nil) }
         let endpoint = try await endpoint()
         guard let (remotePath, remote) = try await remoteFile(path, endpoint) else {
             throw DimhopError(tr("同期先にファイルがありません。", "The remote file is unavailable.") + " · " + path)
         }
+        if saved == remote, try stamp(file) == before { return FetchResult(url: file, version: remote) }
         let local: FileStamp
-        do { local = try await download(remotePath, to: file, from: endpoint, expectedRemote: remote, expectedLocal: nil) }
+        do { local = try await download(remotePath, to: file, from: endpoint, expectedRemote: remote, expectedLocal: before) }
         catch {
             try Task.checkCancellation()
-            // A Finder reconciliation or a local edit can install the file while the transfer is in flight.
-            if try stamp(file) != nil { return (file, nil) }
+            if let current = try stamp(file), current != before, try verifiedVersion(of: path, local: current) == remote {
+                return FetchResult(url: file, version: remote)
+            }
             throw error
         }
         try recordDownload(remotePath, local: local, remote: remote, now: now)
-        return (file, remote)
+        return FetchResult(url: file, version: remote, newlyMaterialized: before == nil)
     }
 
     private func recordDownload(_ path: String, local: FileStamp, remote: FileStamp, now: Date) throws {
@@ -1040,7 +1120,8 @@ struct SyncEngine: Sendable {
                 case let (local?, remote?):
                     let localChanged = old?.local != local
                     let remoteChanged = old?.remote != remote
-                    if localChanged && remoteChanged {
+                    if old?.conflict == true && !localChanged && !remoteChanged { continue }
+                    if old?.conflict == true || (localChanged && remoteChanged) {
                         if local.size == remote.size, try await haveSameContents(file, path: path, endpoint) {
                             guard try await remoteStamp(path, endpoint) == remote, try stamp(file) == local else { throw changed(path) }
                             journal.entries[path] = .init(local: local, remote: remote, downloaded: old?.downloaded)

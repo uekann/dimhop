@@ -4,7 +4,7 @@ import Darwin
 import Foundation
 
 struct BrowserItem: Identifiable, Equatable, Sendable {
-    enum Storage: Sendable { case localOnly, remoteOnly, available, downloading, uploading, checking }
+    enum Storage: Sendable { case localOnly, remoteOnly, available, outdated, edited, downloading, uploading, checking }
     let url: URL
     var directory: Bool
     var size: Int64?
@@ -30,12 +30,14 @@ struct BrowserItem: Identifiable, Equatable, Sendable {
         if let syncStorage { return syncStorage }
         return unavailable ? .remoteOnly : .available
     }
-    var needsDownload: Bool { unavailable || (directory && (syncStorage == .remoteOnly || syncStorage == .checking)) }
-    var canRemoveLocalCopy: Bool { !directory && !nativeCloud && storage == .available }
+    var needsDownload: Bool { unavailable || syncStorage == .outdated || (directory && (syncStorage == .remoteOnly || syncStorage == .checking)) }
+    var canRemoveLocalCopy: Bool { !directory && !nativeCloud && (storage == .available || storage == .outdated) }
 
     var storageLabel: String {
         switch storage {
-        case .checking: return tr("フォルダ内の保存状態を確認中", "Checking folder availability")
+        case .checking: return tr("保存状態を確認中", "Checking availability")
+        case .outdated: return tr("同期先に更新があります", "Newer Remote Version Available")
+        case .edited: return tr("ローカルに未同期の変更があります", "Unsynced Local Changes")
         case .localOnly: return tr("この Mac のみ", "On This Mac Only")
         case .remoteOnly: return directory && !unavailable ? tr("未取得の項目があります", "Contains Undownloaded Items") : tr("クラウド上のみ", "Cloud Only")
         case .available: return tr("同期先とこの Mac にあります", "Available Locally and Remotely")
@@ -372,7 +374,7 @@ final class BrowserModel: ObservableObject {
             var item = original
             let path = prefix + item.name
             item.uploading = sync.isUploading(path, in: profile, directory: item.directory)
-            if !item.directory && !item.remoteOnly && known[path] != nil { item.syncStorage = .available }
+            if item.syncStorage == .localOnly && !item.directory && known[path] != nil { item.syncStorage = .available }
             return item
         }
         if updated != items { items = updated }
@@ -471,7 +473,7 @@ final class BrowserModel: ObservableObject {
 
     func open(_ item: BrowserItem) {
         if item.directory { visit(item.url); return }
-        if !item.unavailable { openFile(item.url); return }
+        if !requiresRemoteRead(item) { openFile(item.url); return }
         Task { [weak self] in
             guard let self else { return }
             do { openFile(try await localURL(for: item)) }
@@ -486,6 +488,13 @@ final class BrowserModel: ObservableObject {
 
     func localURLsForPreview(_ items: [BrowserItem]) async throws -> [URL] {
         try await withLocalURLs(for: items, priority: .preview) { files, _ in files }
+    }
+
+    func requiresRemoteRead(_ item: BrowserItem) -> Bool {
+        if !item.directory, !item.nativeCloud, !item.unavailable, let sync, sync.remotePath(item.url) {
+            return sync.gate == .open
+        }
+        return item.needsDownload
     }
 
     private func withLocalURLs<T>(for items: [BrowserItem], title: String? = nil, copyCount: Int = 0,
@@ -503,10 +512,11 @@ final class BrowserModel: ObservableObject {
             }.value
         } else { items }
         try Task.checkCancellation()
-        let needed = items.filter(\.needsDownload)
+        let needed = items.filter(requiresRemoteRead)
         guard let first = needed.first else { return try await use(items.map(\.url), nil) }
         guard let sync else { throw DimhopError(tr("同期先に接続できません", "Remote storage unavailable")) }
-        let label = title ?? (needed.count == 1 && first.iCloudOnly ? ICloudTransfers.Direction.download.title(for: first.url) :
+        let label = title ?? (!needed.contains(where: \.needsDownload) ? tr("同期先の更新を確認", "Checking Remote Versions") :
+            needed.count == 1 && first.iCloudOnly ? ICloudTransfers.Direction.download.title(for: first.url) :
             needed.count == 1 ? tr("ダウンロード \(first.name)", "Downloading \(first.name)") :
             tr("\(needed.count) 項目をダウンロード", "Downloading \(needed.count) items"))
         return try await sync.withDownload(title: label, count: needed.count + copyCount, priority: priority) { [self] operation in
@@ -519,7 +529,7 @@ final class BrowserModel: ObservableObject {
     private func resolve(_ item: BrowserItem, sync: SyncCoordinator, operation: DownloadOperation,
                          priority: DownloadPriority) async throws -> URL {
         try Task.checkCancellation()
-        guard item.needsDownload else { return item.url }
+        guard requiresRemoteRead(item) else { return item.url }
         if item.directory && item.nativeCloud { return try await sync.iCloud.downloadFolder(item.url, operation: operation) }
         if item.directory && !item.iCloudOnly {
             return try await sync.materializeFolder(item.url, operation: operation)
@@ -609,6 +619,10 @@ final class BrowserModel: ObservableObject {
     }
 
     func download(_ items: [BrowserItem]) {
+        if let sync, sync.gate != .open, items.contains(where: { $0.needsDownload && sync.remotePath($0.url) }) {
+            error = sync.gate.message
+            return
+        }
         Task { [weak self] in
             guard let self else { return }
             do { try await withLocalURLs(for: items) { _, _ in } }
@@ -1104,6 +1118,7 @@ final class BrowserModel: ObservableObject {
         let profile = remoteProfile(for: active.directory)
         let inventory = profile.flatMap { sync?.files(for: $0) } ?? [:]
         let trees = profile.flatMap { sync?.treePaths(for: $0) } ?? []
+        let inspector = profile.flatMap { sync?.cacheInspector(for: $0) }
         let hidden = showHidden
         let sort = self.sort
         let key = DirectoryListingCache.Key(directory: active.directory, query: active.search, hidden: hidden)
@@ -1121,7 +1136,7 @@ final class BrowserModel: ObservableObject {
                 let folder = stamp.isDirectory == true
                 return BrowserItem(url: url, directory: folder, size: folder ? nil : stamp.size,
                                    modified: folder ? nil : stamp.date, remoteOnly: !resident, managed: true,
-                                   syncStorage: !resident ? .remoteOnly : (folder ? .checking : .available))
+                                   syncStorage: !resident ? .remoteOnly : .checking)
             }
         }
         let iCloud = settings.iCloud
@@ -1135,7 +1150,7 @@ final class BrowserModel: ObservableObject {
         scan = Task { [weak self] in
             let read = Task.detached(priority: .userInitiated) {
                 try Self.list(active.directory, search: active.search, hidden: hidden, order: sort.column, ascending: sort.ascending,
-                              mirror: profile?.root, inventory: inventory, knownTrees: trees, iCloud: iCloud)
+                              mirror: profile?.root, inventory: inventory, knownTrees: trees, iCloud: iCloud, cacheInspector: inspector)
             }
             do {
                 let rows = try await withTaskCancellationHandler {
@@ -1202,12 +1217,13 @@ final class BrowserModel: ObservableObject {
         let profile = remoteProfile(for: directory)
         let inventory = profile.flatMap { sync?.files(for: $0) } ?? [:]
         let trees = profile.flatMap { sync?.treePaths(for: $0) } ?? []
+        let inspector = profile.flatMap { sync?.cacheInspector(for: $0) }
         let hidden = showHidden
         let sort = self.sort
         let iCloud = settings.iCloud
         return Task.detached(priority: .userInitiated) {
             try Self.list(directory, search: "", hidden: hidden, order: sort.column, ascending: sort.ascending,
-                          mirror: profile?.root, inventory: inventory, knownTrees: trees, iCloud: iCloud)
+                          mirror: profile?.root, inventory: inventory, knownTrees: trees, iCloud: iCloud, cacheInspector: inspector)
         }
     }
 
@@ -1217,7 +1233,8 @@ final class BrowserModel: ObservableObject {
     }
 
     nonisolated static func list(_ directory: URL, search: String, hidden: Bool, order: Column, ascending: Bool,
-                                 mirror: URL?, inventory: [String: FileStamp], knownTrees: Set<String> = [], iCloud: URL? = nil) throws -> [BrowserItem] {
+                                 mirror: URL?, inventory: [String: FileStamp], knownTrees: Set<String> = [], iCloud: URL? = nil,
+                                 cacheInspector: SyncEngine? = nil) throws -> [BrowserItem] {
         let fm = FileManager.default
         var keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey, .fileSizeKey,
                                          .contentModificationDateKey, .addedToDirectoryDateKey, .creationDateKey, .localizedTypeDescriptionKey]
@@ -1254,6 +1271,8 @@ final class BrowserModel: ObservableObject {
 
         if let mirror, let relative = directory.relativePath(in: mirror) {
             let prefix = relative.isEmpty ? "" : relative + "/"
+            let inspector = found.isEmpty ? nil : cacheInspector
+            let changes = try inspector?.changedCopies(in: inventory, under: relative) ?? (outdated: [], edited: [])
             var remoteNames = Set<String>()
             var missingChildren = Set<String>()
             for (path, stamp) in inventory where path.hasPrefix(prefix) {
@@ -1267,7 +1286,7 @@ final class BrowserModel: ObservableObject {
                 if rest.count > 1, found[name]?.remoteOnly == false, !missingChildren.contains(name) {
                     let child = mirror.appending(path: path)
                     var isDir: ObjCBool = false
-                    if !fm.fileExists(atPath: child.path, isDirectory: &isDir) || isDir.boolValue != (stamp.isDirectory == true) {
+                    if changes.outdated.contains(path) || !fm.fileExists(atPath: child.path, isDirectory: &isDir) || isDir.boolValue != (stamp.isDirectory == true) {
                         missingChildren.insert(name)
                     }
                 }
@@ -1280,6 +1299,16 @@ final class BrowserModel: ObservableObject {
             }
             for name in remoteNames where found[name]?.remoteOnly == false {
                 let candidate = prefix + name
+                if changes.edited.contains(candidate) {
+                    found[name]?.syncStorage = .edited
+                    continue
+                }
+                if changes.outdated.contains(candidate), let remote = inventory[candidate] {
+                    found[name]?.syncStorage = .outdated
+                    found[name]?.size = remote.size
+                    found[name]?.modified = remote.date
+                    continue
+                }
                 let known = knownTrees.contains { $0.isEmpty || candidate == $0 || candidate.hasPrefix($0 + "/") }
                 let missing = found[name]?.directory == true && (!known || missingChildren.contains(name))
                 found[name]?.syncStorage = missing ? .remoteOnly : .available

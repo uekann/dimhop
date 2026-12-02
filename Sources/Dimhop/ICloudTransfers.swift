@@ -25,7 +25,7 @@ final class ICloudTransfers {
     @Published private(set) var revision = 0
     @Published private(set) var progress: [URL: FileTransferProgress] = [:]
     private(set) var directions: [URL: Direction] = [:]
-    private let requests = DownloadRequests<URL>()
+    private let requests = DownloadRequests<URL, URL>()
     private var generations: [URL: UUID] = [:]
     private var grouped: [URL: [UUID: DownloadOperation]] = [:]
     private var hiddenDownloads = Set<URL>()

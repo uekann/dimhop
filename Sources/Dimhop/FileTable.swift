@@ -501,6 +501,8 @@ extension BrowserItem {
         case .uploading: "arrow.up.circle.fill"
         case .downloading: "arrow.down.circle.fill"
         case .remoteOnly: "icloud.and.arrow.down"
+        case .outdated: "arrow.triangle.2.circlepath.icloud"
+        case .edited: "pencil.circle"
         case .checking: "icloud"
         case .localOnly: "laptopcomputer"
         case .available, nil: "checkmark.icloud"

@@ -152,7 +152,7 @@ private func waitForSyncState(_ description: String, _ condition: () -> Bool) as
     let sync = SyncCoordinator(stateDirectory: fixture.engine.stateDirectory)
     sync.configure(Configuration(general: .init(rclone_path: fixture.engine.executable.path, icloud_path: fixture.remote.path), remote: [fixture.engine.profile]))
     try await waitForSyncState("video in remote listing") { sync.remotePath(localFile) }
-    let source = try await sync.videoSource(for: localFile)
+    let source = try #require(try await sync.videoSource(for: localFile))
     #expect(try await source.bytes(at: Int64(size * 2), until: source.length) == Data([19]))
     #expect(!FileManager.default.fileExists(atPath: localFile.path))
     sync.releaseVideo(source)
@@ -534,6 +534,9 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
     let folder = fixture.root.appending(path: "Conflicts/mirror")
     let backup = try #require(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
     #expect(try Data(contentsOf: backup.appending(path: "conflict.txt")) == Data("wxyz".utf8))
+    try Data("another external edit".utf8).write(to: remote)
+    #expect(try await fixture.engine.run().conflicts == 1)
+    #expect(try Data(contentsOf: local) == Data("abcd".utf8))
 }
 
 @Test @MainActor func remoteOperationsPreserveTheListedUnicodeSpelling() async throws {
@@ -659,6 +662,194 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
     try fm.removeItem(at: remote)
     #expect(throws: DimhopError.self) { try offline.removeLocalCopy(path) }
     #expect(try Data(contentsOf: local) == different)
+}
+
+@Test @MainActor func externalRemoteEditsRefreshOnOpenAndCommandR() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let fs = FileManager.default
+    let profile = f.engine.profile
+    let first = Data("aaaa".utf8), second = Data("bbbb".utf8), localEdit = Data("unsent".utf8)
+    let originalDate = Date(timeIntervalSince1970: 1_700_000_100)
+    let updatedDate = originalDate.addingTimeInterval(-60) // A restore from backup can move the modification date backwards.
+    func writeRemote(_ name: String, _ contents: Data, _ date: Date) throws {
+        let file = f.remote.appending(path: name)
+        try contents.write(to: file)
+        try fs.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+    }
+    try fs.createDirectory(at: f.remote.appending(path: "sub"), withIntermediateDirectories: true)
+    for name in ["open.txt", "refresh.txt", "edited.txt", "only.txt", "sub/nested.txt"] {
+        try writeRemote(name, first, originalDate)
+    }
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory)
+    let settings = Configuration(general: .init(zoxide_path: "/usr/bin/true", icloud_path: f.remote.path), remote: [profile])
+    sync.configure(settings)
+    try await waitForSyncState("initial inventory") { if case .ready = sync.phases[profile.id] { true } else { false } }
+    sync.stopSync(profile.id) // Exercise explicit reads independently of the periodic worker.
+    let model = BrowserModel()
+    model.connect(settings, sync: sync, at: f.local)
+    for name in ["open.txt", "edited.txt", "sub/nested.txt"] { _ = try await sync.materialize(f.local.appending(path: name)) }
+    #expect(try await f.engine.run().errors.isEmpty) // These copies have journal entries.
+    let refreshed = f.local.appending(path: "refresh.txt")
+    _ = try await sync.materialize(refreshed) // This copy still has only its download receipt.
+    model.syncChanged()
+    try await waitForSyncState("cached row") { model.items.first { $0.name == "open.txt" }?.storage == .available }
+    let open = try #require(model.items.first { $0.name == "open.txt" })
+    for name in ["open.txt", "refresh.txt", "edited.txt", "sub/nested.txt"] { try writeRemote(name, second, updatedDate) }
+    try localEdit.write(to: f.local.appending(path: "edited.txt"))
+
+    #expect(try Data(contentsOf: await model.localURL(for: open)) == second)
+    let edited = try #require(model.items.first { $0.name == "edited.txt" })
+    #expect(try Data(contentsOf: await model.localURL(for: edited)) == localEdit)
+    model.refresh()
+    try await waitForSyncState("⌘R updates existing copy") { (try? Data(contentsOf: refreshed)) == second }
+    #expect(try Data(contentsOf: f.local.appending(path: "edited.txt")) == localEdit)
+    #expect(try Data(contentsOf: f.remote.appending(path: "edited.txt")) == second)
+    #expect(!fs.fileExists(atPath: f.local.appending(path: "only.txt").path))
+    #expect(try Data(contentsOf: f.local.appending(path: "sub/nested.txt")) == first)
+    model.syncChanged()
+    try await waitForSyncState("updated badge and metadata") {
+        model.items.contains { $0.name == "refresh.txt" && $0.modified == updatedDate && $0.storage == .available }
+    }
+}
+
+@Test func staleDownloadsCanBeEvictedOfflineButLocalEditsSurvive() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let name = "file.txt", remote = f.remote.appending(path: "file.txt"), local = f.local.appending(path: "file.txt")
+    try Data("old".utf8).write(to: remote)
+    _ = try await f.engine.fetch(name)
+    try Data("external revision".utf8).write(to: remote)
+    let inventory = try await f.engine.listDirectory("")
+    let latest = try #require(inventory[name])
+    let offline = SyncEngine(profile: f.engine.profile, iCloud: f.remote, executable: URL(fileURLWithPath: "/usr/bin/false"),
+                             stateDirectory: f.engine.stateDirectory)
+    let rows = try BrowserModel.list(f.local, search: "", hidden: false, order: .name, ascending: true,
+                                     mirror: f.local, inventory: inventory, cacheInspector: offline)
+    let row = try #require(rows.first)
+    #expect(row.storage == .outdated && row.needsDownload && row.canRemoveLocalCopy)
+    #expect(row.size == latest.size && row.modified == latest.date)
+    #expect(try offline.removeLocalCopy(name, expectedRemote: latest).stamp == latest)
+    #expect(!FileManager.default.fileExists(atPath: local.path))
+    #expect(try Data(contentsOf: remote) == Data("external revision".utf8))
+    #expect(try Data(contentsOf: await f.engine.fetch(name).url) == Data("external revision".utf8))
+    try Data("unsent local change".utf8).write(to: local)
+    #expect(throws: DimhopError.self) { try offline.removeLocalCopy(name, expectedRemote: latest) }
+    #expect(try Data(contentsOf: local) == Data("unsent local change".utf8))
+}
+
+@Test @MainActor func finderFetchingANewVersionAlsoReplacesDimhopsOldCopy() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let profile = f.engine.profile
+    let remote = f.remote.appending(path: "note.txt")
+    try Data("original".utf8).write(to: remote)
+    let local = try await f.engine.fetch("note.txt").url
+    try Data("changed by another client".utf8).write(to: remote)
+    let files = try await f.engine.listDirectory("")
+    let index = RemoteInventory(identity: profile.identity(icloud: f.remote), files: files, directories: ["": Date()], trees: [:])
+    index.save(f.engine.stateDirectory.appending(path: "Listings/\(profile.id).json"))
+    RemoteInventory.finishPendingWrites()
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory)
+    sync.configure(.init(general: .init(icloud_path: f.remote.path), remote: [profile]))
+    sync.stopSync(profile.id)
+    try await waitForSyncState("network available") { sync.gate == .open }
+    let listing = try await sync.providerRequest(.init(.list, domain: profile.id, id: "root"), transaction: f.root)
+    let entry = try #require(listing.entries.first { $0.name == "note.txt" })
+    _ = try await sync.providerRequest(.init(.fetch, domain: profile.id, id: entry.id, version: entry.contentVersion), transaction: f.root)
+    #expect(try Data(contentsOf: f.root.appending(path: "output")) == Data(contentsOf: remote))
+    #expect(try Data(contentsOf: local) == Data(contentsOf: remote))
+}
+
+@Test @MainActor func aFailedRefreshLeavesTheStaleCopyEvictableAndUpdatesItsSibling() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let profile = f.engine.profile
+    let blocked = f.root.appending(path: "fail-first-read")
+    let first = f.local.appending(path: "a"), other = f.local.appending(path: "b")
+    for name in ["a", "b"] { try Data("old".utf8).write(to: f.remote.appending(path: name)) }
+    let hook: TestRclone.Intercept = { method, parameters, next in
+        if method == "operations/copyfile", parameters["srcRemote"] as? String == "a",
+           FileManager.default.fileExists(atPath: blocked.path) { throw DimhopError("fixture: failed read") }
+        return try await next()
+    }
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory, makeSession: { fixtureSession(hook) })
+    let config = Configuration(general: .init(zoxide_path: "/usr/bin/true", icloud_path: f.remote.path), remote: [profile])
+    sync.configure(config)
+    try await waitForSyncState("initial sync") { if case .ready = sync.phases[profile.id] { true } else { false } }
+    sync.stopSync(profile.id)
+    let model = BrowserModel()
+    model.connect(config, sync: sync, at: f.local)
+    for file in [first, other] {
+        _ = try await sync.materialize(file)
+        try Data("externally revised".utf8).write(to: f.remote.appending(path: file.lastPathComponent))
+    }
+    try Data().write(to: blocked)
+    model.refresh()
+    try await waitForSyncState("failed download is reported after the listing succeeds") { model.listingStatus?.detail?.contains("failed read") == true }
+    #expect(try Data(contentsOf: first) == Data("old".utf8))
+    #expect(try Data(contentsOf: other) == Data("externally revised".utf8))
+    model.syncChanged()
+    try await waitForSyncState("retry and eviction are available") {
+        model.items.contains { $0.name == "a" && $0.storage == .outdated && $0.canRemoveLocalCopy }
+    }
+    try await sync.removeLocalCopies([first], title: "Remove local copy")
+    #expect(!FileManager.default.fileExists(atPath: first.path))
+    try FileManager.default.removeItem(at: blocked)
+    #expect(try Data(contentsOf: await sync.materialize(first)) == Data("externally revised".utf8))
+}
+
+@Test func failedUpdateKeepsTheOldCopyAndAnEditDuringRetryWins() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let name = "item", remote = f.remote.appending(path: "item"), local = f.local.appending(path: "item")
+    try Data("old".utf8).write(to: remote)
+    _ = try await f.engine.fetch(name)
+    try Data("new version".utf8).write(to: remote)
+    let current = try await f.engine.listDirectory("")
+    var engine = f.engine
+    engine.session = fixtureSession { method, _, next in
+        if method == "operations/copyfile" { throw DimhopError("test: interrupted download") }
+        return try await next()
+    }
+    await #expect(throws: DimhopError.self) { try await engine.fetch(name) }
+    #expect(try Data(contentsOf: local) == Data("old".utf8))
+    #expect(try engine.changedCopies(in: current).outdated == [name])
+    engine.session = fixtureSession { method, _, next in
+        let result = try await next()
+        if method == "operations/copyfile" { try Data("edited during transfer".utf8).write(to: local) }
+        return result
+    }
+    await #expect(throws: DimhopError.self) { try await engine.fetch(name) }
+    #expect(try Data(contentsOf: local) == Data("edited during transfer".utf8))
+    #expect(try Data(contentsOf: remote) == Data("new version".utf8))
+    #expect(try engine.changedCopies(in: current).edited == [name])
+    #expect(throws: DimhopError.self) { try engine.removeLocalCopy(name, expectedRemote: current[name]) }
+}
+
+@Test @MainActor func aCachedVideoStreamsItsNewRevisionAndInstallsOnlyVerifiedBytes() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let name = "movie.mp4", remote = f.remote.appending(path: "movie.mp4")
+    let initial = Data("old video".utf8), updated = Data("new video revision".utf8)
+    try initial.write(to: remote)
+    let local = try await f.engine.fetch(name).url
+    let reads = DownloadReadQueue()
+    #expect(try await f.engine.videoPlayback(name, reads: reads).source == nil)
+    try updated.write(to: remote)
+    let playback = try await f.engine.videoPlayback(name, reads: reads)
+    let stream = try #require(playback.source)
+    #expect(try await stream.bytes(at: 0, until: 3) == updated.prefix(3))
+    #expect(try Data(contentsOf: local) == initial)
+    _ = try await stream.complete { _ in }
+    #expect(try Data(contentsOf: local) == updated)
+    #expect(try await f.engine.videoPlayback(name, reads: reads).source == nil)
+    try Data("another server revision".utf8).write(to: remote)
+    let next = try await f.engine.videoPlayback(name, reads: reads)
+    let interrupted = try #require(next.source)
+    try Data("unsent local recording".utf8).write(to: local)
+    await #expect(throws: RemoteVideoSource.Stale.self) { try await interrupted.complete { _ in } }
+    #expect(try Data(contentsOf: local) == Data("unsent local recording".utf8))
 }
 
 @Test func tomlSupportsOverridesAndReservesMirrorLocations() throws {
@@ -788,6 +979,19 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
     try await fixture.engine.relocate(RemoteRelocation(source: folderTarget, destination: nil, expected: .folder))
     #expect(!FileManager.default.fileExists(atPath: remote.appending(path: newFile).path))
 
+    let changedName = unique + "-外部更新.txt"
+    let external = remote.appending(path: changedName)
+    try Data("before".utf8).write(to: external)
+    let downloaded = try await fixture.engine.fetch(changedName).url
+    try Data("second".utf8).write(to: external)
+    try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: external.path)
+    #expect(try Data(contentsOf: await fixture.engine.fetch(changedName).url) == Data("second".utf8))
+    try Data("third revision".utf8).write(to: external)
+    let latest = try #require(try await fixture.engine.listDirectory("")[changedName])
+    #expect(try fixture.engine.removeLocalCopy(changedName, expectedRemote: latest).stamp == latest)
+    #expect(!FileManager.default.fileExists(atPath: downloaded.path))
+    #expect(try Data(contentsOf: await fixture.engine.fetch(changedName).url) == Data("third revision".utf8))
+
     if kind == .rsync {
         let guarded = unique + "-file123.txt"
         try Data([22]).write(to: remote.appending(path: guarded))
@@ -805,7 +1009,8 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
         #expect(try String(contentsOf: trace.file, encoding: .utf8).contains("rsync operations/list"))
         return
     }
-    let source = try await fixture.engine.videoSource(video.decomposedStringWithCanonicalMapping, reads: DownloadReadQueue())
+    let playback = try await fixture.engine.videoPlayback(video.decomposedStringWithCanonicalMapping, reads: DownloadReadQueue())
+    let source = try #require(playback.source)
     #expect(source.length == Int64(bytes.count))
     #expect(try await source.bytes(at: Int64(chunk * 2), until: source.length) == Data([1, 3, 5, 7]))
     #expect(try await source.bytes(at: Int64(chunk + 15), until: Int64(chunk + 19)) == Data(repeating: 0x89, count: 4))
