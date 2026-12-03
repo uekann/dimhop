@@ -12,7 +12,7 @@ private struct Fixture {
     let remote: URL
     let engine: SyncEngine
 
-    init(keepDays: Int? = nil, network: Configuration.Remote.Kind? = nil) throws {
+    init(keepDays: Int? = nil, retention: [Configuration.Remote.Retention]? = nil, network: Configuration.Remote.Kind? = nil) throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "dimhop-test-\(UUID())")
         self.root = root
         self.local = root.appending(path: "local")
@@ -24,7 +24,7 @@ private struct Fixture {
             user: environment["DIMHOP_TEST_\(id.uppercased())_USER"] ?? (network == .smb ? "guest" : nil),
             port: environment["DIMHOP_TEST_\(id.uppercased())_PORT"].flatMap(Int.init),
             remote_path: environment["DIMHOP_TEST_\(id.uppercased())_PATH"] ?? (network == .smb ? "DIMHOP" : ""),
-            backingRoot: local, keep_days: keepDays,
+            backingRoot: local, keep_days: keepDays, retention: retention,
             key_file: network == .sftp ? environment["DIMHOP_TEST_SFTP_KEY"] : nil,
             known_hosts: network == .sftp ? environment["DIMHOP_TEST_SFTP_HOSTS"] : nil)
         profile.auth = environment["DIMHOP_TEST_\(id.uppercased())_AUTH"].flatMap(Configuration.Remote.Auth.init(rawValue:))
@@ -1913,4 +1913,74 @@ func residentICloudFixtureHasASynchronizedFolderBadge() throws {
     try await waitForSyncState("expired holding name removed") { sync.deletionRegister.entries.isEmpty }
     #expect(!fm.fileExists(atPath: held.path))
     #expect(try Data(contentsOf: source) == Data("replacement at original name".utf8))
+}
+
+@Test func retentionOverridesExpireOnlyVerifiedFilesInTheClosestDirectory() async throws {
+    let fixture = try Fixture(keepDays: 90, retention: [.init(path: "work", keep_minutes: 5), .init(path: "work/keep")])
+    defer { fixture.cleanUp() }
+    let files = ["work/team/report.txt", "work/keep/photo.jpg", "workshop/file.txt"]
+    let start = Date()
+    for name in files {
+        let file = fixture.remote.appending(path: name)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(name.utf8).write(to: file)
+    }
+    _ = try await fixture.engine.run(now: start)
+    for name in files { _ = try await fixture.engine.fetch(name, now: start) }
+    let result = try await fixture.engine.run(now: start.addingTimeInterval(301))
+    #expect(result.errors.isEmpty)
+    #expect(Set(files).isSubset(of: Set(result.remote.keys)))
+    #expect(!FileManager.default.fileExists(atPath: fixture.local.appending(path: files[0]).path))
+    for name in files.dropFirst() { #expect(FileManager.default.fileExists(atPath: fixture.local.appending(path: name).path)) }
+    #expect(FileManager.default.fileExists(atPath: fixture.local.appending(path: "work/team").path))
+    for name in files { #expect(try Data(contentsOf: fixture.remote.appending(path: name)) == Data(name.utf8)) }
+}
+
+@Test @MainActor func remoteImagePreviewShowsTheFirstImageThenDownloadsTheSelectedPage() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let names = ["0.svg", "1.svg", "2.svg", "3.svg"]
+    let blocked = f.root.appending(path: "third-requested")
+    let released = f.root.appending(path: "fourth-ready")
+    for name in names {
+        try Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>"#.utf8)
+            .write(to: f.remote.appending(path: name))
+    }
+    let intercept: TestRclone.Intercept = { method, params, next in
+        if method == "operations/copyfile", params["srcRemote"] as? String == names[2] {
+            try Data().write(to: blocked)
+            let timeout = ContinuousClock.now + .seconds(6)
+            while !FileManager.default.fileExists(atPath: released.path) && ContinuousClock.now < timeout {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        return try await next()
+    }
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory, makeSession: { fixtureSession(intercept) })
+    let config = Configuration(general: .init(zoxide_path: "/usr/bin/true", icloud_path: f.remote.path), remote: [f.engine.profile])
+    sync.configure(config)
+    try await waitForSyncState("remote listing") { sync.files(for: f.engine.profile).count == names.count }
+    sync.stopSync(f.engine.profile.id)
+    let model = BrowserModel()
+    model.connect(config, sync: sync, at: f.local)
+    let queue = ImagePreviewQueue(count: names.count)
+    var displayed: [Int] = []
+    let items = names.map { BrowserItem(url: f.local.appending(path: $0), directory: false, remoteOnly: true, managed: true) }
+    let session = Task {
+        try await model.previewImages(items, queue: queue) { index, result in
+            switch result {
+            case .success: displayed.append(index)
+            case .failure(let error): Issue.record(error)
+            }
+            if index == 3 { _ = FileManager.default.createFile(atPath: released.path, contents: Data()) }
+        }
+    }
+    defer { session.cancel() }
+    try await waitForSyncState("first pages displayed") { FileManager.default.fileExists(atPath: blocked.path) }
+    #expect(displayed == [0, 1])
+    let bars = sync.transfers.filter { $0.key.hasPrefix("download/") }
+    #expect(bars.count == 1 && bars.values.first?.total == 4)
+    queue.select(3)
+    try await session.value
+    #expect(displayed == [0, 1, 3, 2])
 }

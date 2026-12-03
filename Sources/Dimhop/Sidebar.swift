@@ -20,6 +20,13 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
     private let outline = NSOutlineView()
     private let scroll = NSScrollView()
     private var selecting = false
+    private var volumes: [Node] = []
+    var onEject: ((URL) -> Void)?
+
+    func ejectableVolume(containing url: URL?) -> URL? {
+        guard let url else { return nil }
+        return volumes.compactMap(\.url).filter { url.relativePath(in: $0) != nil }.max { $0.path.count < $1.path.count }
+    }
     var onVisit: ((URL) -> Void)?
     var onDrop: (([URL], URL) -> Void)?
     var hasFocus: Bool { isViewLoaded && outline.window?.firstResponder === outline }
@@ -69,6 +76,7 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
 
     func update(_ config: Configuration) {
         _ = view
+        volumes = mountedVolumes(symbol: nil)
         var groupNames = config.sidebar?.groups ?? [Configuration.favoriteGroup, Configuration.locationGroup]
         var entries: [String: [Node]] = [:]
         for place in config.sidebarPlaces {
@@ -80,7 +88,7 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
                     Node($0.title, url: $0.root, symbol: place.icon ?? $0.symbol)
                 }
             case .volumes:
-                entries[group, default: []] += mountedVolumes(symbol: place.icon)
+                entries[group, default: []] += volumes.map { Node($0.title, url: $0.url, symbol: place.icon ?? $0.symbol) }
             default:
                 if let url = config.sidebarURL(place) {
                     entries[group, default: []].append(Node(place.name ?? "iCloud Drive", url: url, symbol: place.icon ?? "folder"))
@@ -100,11 +108,11 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
     }
 
     private func mountedVolumes(symbol: String?) -> [Node] {
-        let keys: [URLResourceKey] = [.volumeLocalizedNameKey, .volumeIsBrowsableKey, .volumeIsInternalKey, .volumeIsRemovableKey, .volumeIsLocalKey]
+        let keys: [URLResourceKey] = [.volumeLocalizedNameKey, .volumeIsBrowsableKey, .volumeIsInternalKey, .volumeIsRemovableKey, .volumeIsEjectableKey, .volumeIsLocalKey]
         return (FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: .skipHiddenVolumes) ?? []).compactMap { volume in
             guard volume.path != "/", let values = try? volume.resourceValues(forKeys: Set(keys)),
                   values.volumeIsBrowsable != false,
-                  volume.path.hasPrefix("/Volumes/") || values.volumeIsRemovable == true || values.volumeIsInternal == false
+                  values.volumeIsLocal == false || values.volumeIsRemovable == true || values.volumeIsEjectable == true || (values.volumeIsInternal == false && volume.path.hasPrefix("/Volumes/"))
             else { return nil }
             let defaultSymbol = values.volumeIsLocal == false ? "externaldrive.connected.to.line.below" : "externaldrive"
             return Node(values.volumeLocalizedName ?? volume.lastPathComponent, url: volume, symbol: symbol ?? defaultSymbol)
@@ -151,6 +159,13 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
                        : .systemFont(ofSize: NSFont.systemFontSize), color: heading ? .secondaryLabelColor : .labelColor,
                        icon: node.symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }, iconTint: .controlAccentColor)
         cell.toolTip = node.url?.path
+        if let url = node.url, volumes.contains(where: { $0.url == url }), !heading {
+            let eject = VolumeEjectButton(url: url, title: node.title) { [weak self] in self?.onEject?($0) }
+            let row = NSStackView(views: [cell, eject])
+            row.spacing = 3
+            cell.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            return row
+        }
         return cell
     }
 
@@ -192,4 +207,27 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
         onDrop?(urls, destination)
         return true
     }
+}
+
+@MainActor
+private final class VolumeEjectButton: NSButton {
+    private let volume: URL
+    private let eject: (URL) -> Void
+
+    init(url: URL, title: String, eject: @escaping (URL) -> Void) {
+        self.volume = url
+        self.eject = eject
+        super.init(frame: .zero)
+        target = self
+        action = #selector(clicked)
+        isBordered = false
+        imagePosition = .imageOnly
+        image = NSImage(systemSymbolName: "eject", accessibilityDescription: nil)
+        toolTip = tr("「\(title)」を取り出す", "Eject \(title)")
+        setAccessibilityLabel(toolTip!)
+        widthAnchor.constraint(equalToConstant: 23).isActive = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+    @objc private func clicked() { eject(volume) }
 }

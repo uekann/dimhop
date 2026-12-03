@@ -324,7 +324,6 @@ final class WorkspaceHost: NSViewController {
     private var tabButtons: [WorkspaceTabButton] = []
     private let strip = TabStripSurface()
     private let tabScroll = NSScrollView()
-    private let tabPosition = NSTextField(labelWithString: "")
     private let transferStrip = TransferHoverView()
     private let transferLabel = NSTextField(labelWithString: "")
     private let transferBar = NSProgressIndicator()
@@ -344,6 +343,7 @@ final class WorkspaceHost: NSViewController {
     private var mounted: PaneWorkspace?
     private var constraintsForWorkspace: [NSLayoutConstraint] = []
     var onSelect: ((Int) -> Void)?
+    var onCloseTab: ((Int) -> Void)?
     var onNewTab: (() -> Void)?
     var onCancelTransfer: ((UUID) -> Void)?
 
@@ -364,19 +364,14 @@ final class WorkspaceHost: NSViewController {
         add.bezelStyle = .accessoryBarAction
         add.setAccessibilityLabel(Action.newTab.title)
         add.toolTip = Action.newTab.title
-        tabPosition.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
-        tabPosition.textColor = .labelColor
-        tabPosition.setContentCompressionResistancePriority(.required, for: .horizontal)
-        tabPosition.setContentHuggingPriority(.required, for: .horizontal)
-        for child in [tabScroll, tabPosition, add] {
+        for child in [tabScroll, add] {
             child.translatesAutoresizingMaskIntoConstraints = false
             strip.addSubview(child)
             child.centerYAnchor.constraint(equalTo: strip.centerYAnchor).isActive = true
         }
         NSLayoutConstraint.activate([
             strip.heightAnchor.constraint(equalToConstant: 32),
-            tabPosition.leadingAnchor.constraint(equalTo: strip.leadingAnchor, constant: 10),
-            tabScroll.leadingAnchor.constraint(equalTo: tabPosition.trailingAnchor, constant: 9),
+            tabScroll.leadingAnchor.constraint(equalTo: strip.leadingAnchor, constant: 6),
             tabScroll.heightAnchor.constraint(equalToConstant: 25),
             tabScroll.trailingAnchor.constraint(equalTo: add.leadingAnchor, constant: -8),
             add.trailingAnchor.constraint(equalTo: strip.trailingAnchor, constant: -9)
@@ -508,11 +503,9 @@ final class WorkspaceHost: NSViewController {
             strip.isHidden = !showsTabs
         }
         guard showsTabs else { return }
-        let position = "\(selected + 1) / \(titles.count)"
-        tabPosition.stringValue = tr("タブ \(position)", "Tab \(position)")
         let changed = tabButtons.map(\.title) != titles
         if changed {
-            for button in tabButtons { button.removeFromSuperview() }
+            for child in tabRow.subviews { child.removeFromSuperview() }
             var x: CGFloat = 0
             tabButtons = titles.enumerated().map { index, title in
                 let button = WorkspaceTabButton(title: title, target: self, action: #selector(selectTab(_:)))
@@ -529,7 +522,16 @@ final class WorkspaceHost: NSViewController {
                 let width = min(175, max(90, button.intrinsicContentSize.width + 22))
                 button.frame = .init(x: x, y: 2, width: width, height: 21)
                 tabRow.addSubview(button)
-                x += width + 2
+                let close = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: nil) ?? NSImage(),
+                                     target: self, action: #selector(closeTabButton(_:)))
+                close.tag = index
+                close.isBordered = false
+                close.controlSize = .small
+                close.toolTip = tr("「\(title)」を閉じる", "Close \(title)")
+                close.setAccessibilityLabel(close.toolTip!)
+                close.frame = .init(x: x + width, y: 2, width: 22, height: 21)
+                tabRow.addSubview(close)
+                x += width + 26
                 return button
             }
             tabRow.setFrameSize(.init(width: x, height: 25))
@@ -538,7 +540,7 @@ final class WorkspaceHost: NSViewController {
         let active = tabButtons[selected]
         if changed || !active.activeTab {
             for button in tabButtons { button.activeTab = button === active }
-            tabRow.scrollToVisible(active.frame)
+            tabRow.scrollToVisible(active.frame.union(active.frame.offsetBy(dx: 22, dy: 0)))
         }
     }
 
@@ -600,6 +602,8 @@ final class WorkspaceHost: NSViewController {
             }
         }
     }
+
+    @objc private func closeTabButton(_ sender: NSButton) { onCloseTab?(sender.tag) }
 
     @objc private func selectTab(_ sender: NSButton) {
         onSelect?(sender.tag)

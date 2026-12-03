@@ -30,7 +30,7 @@ enum MediaSelection {
         }
     }
 
-    static func presentations(for items: [BrowserItem]) -> [(selection: Self, newTab: Bool)] {
+    static func presentations(for items: [BrowserItem], placement: Configuration.PreviewPlacement = .tab) -> [(selection: Self, newTab: Bool)] {
         let groups = Dictionary(grouping: items) { Kind($0.url) }
         var documents: [Self] = []
         if let images = groups[.image] { documents.append(.images(images)) }
@@ -38,14 +38,19 @@ enum MediaSelection {
         documents += (groups[.video] ?? []).map(Self.video)
         return documents.map { selection in
             if case .video = selection { return (selection, true) }
-            return (selection, documents.count > 1)
+            return (selection, placement == .tab || documents.count > 1)
         }
     }
 }
 
 @MainActor
 final class MediaPreviewController: NSViewController {
-    let titleText: String
+    private(set) var titleText: String
+    private let titleLabel = NSTextField(labelWithString: "")
+    weak var gallerySource: FilePane?
+    private var galleryItem: BrowserItem?
+    private var galleryInitialized = false
+    private var galleryDelay: Task<Void, Never>?
     var onClose: (() -> Void)?
     private let body = NSView()
     private var header: NSView?
@@ -60,10 +65,12 @@ final class MediaPreviewController: NSViewController {
     private var imagePreview: ImageDocumentPreview?
     private var pdf: PDFDocumentPreview?
     private var editor: EditorSession?
+    private(set) var plainEditor: PlainTextEditor?
     let isEditor: Bool
     private var isFullScreen = false
     private var playerView: AVPlayerView?
     private var loader: RemoteVideoLoader?
+    private var releaseEditor: (() -> Void)?
     private var releaseVideo: (() -> Void)?
     private var playerStatus: NSKeyValueObservation?
     private var load: Task<Void, Never>?
@@ -79,7 +86,8 @@ final class MediaPreviewController: NSViewController {
 
     override func loadView() {
         let root = FocusSurface()
-        let label = NSTextField(labelWithString: titleText)
+        let label = titleLabel
+        label.stringValue = titleText
         label.lineBreakMode = .byTruncatingMiddle
         label.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
         label.setAccessibilityLabel(isEditor ? tr("エディタ \(titleText)", "Editor \(titleText)") : tr("プレビュー \(titleText)", "Preview \(titleText)"))
@@ -209,19 +217,22 @@ final class MediaPreviewController: NSViewController {
             do {
                 switch selection {
                 case .images(let items):
-                    let urls = try await model.localURLsForPreview(items)
-                    let images = try await Task.detached(priority: .userInitiated) {
-                        try urls.map { url in
-                            try Task.checkCancellation()
-                            return try PreviewImage.load(url)
-                        }
-                    }.valueCancellable()
-                    try Task.checkCancellation()
-                    let preview = ImageDocumentPreview(Array(zip(urls, images)), layout: settings?.image_layout ?? .paged)
+                    let queue = ImagePreviewQueue(count: items.count)
+                    let preview = ImageDocumentPreview(urls: items.map(\.url), layout: settings?.image_layout ?? .paged)
                     self?.imagePreview = preview
-                    preview.onPosition = { [weak self] page, total, zoom in self?.showPosition(page, total, zoom) }
+                    preview.onPosition = { [weak self] page, total, zoom in
+                        self?.showPosition(page, total, zoom)
+                        queue.select(page - 1)
+                    }
                     self?.show(preview)
                     preview.reportPosition()
+                    do {
+                        try await model.previewImages(items, queue: queue) { [weak preview] index, result in
+                            preview?.setImage(result, at: index)
+                        }
+                    } catch is CancellationError {
+                        preview.showCanceled()
+                    }
                 case .pdf(let item):
                     let url = try await model.localURLsForPreview([item])[0]
                     try Task.checkCancellation()
@@ -256,15 +267,52 @@ final class MediaPreviewController: NSViewController {
         }
     }
 
+    func updateGallery(using model: BrowserModel, sync: SyncCoordinator, settings: Configuration.Preview?) {
+        let item = model.visual.flatMap { visual in model.items.first { $0.id == visual.cursor } } ?? model.selected.first
+        guard !galleryInitialized || item?.id != galleryItem?.id || item?.modified != galleryItem?.modified || item?.size != galleryItem?.size else { return }
+        galleryInitialized = true
+        galleryItem = item
+        stop()
+        imagePreview = nil
+        pdf = nil
+        playerView = nil
+        seekTarget = nil
+        positionLabel.stringValue = ""
+        titleText = item?.name ?? Action.preview.title
+        titleLabel.stringValue = titleText
+        titleLabel.setAccessibilityLabel(titleText)
+        guard let item, !item.directory, let selection = MediaSelection.presentations(for: [item]).first?.selection else {
+            message(item?.typeLabel ?? tr("項目を選択してください", "Select an item"))
+            return
+        }
+        message(tr("プレビューを準備中…", "Preparing Preview…"))
+        galleryDelay = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            self?.load(selection, using: model, sync: sync, settings: settings)
+        }
+    }
+
     func loadEditor(_ item: BrowserItem, using model: BrowserModel, settings: Configuration.Editor?) {
+        releaseEditor = model.retainForEditing(item)
         message(tr("エディタを準備中…", "Preparing Editor…"))
-        load = Task { [weak self] in
+        load = Task { [weak self, model] in
             do {
-                let session = try EditorSession(settings: settings)
                 let file = try await model.localURL(for: item)
                 try Task.checkCancellation()
                 guard let self else { return }
                 let restoreFocus = hasFocus
+                if (settings?.command ?? "builtin") == "builtin" {
+                    let document = try await Task.detached(priority: .userInitiated) { try EditorDocument(file: file) }.valueCancellable()
+                    try Task.checkCancellation()
+                    let plain = PlainTextEditor(document: document, settings: settings)
+                    plain.onEdited = { [weak self] dirty in self?.positionLabel.stringValue = dirty ? tr("編集済み", "Edited") : "" }
+                    plain.onSave = { [weak model] in model?.notifyEditorSaved(file) }
+                    plainEditor = plain
+                    show(plain.scroll)
+                    if hasFocus { focus() }
+                    return
+                }
+                let session = try EditorSession(settings: settings)
                 editor = session
                 session.onExit = { [weak self] in self?.onClose?() }
                 show(session.terminal)
@@ -304,16 +352,19 @@ final class MediaPreviewController: NSViewController {
         return responder === view || responder.isDescendant(of: view)
     }
 
-    var editorHasInput: Bool { editor != nil && hasFocus }
+    var editorHasInput: Bool { (plainEditor != nil || editor != nil) && hasFocus }
 
-    func focus() { view.window?.makeFirstResponder(editor?.terminal ?? view) }
+    func focus() { view.window?.makeFirstResponder(plainEditor?.textView ?? editor?.terminal as NSView? ?? view) }
     func copyEditorSelection() { editor?.terminal.copy(self) }
     func pasteIntoEditor() { editor?.terminal.paste(self) }
     func pause() { playerView?.player?.pause() }
 
     func stop() {
+        galleryDelay?.cancel()
         hideControls?.cancel()
         load?.cancel()
+        releaseEditor?()
+        releaseEditor = nil
         editor?.stop()
         editor = nil
         playerStatus?.invalidate()

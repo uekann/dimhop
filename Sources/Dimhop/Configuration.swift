@@ -42,7 +42,7 @@ extension URL {
 
 enum Action: String, Decodable, CaseIterable {
     case none, parent, down, up, open, search, command, jump, help, back, forward, rename, refresh
-    case location, cut, copy, paste, trash, duplicate, extract, preview, download
+    case location, cut, copy, paste, trash, duplicate, extract, preview, download, eject
     case clearSearch = "clear_search"
     case removeLocalCopy = "remove_local_copy"
     case uploadNow = "upload_now"
@@ -82,7 +82,7 @@ enum Action: String, Decodable, CaseIterable {
 
     // Each command can have a standard Mac shortcut and an optional command-mode key.
     static let standard: [Action: String] = [
-        .newWindow: "Cmd+N", .newTab: "Cmd+T", .closeTab: "Cmd+W",
+        .eject: "Cmd+E", .newWindow: "Cmd+N", .newTab: "Cmd+T", .closeTab: "Cmd+W",
         .newFolder: "Cmd+Shift+N", .newFile: "Cmd+Option+N", .open: "Cmd+O",
         .openWith: "Cmd+Option+O", .openInNewTab: "Cmd+Shift+T", .duplicate: "Cmd+D", .info: "Cmd+I",
         .trash: "Cmd+Delete", .cut: "Cmd+X", .copy: "Cmd+C", .paste: "Cmd+V", .moveHere: "Cmd+Option+V",
@@ -99,20 +99,14 @@ enum Action: String, Decodable, CaseIterable {
     static let defaults: [String: Action] = {
         var keys = Dictionary(uniqueKeysWithValues: standard.map { ($1, $0) })
         let modal: [String: Action] = [
-            "gT": .paneToTab,
-            "gW": .tabToWindow,
-            "gv": .tabToPaneRight,
-            "gs": .tabToPaneDown,
-            "Ctrl+Shift+H": .swapPaneLeft,
-            "Ctrl+Shift+J": .swapPaneDown,
-            "Ctrl+Shift+K": .swapPaneUp,
-            "Ctrl+Shift+L": .swapPaneRight,
-            "gH": .narrowPane,
-            "gL": .widenPane,
-            "gJ": .growPane,
-            "gK": .shrinkPane,
-            "h": .parent, "j": .down, "k": .up, "l": .open, "H": .paneLeft,
-            "J": .paneDown, "K": .paneUp, "L": .paneRight, "/": .search, ":": .command,
+            "Ctrl+W v": .splitRight, "Ctrl+W s": .splitDown, "Ctrl+W c": .closePane, "Ctrl+W q": .closePane,
+            "Ctrl+W h": .paneLeft, "Ctrl+W j": .paneDown, "Ctrl+W k": .paneUp, "Ctrl+W l": .paneRight,
+            "Ctrl+W w": .focusNextPane, "Ctrl+W T": .paneToTab,
+            "Ctrl+W H": .swapPaneLeft, "Ctrl+W J": .swapPaneDown, "Ctrl+W K": .swapPaneUp, "Ctrl+W L": .swapPaneRight,
+            "Ctrl+W <": .narrowPane, "Ctrl+W >": .widenPane, "Ctrl+W +": .growPane, "Ctrl+W -": .shrinkPane,
+            "gt": .nextTab, "gT": .previousTab, "gW": .tabToWindow, "gv": .tabToPaneRight, "gs": .tabToPaneDown,
+            "Ctrl+O": .back, "Ctrl+I": .forward,
+            "h": .parent, "j": .down, "k": .up, "l": .open, "/": .search, ":": .command,
             "z": .jump, "?": .help, "Return": .rename, "F2": .rename,
             "Up": .up, "Down": .down, "Left": .parent, "Right": .open,
             "Space": .preview, "o": .openWith, "r": .rename,
@@ -120,8 +114,8 @@ enum Action: String, Decodable, CaseIterable {
             "gg": .firstItem, "G": .lastItem, "y": .copy, "p": .paste, "d": .deleteToRegister,
             "Y": .copyPath, "n": .newFile, "N": .newFolder, "i": .info, "D": .download,
             "m": .moveHere, "M": .moveToOtherPane,
-            "v": .splitRight, "s": .splitDown, "w": .focusNextPane, "a": .selectAll,
-            "V": .visualSelect, "q": .closePane, "b": .focusSidebar,
+            "v": .visualSelect, "a": .selectAll,
+            "V": .visualSelect, "b": .focusSidebar,
             "Cmd+Shift+]": .nextTab, "Cmd+Shift+[": .previousTab
         ]
         keys.merge(modal) { _, replacement in replacement }
@@ -161,6 +155,7 @@ enum Action: String, Decodable, CaseIterable {
         case .shrinkPane: return tr("ペインの高さを縮める", "Make Pane Shorter")
         case .deleteToRegister: return tr("削除してペースト用に保持", "Delete and Keep for Paste")
         case .cut: return tr("移動する項目を切り取る", "Cut Items")
+        case .eject: return tr("取り出す", "Eject")
         case .extract: return tr("ここに展開", "Extract Here")
         case .copy: return tr("コピー", "Copy")
         case .paste: return tr("項目をペースト", "Paste Items")
@@ -223,11 +218,16 @@ struct Configuration: Decodable, Equatable {
     enum ViewMode: String, Decodable { case list, columns }
     enum PreviewLayout: String, Decodable { case paged, continuous }
 
+    enum QuickPreview: String, Decodable { case panel, gallery }
+    enum PreviewPlacement: String, Decodable { case tab, split }
+
     struct Preview: Decodable, Equatable {
-        enum CodingKeys: String, CodingKey, CaseIterable { case image_layout, pdf_layout }
+        enum CodingKeys: String, CodingKey, CaseIterable { case image_layout, pdf_layout, open_in, quick_mode }
 
         var image_layout: PreviewLayout?
         var pdf_layout: PreviewLayout?
+        var open_in: PreviewPlacement?
+        var quick_mode: QuickPreview?
     }
 
     struct Editor: Decodable, Equatable {
@@ -310,7 +310,7 @@ struct Configuration: Decodable, Equatable {
     }
 
     struct Remote: Decodable, Equatable, Identifiable, Sendable {
-        enum CodingKeys: String, CodingKey, CaseIterable { case id, name, type, host, user, port, domain, remote_path, keep_days, key_file, known_hosts, enabled, auth, ssh_config, kerberos_ccache, spn, workstation, tls_mode, ca_cert, mount_port, nfs_version }
+        enum CodingKeys: String, CodingKey, CaseIterable { case id, name, type, host, user, port, domain, remote_path, keep_days, keep_minutes, retention, key_file, known_hosts, enabled, auth, ssh_config, kerberos_ccache, spn, workstation, tls_mode, ca_cert, mount_port, nfs_version }
 
         enum Kind: String, Decodable, Sendable { case sftp, smb, icloud, nfs, ftps, rsync }
         enum Auth: String, Decodable, Sendable { case auto, password, key, agent, openssh, guest, kerberos }
@@ -326,7 +326,28 @@ struct Configuration: Decodable, Equatable {
         var remote_path: String
         // Direct construction in tests can supply an isolated backing store. TOML never chooses this path.
         var backingRoot: URL? = nil
+        struct Retention: Decodable, Equatable, Sendable {
+            enum CodingKeys: String, CodingKey, CaseIterable { case path, keep_days, keep_minutes }
+            let path: String
+            var keep_days: Int?
+            var keep_minutes: Int?
+        }
         var keep_days: Int?
+        var keep_minutes: Int?
+        var retention: [Retention]?
+
+        func retentionInterval(for file: String) -> TimeInterval? {
+            // Match ancestors by component so "work" never matches "workshop".
+            let parents = file.split(separator: "/").dropLast()
+            func interval(_ days: Int?, _ minutes: Int?) -> TimeInterval? {
+                minutes.map { Double($0) * 60 } ?? days.map { Double($0) * 86_400 }
+            }
+            if let rule = retention?.filter({ parents.starts(with: $0.path.split(separator: "/")) })
+                .max(by: { $0.path.count < $1.path.count }) {
+                return interval(rule.keep_days, rule.keep_minutes)
+            }
+            return interval(keep_days, keep_minutes)
+        }
         var key_file: String?
         var known_hosts: String?
         var enabled: Bool?
@@ -453,7 +474,13 @@ struct Configuration: Decodable, Equatable {
             for i in 0..<places.count { try check(places.table(atIndex: i), Sidebar.Place.CodingKeys.self, "sidebar.place[\(i)].") }
         }
         if let remotes = try? table.array(forKey: "remote") {
-            for i in 0..<remotes.count { try check(remotes.table(atIndex: i), Remote.CodingKeys.self, "remote[\(i)].") }
+            for i in 0..<remotes.count {
+                let remote = try remotes.table(atIndex: i)
+                try check(remote, Remote.CodingKeys.self, "remote[\(i)].")
+                if let rules = try? remote.array(forKey: "retention") {
+                    for j in 0..<rules.count { try check(rules.table(atIndex: j), Remote.Retention.CodingKeys.self, "remote.retention.") }
+                }
+            }
         }
         let value = try TOMLDecoder().decode(Self.self, from: data)
         try value.validate()
@@ -501,8 +528,19 @@ struct Configuration: Decodable, Equatable {
             func invalid(_ field: String) -> DimhopError { DimhopError("\(profile.id) · \(field)") }
             guard profile.id.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"#, options: .regularExpression) != nil,
                   ids.insert(profile.id.lowercased()).inserted else { throw invalid("id が重複しているか無効です") }
-            guard profile.keep_days.map({ (0...36500).contains($0) }) ?? true else {
-                throw invalid("keep_days は 0〜36500 の範囲で指定してください")
+            func validateRetention(_ days: Int?, _ minutes: Int?) throws {
+                guard (days == nil || minutes == nil), days.map({ (0...36500).contains($0) }) ?? true,
+                      minutes.map({ (0...52560000).contains($0) }) ?? true else {
+                    throw invalid("keep_days (0–36500) / keep_minutes (0–52560000) · どちらか一方を指定してください")
+                }
+            }
+            try validateRetention(profile.keep_days, profile.keep_minutes)
+            var directories = Set<String>()
+            for rule in profile.retention ?? [] {
+                let parts = rule.path.components(separatedBy: "/")
+                guard !parts.contains(""), !parts.contains("."), !parts.contains(".."), !rule.path.contains("\0"),
+                      directories.insert(rule.path).inserted else { throw invalid("remote.retention.path · 一意の相対ディレクトリを指定してください") }
+                try validateRetention(rule.keep_days, rule.keep_minutes)
             }
             guard profile.port.map({ (1...65535).contains($0) }) ?? true else {
                 throw invalid("port は 1〜65535 の範囲で指定してください")

@@ -482,12 +482,52 @@ final class BrowserModel: ObservableObject {
         }
     }
 
+    func retainForEditing(_ item: BrowserItem) -> (() -> Void)? { sync?.retainForEditing(item.url) }
+
+    func notifyEditorSaved(_ file: URL) {
+        sync?.prioritizeUploads([file], force: false)
+        if directory == file.deletingLastPathComponent() { reload() }
+    }
+
     func localURL(for item: BrowserItem) async throws -> URL {
         try await withLocalURLs(for: [item]) { files, _ in files[0] }
     }
 
     func localURLsForPreview(_ items: [BrowserItem]) async throws -> [URL] {
         try await withLocalURLs(for: items, priority: .preview) { files, _ in files }
+    }
+
+    func previewImages(_ items: [BrowserItem], queue: ImagePreviewQueue,
+                       deliver: @escaping @MainActor (Int, Result<PreviewImage, Error>) -> Void) async throws {
+        let inspected = await Task.detached(priority: .userInitiated) {
+            items.map { original in
+                var item = original
+                if item.nativeCloud { item.iCloudOnly = ICloudTransfers.requiresMaterialization(item.url) }
+                return item
+            }
+        }.value
+        let remoteIndices = Set(inspected.indices.filter { requiresRemoteRead(inspected[$0]) })
+        func run(_ operation: DownloadOperation?) async throws {
+            try await queue.run { [self] index in
+                let item = inspected[index]
+                let url: URL
+                if remoteIndices.contains(index), let sync, let operation {
+                    url = try await resolve(item, sync: sync, operation: operation, priority: .preview, countFile: false)
+                } else { url = item.url }
+                let image = try await Task.detached(priority: .userInitiated) { try PreviewImage.load(url) }.valueCancellable()
+                try Task.checkCancellation()
+                deliver(index, .success(image))
+                if remoteIndices.contains(index) { operation?.finishFile() }
+            } failed: { index, error in
+                deliver(index, .failure(error))
+                if remoteIndices.contains(index) { operation?.finishFile() }
+            }
+        }
+        guard !remoteIndices.isEmpty else { return try await run(nil) }
+        guard let sync else { throw DimhopError(tr("同期先に接続できません", "Remote storage unavailable")) }
+        let count = remoteIndices.count
+        try await sync.withDownload(title: tr("画像 \(count) 件を読み込み", "Loading \(count) images"), count: count,
+                                    priority: .preview) { operation in try await run(operation) }
     }
 
     func requiresRemoteRead(_ item: BrowserItem) -> Bool {
@@ -527,7 +567,7 @@ final class BrowserModel: ObservableObject {
     }
 
     private func resolve(_ item: BrowserItem, sync: SyncCoordinator, operation: DownloadOperation,
-                         priority: DownloadPriority) async throws -> URL {
+                         priority: DownloadPriority, countFile: Bool = true) async throws -> URL {
         try Task.checkCancellation()
         guard requiresRemoteRead(item) else { return item.url }
         if item.directory && item.nativeCloud { return try await sync.iCloud.downloadFolder(item.url, operation: operation) }
@@ -537,7 +577,7 @@ final class BrowserModel: ObservableObject {
         let url: URL
         if item.iCloudOnly { url = try await sync.iCloud.download(item.url, operation: operation) }
         else { url = try await sync.materialize(item.url, priority: priority) }
-        operation.finishFile()
+        if countFile { operation.finishFile() }
         return url
     }
 

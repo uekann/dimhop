@@ -30,8 +30,19 @@ enum KeyMonitor {
         return (modifiers.filter { flags.contains($0.0) }.map(\.1) + [key]).joined(separator: "+")
     }
 
+    static func sequence(_ first: String, _ second: String, in keys: Set<String>) -> String? {
+        let spaced = first + " " + second
+        if keys.contains(spaced) { return spaced }
+        let compact = first + second
+        return first.count == 1 && second.count == 1 && keys.contains(compact) ? compact : nil
+    }
+
+    static func isPrefix(_ key: String, in keys: Set<String>) -> Bool {
+        keys.contains { $0.hasPrefix(key + " ") || (key.count == 1 && $0.count == 2 && $0.hasPrefix(key)) }
+    }
+
     static func equivalent(for name: String) -> (String, NSEvent.ModifierFlags)? {
-        guard let separator = name.lastIndex(of: "+") else { return nil }
+        guard !name.contains(" "), let separator = name.lastIndex(of: "+") else { return nil }
         let flags = name[..<separator].split(separator: "+")
         guard flags.contains("Cmd") || flags.contains("Ctrl") else { return nil }
         let key = String(name[name.index(after: separator)...])

@@ -42,6 +42,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     private var previewItem: BrowserItem?
     private var infoPanel: NSPanel?
     private var pendingKey: (key: String, timestamp: TimeInterval)?
+    private var restoreHiddenSidebar = false
     private var shownError: String?
     private let fileOpening = FileOpeningPreferences()
     private(set) var pathBarVisible = true
@@ -95,9 +96,11 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         browser.contentViewController = container
 
         sidebar.onVisit = { [weak self] url in self?.visit(url) }
+        sidebar.onEject = { [weak self] volume in self?.eject(volume) }
         sidebar.onDrop = { [weak self] urls, destination in self?.model.receive(urls, at: destination) }
 
         workspace.onSelect = { [weak self] index in self?.showTab(index) }
+        workspace.onCloseTab = { [weak self] index in self?.closeTab(at: index) }
         workspace.onNewTab = { [weak self] in self?.newTab() }
         workspace.onCancelTransfer = { [weak self] id in self?.application.sync.cancelTransfer(id) }
         if let moved {
@@ -299,6 +302,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
 
     private func closeTab(at index: Int) {
         guard tabs.count > 1 else { window?.performClose(nil); return }
+        guard tabs[index].previews.allSatisfy({ $0.plainEditor?.canClose() != false }) else { return }
         let wasSelected = index == tabIndex
         let closed = tabs.remove(at: index)
         for preview in closed.previews { closed.closeMedia(preview) }
@@ -321,6 +325,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         if fullScreenChrome != nil { window?.toggleFullScreen(nil); return }
         if currentTab.displaysOnlyMedia && currentTab.leafCount == 1 { closeTab(); return }
         if let media = currentTab.media, media.hasFocus || currentTab.displaysOnlyMedia {
+            guard media.plainEditor?.canClose() != false else { return }
             currentTab.closeMedia(media)
         } else { _ = currentTab.closeActive() }
         currentTab.focus()
@@ -336,7 +341,8 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     }
 
     private func focusSidebar() {
-        if sidebar.hasFocus { activePane.focus(); return }
+        if sidebar.hasFocus { leaveSidebar(); return }
+        restoreHiddenSidebar = sidebarItem.isCollapsed
         if sidebarItem.isCollapsed {
             sidebarItem.isCollapsed = false
             container.view.layoutSubtreeIfNeeded()
@@ -344,9 +350,16 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         sidebar.focus()
     }
 
+    private func leaveSidebar() {
+        if restoreHiddenSidebar { sidebarItem.isCollapsed = true }
+        restoreHiddenSidebar = false
+        currentTab.focus(activePane)
+    }
+
     private func sidebarOpen() {
         guard let destination = sidebar.selectedURL else { return }
-        choosePane(panes, for: tr("開くペインを選択", "Open in Pane")) {
+        choosePane(panes, for: tr("開くペインを選択", "Open in Pane")) { [weak self] in
+            self?.leaveSidebar()
             $0.model.visit(destination)
             $0.focus()
         }
@@ -375,7 +388,15 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             }
             window?.appearance = appearance
         }
+        if let previous, (previous.preview?.quick_mode ?? .gallery) != (config.preview?.quick_mode ?? .gallery) {
+            previewRequest?.cancel()
+            previewPanel?.orderOut(nil)
+            for tab in tabs {
+                for gallery in tab.previews where gallery.gallerySource != nil && tab.leafCount > 1 { tab.closeMedia(gallery) }
+            }
+        }
         if let previous, previous.sidebar?.visible != config.sidebar?.visible {
+            restoreHiddenSidebar = false
             let collapsed = config.sidebar?.visible == false
             if fullScreenChrome != nil { fullScreenChrome?.sidebarCollapsed = collapsed }
             else { sidebarItem.isCollapsed = collapsed }
@@ -475,6 +496,9 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         }
     }
 
+    func canCloseEditors() -> Bool { tabs.flatMap(\.previews).allSatisfy { $0.plainEditor?.canClose() != false } }
+    func windowShouldClose(_ sender: NSWindow) -> Bool { canCloseEditors() }
+
     func windowWillClose(_ notification: Notification) {
         for tab in tabs { for preview in tab.previews { tab.closeMedia(preview) } }
         previewRequest?.cancel()
@@ -505,7 +529,12 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             if let action = Action(rawValue: item.itemIdentifier.rawValue) { updateTool(item, action) }
         }
         window.toolbar?.validateVisibleItems()
-        workspace.updateTabs(titles: tabs.map { $0.media?.titleText ?? tabTitle(for: $0.activePane.model.directory) }, selected: tabIndex)
+        workspace.updateTabs(titles: tabs.map { $0.displaysOnlyMedia ? $0.media?.titleText ?? "" : tabTitle(for: $0.activePane.model.directory) }, selected: tabIndex)
+        for preview in currentTab.previews {
+            if let source = preview.gallerySource {
+                preview.updateGallery(using: source.model, sync: application.sync, settings: application.configuration.value.preview)
+            }
+        }
         updateTransfers()
         navigator?.setEnabled(canPerform(.back), forSegment: 0)
         navigator?.setEnabled(canPerform(.forward), forSegment: 1)
@@ -565,8 +594,9 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         if let editor = currentTab.media, editor.editorHasInput {
             pendingKey = nil
             switch rawKey {
-            case "Cmd+C": editor.copyEditorSelection(); return true
-            case "Cmd+V": editor.pasteIntoEditor(); return true
+            case "Cmd+C" where editor.plainEditor == nil: editor.copyEditorSelection(); return true
+            case "Cmd+V" where editor.plainEditor == nil: editor.pasteIntoEditor(); return true
+            case "Cmd+S" where editor.plainEditor != nil: editor.plainEditor?.savePresentingError(); return true
             default: break
             }
             if let action = application.configuration.value.bindings[rawKey],
@@ -584,11 +614,22 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             return event.modifierFlags.intersection([.command, .control]).isEmpty
         }
         let config = application.configuration.value
-        if let media = currentTab.media, currentTab.displaysOnlyMedia || media.hasFocus,
-           !config.bindings.contains(where: { binding in
-               Action.layoutActions.contains(binding.value) && (binding.key == rawKey || binding.key == (pendingKey?.key ?? "") + rawKey ||
-                   (binding.key.count == 2 && binding.key.hasPrefix(rawKey)))
-           }) {
+        let inSidebar = sidebar.hasFocus
+        let visual = model.visual != nil && !inSidebar ? config.visualBindings : [:]
+        let keys = Set(config.bindings.filter { $0.value != .none }.keys)
+            .union(visual.filter { $0.value != .none }.keys).union(config.destinations.keys)
+        let previous = pendingKey
+        pendingKey = nil
+        let sequence = previous.flatMap { event.timestamp - $0.timestamp <= 0.8 ? KeyMonitor.sequence($0.key, rawKey, in: keys) : nil }
+        let key = sequence ?? rawKey
+        let action = visual[key] ?? config.bindings[key]
+        if !inSidebar, !isTextEditing, sequence == nil, (action == nil || action == Action.none), config.destinations[key] == nil,
+           !event.isARepeat, KeyMonitor.isPrefix(rawKey, in: keys) {
+            pendingKey = (rawKey, event.timestamp)
+            return true
+        }
+        if let media = currentTab.media, !inSidebar, currentTab.displaysOnlyMedia || media.hasFocus,
+           sequence == nil, !(action.map(Action.layoutActions.contains) ?? false) {
             if rawKey == "Escape", window?.styleMask.contains(.fullScreen) == true {
                 window?.toggleFullScreen(nil)
                 return true
@@ -606,20 +647,8 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
                 }
             }
         }
-        let inSidebar = sidebar.hasFocus
-        let visual = model.visual != nil && !inSidebar ? config.visualBindings : [:]
-        let previous = pendingKey
-        pendingKey = nil
-        var key = rawKey
-        if !isTextEditing, !inSidebar, let previous, event.timestamp - previous.timestamp <= 0.8 {
-            let sequence = previous.key + rawKey
-            if config.bindings[sequence] != nil || visual[sequence] != nil || config.destinations[sequence] != nil {
-                key = sequence
-            }
-        }
-        let action = visual[key] ?? config.bindings[key]
         if inSidebar {
-            if rawKey == "Escape" || action == .parent { activePane.focus(); return true }
+            if rawKey == "Escape" || rawKey == "Ctrl+[" || action == .parent { leaveSidebar(); return true }
             if action == .up || action == .down {
                 sidebar.moveSelection(action == .up ? -1 : 1)
                 return true
@@ -636,13 +665,6 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         guard !isTextEditing else { return false }
         if let destination = config.destinations[key] {
             visit(destination)
-            return true
-        }
-        if action == nil, !inSidebar, rawKey.count == 1, !event.isARepeat,
-           (config.bindings.keys.contains { $0.count == 2 && $0.hasPrefix(rawKey) } ||
-            visual.keys.contains { $0.count == 2 && $0.hasPrefix(rawKey) } ||
-            config.destinations.keys.contains { $0.count == 2 && $0.hasPrefix(rawKey) }) {
-            pendingKey = (rawKey, event.timestamp)
             return true
         }
         guard let action else { return false }
@@ -697,6 +719,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         case .open: return !selected.isEmpty
         case .rename: return selected.count == 1
         case .trash: return !selected.isEmpty
+        case .eject: return volumeToEject != nil
         case .cut, .copy, .deleteToRegister: return !selected.isEmpty
         case .extract: return !selected.isEmpty && selected.allSatisfy { !$0.directory && Archive.supports($0.url) }
         case .download: return selected.contains(where: \.needsDownload)
@@ -706,7 +729,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         case .duplicate:
             return selected.contains { !$0.remoteOnly }
         case .openWith: return !selected.isEmpty && selected.allSatisfy { !$0.directory }
-        case .preview: return previewPanel?.isVisible == true || selected.contains { !$0.directory || !$0.remoteOnly }
+        case .preview: return currentTab.previews.contains { $0.gallerySource === activePane } || previewPanel?.isVisible == true || selected.contains { !$0.directory || !$0.remoteOnly }
         case .info: return !selected.isEmpty
         case .openInNewTab, .openInOtherPane: return selected.count == 1 && selected[0].directory
         case .copyToOtherPane: return panes.count > 1 && selected.contains { !$0.remoteOnly }
@@ -770,6 +793,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         case .toggleHidden: model.toggleHidden()
         case .deleteToRegister: model.deleteToRegister(files)
         case .cut: model.cut(files)
+        case .eject: if let volume = volumeToEject { eject(volume) }
         case .extract: model.extract(files)
         case .copy: model.copy(files)
         case .paste: model.paste()
@@ -821,7 +845,9 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
                 self.model.copy(files, to: board)
                 $0.model.paste(move: action == .moveToOtherPane, from: board)
             }
-        case .toggleSidebar: container.toggleSidebar(nil)
+        case .toggleSidebar:
+            restoreHiddenSidebar = false
+            container.toggleSidebar(nil)
         case .togglePathBar:
             pathBarVisible.toggle()
             for tab in tabs { for pane in tab.panes { pane.showBars(path: pathBarVisible, status: statusBarVisible) } }
@@ -830,6 +856,26 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             for tab in tabs { for pane in tab.panes { pane.showBars(path: pathBarVisible, status: statusBarVisible) } }
         case .revealInFinder:
             NSWorkspace.shared.activateFileViewerSelecting(files.compactMap { application.sync.visibleURL($0.url) ?? ($0.remoteOnly ? nil : $0.url) })
+        }
+    }
+
+    private var volumeToEject: URL? {
+        if sidebar.hasFocus { return sidebar.ejectableVolume(containing: sidebar.selectedURL) }
+        return sidebar.ejectableVolume(containing: model.selected.first?.url) ?? sidebar.ejectableVolume(containing: model.directory)
+    }
+
+    private func eject(_ volume: URL) {
+        Task { [weak self] in
+            do {
+                try await Task.detached(priority: .userInitiated) { try NSWorkspace.shared.unmountAndEjectDevice(at: volume) }.value
+                guard let self else { return }
+                for tab in tabs {
+                    for pane in tab.panes where pane.model.directory.relativePath(in: volume) != nil {
+                        pane.model.visit(.dimhopHome)
+                    }
+                }
+                updateSidebar(application.configuration.value)
+            } catch { self?.presentError(error.localizedDescription) }
         }
     }
 
@@ -857,7 +903,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
                     controller.loadEditor(item, using: source.model, settings: config.editor)
                 }
             case .preview:
-                for (selection, newTab) in MediaSelection.presentations(for: items) {
+                for (selection, newTab) in MediaSelection.presentations(for: items, placement: config.preview?.open_in ?? .tab) {
                     let controller = MediaPreviewController(title: selection.title)
                     display(controller, from: source, inNewTab: newTab)
                     controller.load(selection, using: source.model, sync: application.sync, settings: config.preview)
@@ -888,6 +934,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             if currentTab === tab, fullScreenChrome != nil { setMediaFullScreen(false) }
             if tab.leafCount == 1 { closeTab(at: index) }
             else {
+                guard controller.plainEditor?.canClose() != false else { return }
                 tab.closeMedia(controller)
                 if currentTab === tab { tab.focus() }
                 updateChrome()
@@ -1033,6 +1080,23 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         if let previewPanel, previewPanel.isVisible {
             previewRequest?.cancel()
             previewPanel.orderOut(nil)
+            return
+        }
+        if let gallery = currentTab.previews.first(where: { $0.gallerySource === activePane }) {
+            currentTab.closeMedia(gallery)
+            currentTab.focus(activePane)
+            updateChrome()
+            return
+        }
+        if (application.configuration.value.preview?.quick_mode ?? .gallery) == .gallery {
+            let source = activePane
+            let gallery = MediaPreviewController(title: Action.preview.title)
+            gallery.gallerySource = source
+            currentTab.setActive(source)
+            currentTab.showMedia(gallery)
+            wire(gallery)
+            currentTab.focus(source)
+            updateChrome()
             return
         }
         let frame = NSRect(x: 0, y: 0, width: 700, height: 480)

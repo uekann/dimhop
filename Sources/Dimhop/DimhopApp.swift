@@ -121,6 +121,10 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
         configuration.reload()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        browsers.allSatisfy { $0.canCloseEditors() } ? .terminateNow : .terminateCancel
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -201,7 +205,8 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
 
         let file = menu("ファイル", "File")
         add(file, [[.newWindow, .newTab, .newFolder, .newFile], [.open, .openWith, .openInNewTab, .openInOtherPane, .closeTab],
-                   [.info, .preview, .download, .extract, .duplicate, .rename, .revealInFinder, .trash]])
+                   [.info, .preview, .download, .extract, .duplicate, .rename, .revealInFinder, .trash], [.eject]])
+        file.addItem(systemItem(tr("保存", "Save"), #selector(saveEditor), key: "s", target: self))
         let edit = menu("編集", "Edit")
         edit.addItem(systemItem(tr("取り消す", "Undo"), Selector(("undo:")), key: "z"))
         let redo = systemItem(tr("やり直す", "Redo"), Selector(("redo:")), key: "z")
@@ -303,6 +308,7 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(saveEditor) { return activeBrowser?.currentTab.media?.plainEditor?.dirty == true }
         if menuItem.action == #selector(customizeToolbar) { return activeBrowser != nil }
         guard let raw = menuItem.representedObject as? String, let action = Action(rawValue: raw) else { return true }
         if textEditing && [.cut, .copy, .paste, .selectAll].contains(action) {
@@ -331,6 +337,8 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
         if action == .help { showShortcuts(); return }
         if let browser = activeBrowser, browser.canPerform(action) { browser.perform(action) }
     }
+
+    @objc private func saveEditor() { activeBrowser?.currentTab.media?.plainEditor?.savePresentingError() }
 
     @objc private func openConfiguration() { configuration.open() }
 

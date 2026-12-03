@@ -79,6 +79,8 @@ gw = "~/Work"
 
 `image_layout` と `pdf_layout` でそれぞれ `"paged"`（既定、1枚ずつ）か `"continuous"`（縦に連続）を選びます。どちらも開いた直後は1枚が収まるサイズです。動画のキーボード操作には AVKit の標準コントロールを使います。
 
+通常プレビューの open_in は "tab"（既定）で専用タブ、"split" では十分な幅がある単一ペインの右に画像・単一 PDF を開きます。動画や複数の PDF は専用タブです。Space の quick_mode は "gallery"（既定）で選択に追従するペイン、"panel" で独立した Quick Look パネルです。
+
 ## テキスト編集 · [editor]
 
 ```toml
@@ -89,7 +91,7 @@ font_size = 15
 # font_name = "UDEV Gothic 35NF"
 ```
 
-`command` は PATH 上の名前または実行ファイルの絶対パス。既定は `"vim"`。`args` は引数の文字列配列（既定 `[]`）で、最後にファイルパスを渡します。シェルのパイプや変数展開は使いません。`font_name` を省略すると Nerd Font 系を優先し、Powerline は同梱フォント、日本語はシステムフォントで補います。`font_size` は9〜30 pt、既定13です。
+`command` は PATH 上の名前または実行ファイルの絶対パス。既定の "builtin" は標準エディタです。端末版には "vim"、"nvim"、"nano" などを指定します。`args` は引数の文字列配列（既定 `[]`）で、最後にファイルパスを渡します。シェルのパイプや変数展開は使いません。`font_name` を省略すると標準エディタはシステム等幅、端末版は Nerd Font 系を優先し、Powerline は同梱フォント、日本語はシステムフォントで補います。`font_size` は9〜30 pt、既定13です。
 
 ## 定期同期 · [sync]
 
@@ -122,3 +124,27 @@ font_size = 15
 | `keep_days` | 0〜36500日。dimhop が取得したファイルの保持期間。0 は次回同期から期限判定、省略は期限なし。フォルダ構造を保持 |
 
 認証パスワードは設定画面から接続先ごとにキーチェーンへ保存します。ファイルの種類ごとに開くアプリは、一覧でファイルを選んで `i` を押し「この形式を開くアプリ」で指定します。
+
+## 同じリモートの中で保存期間を変える
+
+接続全体には keep_days または keep_minutes を一つ指定します。日数は 0〜36500、分数は 0〜52560000 の整数です。両方省略すると無期限です。0 を指定すると次回以降の同期で、使用中などの保護が外れてから解放します。個別の規則は、対象の接続の直後、次の接続より前に書きます。
+
+```toml
+[[remote]]
+id = "studio"
+type = "sftp"
+host = "studio.example.com"
+user = "artist"
+remote_path = "/data"
+keep_days = 90
+
+[[remote.retention]]
+path = "work"
+keep_minutes = 5
+
+[[remote.retention]]
+path = "work/published"
+# ここから下は無期限
+```
+
+この例では work/client/report.pdf は5分、work/published/final.pdf は無期限、workshop/report.pdf は90日です。path は共有ルートからの相対ディレクトリで、大文字・小文字を区別し、最も深い一致を使います。絶対パス、末尾のスラッシュ、空の要素、ドットや二重ドット、同一パスの重複は設定エラーです。期限確認は同期時に行うため、オフライン中や同期停止中は遅れることがあります。期限を過ぎても既知の名前やフォルダ構造は残ります。

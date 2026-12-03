@@ -1141,8 +1141,8 @@ struct SyncEngine: Sendable {
                             await didRead(path, false)
                         } catch { await didRead(path, false); throw error }
                     } else if !manualUpload, !protectedPaths.contains(where: { path == $0 || path.hasPrefix($0 + "/") }),
-                              let days = profile.keep_days, let downloaded = old?.downloaded,
-                              now.timeIntervalSince(downloaded) >= max(2, Double(days) * 86_400) {
+                              let lifetime = profile.retentionInterval(for: path), let downloaded = old?.downloaded,
+                              now.timeIntervalSince(downloaded) >= max(2, lifetime) {
                         if try await removeVerifiedLocalCopy(file, path: path, local: local, remote: remote, endpoint: endpoint) {
                             journal.entries[path] = .init(remote: remote)
                             inventoryChanged = true

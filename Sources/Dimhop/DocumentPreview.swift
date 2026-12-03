@@ -76,16 +76,24 @@ final class ImageDocumentPreview: NSScrollView {
     }
 
     private let canvas = Canvas()
-    private let items: [(URL, PreviewImage)]
+    private let items: [URL]
+    private var images: [Int: PreviewImage] = [:]
+    private var errors: [Int: String] = [:]
     private let presentation: Configuration.PreviewLayout
     private var pictures: [Int: NSView] = [:]
     private var page = 0
     private var magnificationFromFit: CGFloat = 1
     private var viewport: CGSize = .zero
+    private var reflowing = false
     var onPosition: ((Int, Int, CGFloat) -> Void)?
 
-    init(_ items: [(URL, PreviewImage)], layout: Configuration.PreviewLayout) {
-        self.items = items
+    convenience init(_ items: [(URL, PreviewImage)], layout: Configuration.PreviewLayout) {
+        self.init(urls: items.map(\.0), layout: layout)
+        images = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.offset, $0.element.1) })
+    }
+
+    init(urls: [URL], layout: Configuration.PreviewLayout) {
+        self.items = urls
         presentation = layout
         super.init(frame: .zero)
         documentView = canvas
@@ -125,22 +133,56 @@ final class ImageDocumentPreview: NSScrollView {
         return true
     }
 
+    func setImage(_ result: Result<PreviewImage, Error>, at index: Int) {
+        switch result {
+        case .success(let image): images[index] = image
+        case .failure(let error): errors[index] = error.localizedDescription
+        }
+        let anchor = currentIndex
+        pictures.removeValue(forKey: index)?.removeFromSuperview()
+        reflow(keepPosition: true, anchoredAt: anchor)
+    }
+
+    func showCanceled() {
+        for index in items.indices where images[index] == nil && errors[index] == nil {
+            errors[index] = tr("ダウンロードを取り消しました", "Download canceled")
+            pictures.removeValue(forKey: index)?.removeFromSuperview()
+        }
+        reflow(keepPosition: true)
+    }
+
+    private func picture(at index: Int) -> NSView {
+        if let image = images[index] { return image.makeView(name: items[index].lastPathComponent) }
+        let box = NSView()
+        let label = NSTextField(wrappingLabelWithString: items[index].lastPathComponent + "\n" +
+            (errors[index] ?? tr("読み込み待ち…", "Waiting to load…")))
+        label.alignment = .center
+        label.textColor = .secondaryLabelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(label)
+        NSLayoutConstraint.activate([label.centerXAnchor.constraint(equalTo: box.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: box.centerYAnchor), label.widthAnchor.constraint(lessThanOrEqualTo: box.widthAnchor)])
+        return box
+    }
+
     private var currentIndex: Int {
         if presentation == .paged { return page }
         let center = contentView.bounds.midY
         return pictures.min { abs($0.value.frame.midY - center) < abs($1.value.frame.midY - center) }?.key ?? 0
     }
 
-    @objc func reportPosition() { onPosition?(currentIndex + 1, items.count, magnificationFromFit) }
+    @objc func reportPosition() { if !reflowing { onPosition?(currentIndex + 1, items.count, magnificationFromFit) } }
 
-    private func reflow(keepPosition: Bool = false) {
+    private func reflow(keepPosition: Bool = false, anchoredAt selected: Int? = nil) {
         viewport = contentView.bounds.size
         guard viewport.width > 1, viewport.height > 1, !items.isEmpty else { return }
+        let anchor = selected ?? currentIndex
+        reflowing = true
         let old = contentView.bounds
         let oldCanvas = canvas.bounds
         let visible = presentation == .paged ? [page] : Array(items.indices)
         let sizes = visible.map { index in
-            let natural = items[index].1.size
+            let natural = images[index]?.size ?? viewport
             let scale = PreviewNavigation.fit(natural, in: viewport) * magnificationFromFit
             return CGSize(width: natural.width * scale, height: natural.height * scale)
         }
@@ -156,8 +198,7 @@ final class ImageDocumentPreview: NSScrollView {
         }
         var top = firstInset
         for (position, index) in visible.enumerated() {
-            let (url, image) = items[index]
-            let picture = pictures[index] ?? image.makeView(name: url.lastPathComponent)
+            let picture = pictures[index] ?? picture(at: index)
             if pictures[index] == nil { pictures[index] = picture; canvas.addSubview(picture) }
             let size = sizes[position]
             picture.frame = CGRect(x: (width - size.width) / 2, y: top, width: size.width, height: size.height)
@@ -170,8 +211,12 @@ final class ImageDocumentPreview: NSScrollView {
         } else if presentation == .paged {
             target.origin = CGPoint(x: (width - viewport.width) / 2, y: (height - viewport.height) / 2)
         }
+        if presentation == .continuous, keepPosition, let anchored = pictures[anchor] {
+            target.origin.y = anchored.frame.midY - target.height / 2
+        }
         contentView.scroll(to: contentView.constrainBoundsRect(target).origin)
         reflectScrolledClipView(contentView)
+        reflowing = false
         reportPosition()
     }
 }
@@ -181,6 +226,7 @@ final class PDFDocumentPreview: PDFView {
     private let presentation: Configuration.PreviewLayout
     private var magnificationFromFit: CGFloat = 1
     private var viewport: CGSize = .zero
+    private var reflowing = false
     var onPosition: ((Int, Int, CGFloat) -> Void)?
 
     init(_ document: PDFDocument, layout: Configuration.PreviewLayout) {

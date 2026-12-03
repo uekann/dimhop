@@ -35,6 +35,8 @@ Swift のクラス・構造体・列挙型・アクターから、構成と処�
 `RemoteVideoSource` は `chunks` と一時ファイルを使って取得済みの範囲を管理し、AVKit に必要な範囲を返します。最後のプレビューが閉じると、`SyncCoordinator` が不足分を優先度 `.background` で取得します。全範囲が揃いリモートのメタデータを確認できたら、ミラーに公開します。 [Mermaid ソース](architecture/video-sequence.mmd)
 
 
+複数画像は ImagePreviewQueue がページ順と現在位置を管理します。ページが変わると未完の読み込みを取り消し、選んだ画像を先に取得します。用意できた画像は元のページに表示し、セット全体で一つの DownloadOperation を共有します。
+
 ## Finder からの読み書き
 
 [![File Provider 拡張、XPC サービス、dimhop 本体と rclone の UML シーケンス図](architecture/provider-sequence.svg)](architecture/provider-sequence.svg)

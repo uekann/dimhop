@@ -17,11 +17,13 @@ new_tab_layout = "single"      # single = 1 ペイン、right = 左右、down = 
 new_window_layout = "single"   # single / right / down
 
 [preview]
+open_in = "tab"                # 通常プレビュー: tab = 新規タブ、split = 幅に余裕があるときは右ペイン
+quick_mode = "gallery"         # Space: gallery = 選択に追従するペイン、panel = Quick Look の別パネル
 image_layout = "paged"         # paged = 1 枚ずつ、continuous = 縦に並べる
 pdf_layout = "paged"           # paged = 1 ページずつ、continuous = 縦に並べる
 
 [editor]
-command = "vim"                # 実行ファイル名 (例: nano) または絶対パス
+command = "builtin"            # 標準テキストエディタ。端末で編集する場合は vim、nvim、nano などの名前か絶対パス
 # args = ["-u", "NONE"]        # ファイルパスより前に追加で渡す引数
 # font_name = "UDEV Gothic NF" # 省略時はインストール済み Nerd Font を優先。Powerline 記号と日本語は別フォントで補完
 font_size = 13                 # 9〜30 pt
@@ -107,7 +109,7 @@ interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モ
 # 下記はすべての既定キーです。行をコピーするか # を外して値を変えると上書きできます。
 # "none" は割り当て解除です。修飾キーは Cmd+Ctrl+Option+Shift の順です。
 # 文字キーの大文字は Shift を表します (V = Shift+v)。
-# gg のように、修飾キーなしの文字を続けて押すキーも設定できます。
+# 連続入力は gg、または "Ctrl+W v" のように書きます。後者は Ctrl+W を離してから v を押します。
 
 # 移動・検索
 # h = "parent"                 # 親フォルダへ
@@ -124,6 +126,8 @@ interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モ
 # "Cmd+O" = "open"
 # "Cmd+[" = "back"              # 履歴を戻る
 # "Cmd+]" = "forward"           # 履歴を進む
+# "Ctrl+O" = "back"
+# "Ctrl+I" = "forward"
 # "Cmd+R" = "refresh"
 # "Cmd+Shift+G" = "location"    # パス入力
 # "/" = "search"               # 現在のフォルダ直下を絞り込み
@@ -139,35 +143,38 @@ interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モ
 # "Cmd+T" = "new_tab"
 # "Cmd+W" = "close_tab"
 # "Cmd+Shift+T" = "open_in_new_tab"
+# gt = "next_tab"
+# gT = "previous_tab"
 # "Ctrl+Tab" = "next_tab"
 # "Ctrl+Shift+Tab" = "previous_tab"
 # "Cmd+Shift+]" = "next_tab"
 # "Cmd+Shift+[" = "previous_tab"
 # "Cmd+Ctrl+T" = "new_tab_split_right"
 # "Cmd+Ctrl+Shift+T" = "new_tab_split_down"
-# v = "split_right"            # 現在のペインを左右に分割
-# s = "split_down"             # 現在のペインを上下に分割
+# "Ctrl+W v" = "split_right"            # 現在のペインを左右に分割
+# "Ctrl+W s" = "split_down"             # 現在のペインを上下に分割
 # "Cmd+Ctrl+\\" = "split_right"
 # "Cmd+Ctrl+-" = "split_down"
-# q = "close_pane"             # 分割したペインを閉じる
+# "Ctrl+W c" = "close_pane"
+# "Ctrl+W q" = "close_pane"             # 分割したペインを閉じる
 # "Cmd+Ctrl+W" = "close_pane"
-# H = "pane_left"
-# J = "pane_down"
-# K = "pane_up"
-# L = "pane_right"
-# "gT" = "pane_to_tab"   # ペインを新規タブに移す
+# "Ctrl+W h" = "pane_left"
+# "Ctrl+W j" = "pane_down"
+# "Ctrl+W k" = "pane_up"
+# "Ctrl+W l" = "pane_right"
+# "Ctrl+W T" = "pane_to_tab"   # ペインを新規タブに移す
 # "gW" = "tab_to_window"   # タブを新規ウインドウに移す
 # "gv" = "tab_to_pane_right"   # タブを隣のタブの右ペインにする
 # "gs" = "tab_to_pane_down"   # タブを隣のタブの下ペインにする
-# "Ctrl+Shift+H" = "swap_pane_left"   # 左のペインと入れ替える
-# "Ctrl+Shift+J" = "swap_pane_down"   # 下のペインと入れ替える
-# "Ctrl+Shift+K" = "swap_pane_up"   # 上のペインと入れ替える
-# "Ctrl+Shift+L" = "swap_pane_right"   # 右のペインと入れ替える
-# "gH" = "narrow_pane"   # ペインの幅を縮める
-# "gL" = "widen_pane"   # ペインの幅を広げる
-# "gJ" = "grow_pane"   # ペインの高さを広げる
-# "gK" = "shrink_pane"   # ペインの高さを縮める
-# w = "focus_next_pane"
+# "Ctrl+W H" = "swap_pane_left"   # 左のペインと入れ替える
+# "Ctrl+W J" = "swap_pane_down"   # 下のペインと入れ替える
+# "Ctrl+W K" = "swap_pane_up"   # 上のペインと入れ替える
+# "Ctrl+W L" = "swap_pane_right"   # 右のペインと入れ替える
+# "Ctrl+W <" = "narrow_pane"   # ペインの幅を縮める
+# "Ctrl+W >" = "widen_pane"   # ペインの幅を広げる
+# "Ctrl+W +" = "grow_pane"   # ペインの高さを広げる
+# "Ctrl+W -" = "shrink_pane"   # ペインの高さを縮める
+# "Ctrl+W w" = "focus_next_pane"
 # "Cmd+Ctrl+]" = "focus_next_pane" # 内蔵エディタからファイル一覧に戻るときも使用可能
 # b = "focus_sidebar"         # b で戻る。サイドバーでは j/k で移動し l/Return で開く
 # "Cmd+Ctrl+B" = "focus_sidebar"
@@ -195,11 +202,13 @@ interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モ
 # M = "move_to_other_pane"     # 選択項目を分割先のペインに移動
 # i = "info"
 # "Cmd+I" = "info"
+# "Cmd+E" = "eject"          # SD カードやマウント済みの共有を取り出す
 # o = "open_with"
 # "Cmd+Option+O" = "open_with"
 # Space = "preview"           # クイックルック。ビジュアル選択中は下記の割り当てが優先
 # a = "select_all"
 # "Cmd+A" = "select_all"
+# v = "visual_select"
 # V = "visual_select"         # j/k で範囲選択、Esc でカーソル位置の1項目に戻る
 # D = "download"              # 項目を開かずに取得。フォルダは中身ごと取得
 # "Cmd+2" = "view_list"
@@ -246,7 +255,12 @@ interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モ
 # auth = "key"               # auto / key / password / agent / openssh
 # key_file = "~/.ssh/id_ed25519" # auth = "key" の場合は必須
 # known_hosts = "~/.ssh/known_hosts"
-# keep_days = 30
+# keep_days = 30             # この接続全体の既定。日数の代わりに keep_minutes = 15 も指定可能
+# [[remote.retention]]
+# path = "work"              # remote_path からの相対ディレクトリ。下の階層にも適用
+# keep_minutes = 5
+# [[remote.retention]]
+# path = "work/archive"      # 一番深い一致が優先。期間の両方を省略すると、この配下は無期限
 
 # SSH の Host 別名を使う例。User・Port・IdentityFile・ProxyJump などは OpenSSH が解釈します。
 # [[remote]]

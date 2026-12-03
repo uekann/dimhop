@@ -187,8 +187,13 @@ struct SettingsView: View {
             HStack(spacing: 8) {
                 if profile.active {
                     phase(sync.phases[profile.id] ?? .idle)
-                    if let days = profile.keep_days {
+                    if let minutes = profile.keep_minutes {
+                        Text(tr("保持 \(minutes) 分", "Keep \(minutes) minutes"))
+                    } else if let days = profile.keep_days {
                         Text(tr("保持 \(days) 日", "Keep \(days) days"))
+                    }
+                    if let count = profile.retention?.count, count > 0 {
+                        Text(tr("個別設定 \(count) 件", "\(count) directory rules"))
                     }
                     if let count = sync.conflicts[profile.id], count > 0 {
                         Text(tr("競合 \(count) 件", "\(count) conflicts")).foregroundStyle(.orange)

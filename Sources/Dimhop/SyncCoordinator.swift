@@ -105,6 +105,7 @@ final class SyncCoordinator: ObservableObject {
     private var providerUploads: [String: UUID] = [:]
     private var uploadPaths: [String: String] = [:]
     private var backgroundReads: [String: String] = [:]
+    private var openEditors: [Directory: Int] = [:]
     private var pinnedPaths: [Directory: Date] = [:]
     private var mutatingProfiles: Set<String> = []
     private var localWatcher: FSEventStreamRef?
@@ -484,6 +485,7 @@ final class SyncCoordinator: ObservableObject {
         let cached = manual != nil || (!refresh && fresh(listedTrees[root])) ? files(for: profile) : nil
         let progressKey = manual?.key ?? "sync/" + id
         let protected = Set(pinnedPaths.compactMap { key, time in key.profile == id && time > Date() ? key.path : nil })
+            .union(openEditors.keys.filter { $0.profile == id }.map(\.path))
         defer { retireTransfer(progressKey); saveInventory(id) }
         do {
             try Task.checkCancellation()
@@ -790,6 +792,16 @@ final class SyncCoordinator: ObservableObject {
         }
         if let key = videoOperations[id] { videos.removeValue(forKey: key)?.completion?.cancel() }
         activeDownloads[id]?.cancel()
+    }
+
+    func retainForEditing(_ file: URL) -> (() -> Void)? {
+        guard let profile = profile(for: file), let path = file.relativePath(in: profile.root) else { return nil }
+        let key = Directory(profile: profile.id, path: path)
+        openEditors[key, default: 0] += 1
+        return { [weak self] in
+            guard let self, let count = openEditors[key] else { return }
+            openEditors[key] = count > 1 ? count - 1 : nil
+        }
     }
 
     func materialize(_ file: URL, priority: DownloadPriority = .normal, notifyFinder: Bool = true) async throws -> URL {

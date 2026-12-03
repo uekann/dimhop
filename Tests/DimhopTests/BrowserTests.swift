@@ -244,7 +244,7 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     #expect(settings.app_icon == .standard)
     #expect(settings.preview?.image_layout == .paged)
     #expect(settings.preview?.pdf_layout == .paged)
-    #expect(settings.editor?.command == "vim")
+    #expect(settings.editor?.command == "builtin")
     #expect(settings.sidebarPlaces.count == 9)
     #expect(settings.sidebarPlaces.prefix(7).allSatisfy { $0.icon != nil })
     #expect(settings.sidebarPlaces.suffix(2).map(\.source) == [.remotes, .volumes])
@@ -495,12 +495,12 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     let pdf = MediaSelection.presentations(for: files(["A.pdf", "B.pdf", "C.pdf"]))
     #expect(pdf.map { $0.selection.title } == ["A.pdf", "B.pdf", "C.pdf"])
     #expect(pdf.map(\.newTab) == [true, true, true])
-    #expect(MediaSelection.presentations(for: files(["A.pdf"])).first?.newTab == false)
+    #expect(MediaSelection.presentations(for: files(["A.pdf"])).first?.newTab == true)
     let videos = MediaSelection.presentations(for: files(["A.mov", "B.mp4"]))
     #expect(videos.map(\.newTab) == [true, true])
     let images = MediaSelection.presentations(for: files(["A.png", "B.svg"]))
     #expect(images.count == 1)
-    #expect(images.first?.newTab == false)
+    #expect(images.first?.newTab == true)
 }
 
 @Test @MainActor func editorDeliversRepeatedKeyDownsToVim() async throws {
@@ -884,26 +884,30 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
             #expect(browser.handle(event))
             window.contentView?.layoutSubtreeIfNeeded()
         }
+        @MainActor func paneKey(_ keyName: String, flags: NSEvent.ModifierFlags = []) throws {
+            try key("w", flags: .control, code: 13)
+            try key(keyName, flags: flags)
+        }
         let first = browser.activePane
-        try key("v")
+        try paneKey("v")
         let right = browser.activePane
-        try key("s")
+        try paneKey("s")
         let moved = browser.activePane
         moved.model.visit(child)
         #expect(browser.currentTab.leafCount == 3 && moved !== right && right !== first)
         let before = moved.view.bounds.size
-        try key("g"); try key("L", flags: .shift)
+        try paneKey(">", flags: .shift)
         #expect(moved.view.bounds.width > before.width)
-        try key("g"); try key("J", flags: .shift)
+        try paneKey("+", flags: .shift)
         #expect(moved.view.bounds.height > before.height)
         let originalX = moved.view.convert(moved.view.bounds, to: nil).midX
-        try key("H", flags: [.control, .shift], code: 4)
+        try paneKey("H", flags: .shift)
         #expect(browser.activePane === moved && moved.view.convert(moved.view.bounds, to: nil).midX < originalX)
-        try key("g"); try key("T", flags: .shift)
+        try paneKey("T", flags: .shift)
         #expect(browser.currentTab.leafCount == 1 && browser.activePane === moved)
         try key("g"); try key("v")
         #expect(browser.currentTab.leafCount == 3 && browser.activePane === moved)
-        try key("g"); try key("T", flags: .shift)
+        try paneKey("T", flags: .shift)
         try key("g"); try key("W", flags: .shift)
         let new = try #require(NSApplication.shared.windows.compactMap { $0.windowController as? BrowserWindow }.first { $0 !== browser && $0.activePane === moved })
         defer { new.window?.close() }
@@ -965,4 +969,139 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
         #expect(window.isOpaque)
         withExtendedLifetime(app) {}
     }
+}
+
+@Test func nestedRetentionSettingsRejectAmbiguousPathsAndUnits() throws {
+    let base = "[[remote]]\nid = 'fixture'\ntype = 'sftp'\nhost = 'example.test'\nuser = 'fixture'\nremote_path = '/data'\nkeep_days = 30\n"
+    let rule = "[[remote.retention]]\npath = 'drafts'\nkeep_minutes = 5\n"
+    let config = try Configuration.decode(Data((base + rule).utf8))
+    let profile = try #require(config.remotes.first)
+    #expect(profile.retentionInterval(for: "drafts/client/file.pdf") == 300)
+    #expect(profile.retentionInterval(for: "drafts-old/file.pdf") == 2_592_000.0)
+    for bad in [rule + "keep_days = 1", rule + rule, rule + "unknown = 1",
+                rule.replacingOccurrences(of: "drafts", with: "../drafts")] {
+        #expect(throws: Error.self) { try Configuration.decode(Data((base + bad).utf8)) }
+    }
+}
+
+@Test @MainActor func imageQueuePublishesBeforeAllFilesAndReprioritizesAnUnfinishedPage() async throws {
+    let queue = ImagePreviewQueue(count: 5)
+    var started: [Int] = []
+    var displayed: [Int] = []
+    let task = Task {
+        try await queue.run { index in
+            started.append(index)
+            if index == 2 && started.filter({ $0 == 2 }).count == 1 { try await Task.sleep(for: .seconds(20)) }
+            displayed.append(index)
+        } failed: { _, error in Issue.record(error) }
+    }
+    let deadline = ContinuousClock.now + .seconds(3)
+    while started.last != 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+    #expect(displayed == [0, 1])
+    queue.select(3)
+    try await task.value
+    #expect(started == [0, 1, 2, 3, 4, 2])
+    #expect(displayed == [0, 1, 3, 4, 2])
+}
+
+@Test @MainActor func nativeEditorSavesBOMAndLineEndingsAndRefusesToOverwriteExternalEdits() throws {
+    try withDirectory { directory in
+        let url = directory.appending(path: "example.json")
+        let bom = Data([0xef, 0xbb, 0xbf])
+        let original = "{\r\n  \"value\": true\r\n}\r\n"
+        try (bom + Data(original.utf8)).write(to: url)
+        let editor = try PlainTextEditor(document: EditorDocument(file: url), settings: nil)
+        #expect(!editor.dirty)
+        let manager = try #require(editor.textView.layoutManager)
+        #expect(manager.temporaryAttribute(.foregroundColor, atCharacterIndex: 6, effectiveRange: nil) != nil)
+        let edited = original.replacingOccurrences(of: "true", with: "false")
+        editor.textView.string = edited
+        #expect(editor.dirty)
+        try editor.save()
+        #expect(try Data(contentsOf: url) == bom + Data(edited.utf8))
+        #expect(!editor.dirty)
+        try Data("other editor".utf8).write(to: url)
+        editor.textView.string = "my edits"
+        #expect(throws: Error.self) { try editor.save() }
+        #expect(editor.dirty)
+        #expect(try Data(contentsOf: url) == Data("other editor".utf8))
+    }
+}
+
+@Test @MainActor func galleryFollowsSelectionAndNormalPreviewUsesAClosableTab() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let settings = root.appending(path: "config.toml")
+    try "[sidebar]\nvisible=false".write(to: settings, atomically: true, encoding: .utf8)
+    let svg = root.appending(path: "a.svg"), txt = root.appending(path: "b.txt")
+    try Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20"/></svg>"#.utf8).write(to: svg)
+    try Data("text".utf8).write(to: txt)
+    let app = DimhopApplication(configuration: .init(file: settings), sync: .init(stateDirectory: root.appending(path: "state")))
+    let browser = BrowserWindow(application: app, directory: root, layout: .single)
+    let window = try #require(browser.window)
+    defer { window.close(); withExtendedLifetime(app) {} }
+    window.contentView?.layoutSubtreeIfNeeded()
+    for _ in 0..<100 where browser.model.items.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+    browser.perform(.focusSidebar)
+    #expect(browser.sidebarVisible)
+    browser.perform(.focusSidebar)
+    #expect(!browser.sidebarVisible)
+    browser.perform(.toggleSidebar)
+    window.contentView?.layoutSubtreeIfNeeded()
+    browser.perform(.focusSidebar)
+    browser.perform(.focusSidebar)
+    #expect(browser.sidebarVisible)
+    let tab = browser.currentTab
+    browser.model.selection = [svg.path]
+    browser.perform(.preview)
+    let gallery = try #require(tab.media)
+    #expect(gallery.gallerySource === tab.activePane && gallery.titleText == "a.svg" && tab.leafCount == 2)
+    browser.perform(.down)
+    for _ in 0..<100 where gallery.titleText != "b.txt" { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(gallery.titleText == "b.txt" && !gallery.isEditor && browser.currentTab === tab)
+    browser.perform(.preview)
+    #expect(tab.leafCount == 1)
+    browser.model.selection = [svg.path]
+    browser.perform(.open)
+    #expect(browser.currentTab !== tab && browser.currentTab.displaysOnlyMedia)
+    func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+    let close = try #require(descendants(window.contentView!).compactMap { $0 as? NSButton }.first {
+        $0.tag == 1 && $0.toolTip?.contains("a.svg") == true && !$0.isHidden && $0.image != nil
+    })
+    close.performClick(nil)
+    #expect(browser.currentTab === tab)
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["DIMHOP_TEST_EJECT_IMAGE"] == "1"))
+@MainActor func ejectActionUnmountsItsOwnDisposableVolume() async throws {
+    let name = "dimhop-eject-" + UUID().uuidString
+    let image = FileManager.default.temporaryDirectory.appending(path: name + ".dmg")
+    let mount = URL(fileURLWithPath: "/Volumes/" + name, isDirectory: true)
+    let tool = URL(fileURLWithPath: "/usr/bin/hdiutil")
+    func diskImage(_ arguments: [String]) throws {
+        let process = Process()
+        process.executableURL = tool
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        if process.terminationStatus != 0 { throw DimhopError("hdiutil \(arguments[0]) · \(process.terminationStatus)") }
+    }
+    try diskImage(["create", "-size", "16m", "-fs", "HFS+", "-volname", name, image.path])
+    defer { try? FileManager.default.removeItem(at: image) }
+    try diskImage(["attach", "-noautoopen", "-mountpoint", mount.path, image.path])
+    defer { if FileManager.default.fileExists(atPath: mount.path) { try? diskImage(["detach", mount.path]) } }
+    let state = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: state) }
+    let app = DimhopApplication(configuration: .init(file: state.appending(path: "config.toml")), sync: .init(stateDirectory: state))
+    let browser = BrowserWindow(application: app, directory: mount, layout: .single)
+    defer { browser.window?.close(); withExtendedLifetime(app) {} }
+    #expect(browser.canPerform(.eject))
+    browser.perform(.eject)
+    let deadline = ContinuousClock.now + .seconds(12)
+    while FileManager.default.fileExists(atPath: mount.path), ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    #expect(!FileManager.default.fileExists(atPath: mount.path))
 }

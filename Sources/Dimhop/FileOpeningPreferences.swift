@@ -9,7 +9,7 @@ enum FileOpening: Hashable {
         let ext = url.pathExtension.lowercased()
         if Archive.supports(url) { return .extract }
         if MediaSelection.Kind(url) != nil { return .preview }
-        let textExtensions: Set<String> = ["toml", "json", "jsonc", "yaml", "yml", "ini", "conf", "env", "log", "md", "sh"]
+        let textExtensions: Set<String> = ["toml", "json", "jsonc", "yaml", "yml", "ini", "conf", "env", "log", "md", "sh", "rs", "go", "py", "ts", "tsx", "jsx", "rb"]
         let textNames: Set<String> = [".editorconfig", ".gitignore", ".gitattributes", ".vimrc", ".zshrc",
                                       ".bashrc", ".profile", ".env", "makefile", "dockerfile"]
         let type = UTType(filenameExtension: ext)

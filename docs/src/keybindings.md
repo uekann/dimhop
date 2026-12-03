@@ -22,6 +22,7 @@
 | 修飾キーと英字 | `"Cmd+Ctrl+U"`、`"Cmd+Option+Shift+P"` | 使用する修飾キーを Cmd・Ctrl・Option・Shift の順に並べ、最後の英字を大文字にする。⌥ は Option |
 | 名前のあるキー | `Escape`、`"Ctrl+Tab"`、`"Cmd+Delete"` | キー名は大文字・小文字まで表の通りにする |
 | 2文字を順番に押す | `gg`、`gT` | 一覧で1文字、続けて0.8秒以内に2文字目を押す。先頭の文字は単独キーとして割り当てていない文字を使う |
+| 修飾キーから始める連続入力 | "Ctrl+W v" | Ctrl+W を離してから0.8秒以内に v を押す。2打目の大文字・記号も区別する |
 | 既定キーを無効にする | `d = "none"` | 右辺を `"none"` にするとそのキーは操作を実行しない |
 
 名前のあるキーは `Return`、`Tab`、`Space`、`Delete`（後退削除）、`ForwardDelete`、`Escape`、`F2`、`Home`、`End`、`PageUp`、`PageDown`、`Left`、`Right`、`Up`、`Down` です。Esc の代替を割り当てるときは `"Ctrl+["` も個別に指定します。
@@ -38,6 +39,10 @@ gd = "download"
 ge = "extract"
 "Ctrl+E" = "remove_local_copy"
 ```
+
+## 既定の選び方
+
+ペインは Vim の Ctrl+W に続けて v / s で分割、h / j / k / l で移動、c で閉じます。H / J / K / L は dimhop では隣のペインとの交換です。gt / gT はタブ移動、Ctrl+O / Ctrl+I は履歴、v / V は項目単位のビジュアル選択です。ファイル一覧では n / N が新規ファイル／フォルダ、i が情報表示、b がサイドバーです。[Neovim のウインドウ操作](https://neovim.io/doc/user/windows.html)
 
 ## 操作名の一覧
 
@@ -61,6 +66,7 @@ ge = "extract"
 | `delete_to_register` | 削除して保持。元の場所から消え、`p` で復元または移動 |
 | `cut` | 移動元を記録する。次のペーストで移動 |
 | `copy` | ファイルをコピーする |
+| `eject` | 選択中の外部ボリュームまたはマウント済み共有を取り出す（⌘E） |
 | `extract` | 選択した ZIP・tar アーカイブを現在のフォルダに展開 |
 | `paste` | 項目をペースト |
 | `trash` | 確認後に削除。ローカルはゴミ箱、ミラー上のリモート項目は完全削除 |
