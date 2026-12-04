@@ -271,13 +271,13 @@ choose_number = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
 # remote_path = "Shared/Projects" # 共有名から始まるパス
 # keep_days = 14
 
-# Kerberos を使う SMB 接続の例。事前に取得したサービス用チケットを読みます。
+# Kerberos を使う SMB 接続の例。kinit で取得したチケットのキャッシュを指定します。
 # [[remote]]
 # id = "office-smb"
 # type = "smb"
 # host = "files.example.net"
 # auth = "kerberos"
-# kerberos_ccache = "FILE:/path/to/krb5cc" # ファイルパス、FILE:、DIR:。省略時は rclone の既定
+# kerberos_ccache = "~/.config/dimhop/krb5cc-work" # ファイルパス、FILE:、DIR:。省略時は rclone の既定
 # spn = "cifs/files.example.net" # サーバーが指定するサービス名。通常は省略可
 # remote_path = "Projects"
 

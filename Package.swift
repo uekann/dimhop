@@ -24,7 +24,8 @@ let package = Package(
             ],
             resources: [.process("Resources")]
         ),
-        .testTarget(name: "DimhopTests", dependencies: ["Dimhop", "DimhopCore", "ProviderBridge"])
+        .testTarget(name: "DimhopTests", dependencies: ["Dimhop", "DimhopCore", "ProviderBridge"],
+                    resources: [.copy("Fixtures/landscape.mp4")])
     ],
     swiftLanguageModes: [.v5]
 )

@@ -151,6 +151,8 @@ final class MediaPreviewController: NSViewController {
             headerTop!,
             header.heightAnchor.constraint(equalToConstant: 34),
             separator.topAnchor.constraint(equalTo: header.bottomAnchor),
+            // Without a height, NSBox can lay this separator out vertically in a narrow window.
+            separator.heightAnchor.constraint(equalToConstant: 1),
             bodyBelowHeader!,
             body.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
@@ -357,6 +359,7 @@ final class MediaPreviewController: NSViewController {
         playerStatus?.invalidate()
         let playerView = self.playerView ?? AVPlayerView()
         playerView.player?.pause()
+        playerView.videoGravity = .resizeAspect
         playerView.controlsStyle = isFullScreen ? .floating : .inline
         playerView.allowsPictureInPicturePlayback = true
         playerView.showsFullScreenToggleButton = false

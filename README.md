@@ -1,42 +1,44 @@
 # dimhop
 
-dimension + vim + hop。キーボードでフォルダやファイルを行き来する macOS 用ファイルマネージャーです。タブと分割ペイン、Vim 風の操作、zoxide ジャンプ、SFTP・SMB・FTPS・NFS・rsync・iCloud を使った同期に対応します。
+キーボードで操作できる macOS 用ファイルマネージャーです。タブ・分割ペイン、メディアプレビュー、テキスト編集、オンデマンドのリモート同期を使えます。名前の由来は dimension + vim + hop です。
 
-## 起動
+## この Mac にインストール
 
-dimhop.app は macOS 14 以降で動作し、SFTP・SMB・FTPS 用の rclone を同梱しています。NFS と rsync は macOS のクライアントを使います。ソースからビルドする場合は Xcode または Swift 6.1 以降の Command Line Tools を用意してください。
+macOS 14 以降に対応します。**ビルド済みの場合**は、起動中の dimhop を終了し、Finder で `dist/dimhop.app` を「アプリケーション」にコピーして、コピー先から起動してください。[インストールと Finder の有効化](docs/src/install.md)
+
+**ソースから作る場合**は Swift 6.1 以降の Xcode または Command Line Tools を用意して、次を実行します。
 
 ```sh
 ./Scripts/build-app.sh
-open dist/dimhop.app
+open -R dist/dimhop.app
 ```
 
-Finder と他アプリの「開く」から NAS を利用する場合は、dimhop.app を「アプリケーション」に置き、接続を設定して Finder の「場所」から有効にします。[File Provider の設定](docs/src/sync.md)
+SFTP・SMB・FTPS 用の rclone をアプリに同梱しています。NFS・rsync は macOS のクライアントを使います。
 
-設定ファイルは `~/.config/dimhop/config.toml` に作成されます。
+## 使い方
 
-## 配布用ビルド
+| やりたいこと | ガイド |
+| --- | --- |
+| ファイルを開く・移す | [最初の5分](docs/src/start.md) · [操作とコマンド](docs/src/usage.md) |
+| 画像・PDF・動画を表示する | [プレビューと編集](docs/src/media.md) |
+| NAS やサーバーを登録する | [接続と転送](docs/src/sync.md) · [認証別 TOML 例](docs/src/authentication.md) |
+| `~/.config/dimhop/config.toml` を編集する | [設定リファレンス](docs/src/configuration.md) · [キーの記法と全操作](docs/src/keybindings.md) |
+| 接続エラーを調べる | [トラブルシューティング](docs/src/troubleshooting.md) |
 
-`./Scripts/build-app.sh release universal` で Apple Silicon と Intel の両方に対応する `dist/dimhop.app` を作れます。引数を省略すると、ビルドした Mac の CPU 用になります。`DIMHOP_SIGN_IDENTITY` に Developer ID Application の署名 ID を指定すると、本体・File Provider 拡張・同梱の rclone にその署名を使います。既定はローカル用の ad hoc 署名です。
+日本語ガイドをブラウザで読むには `mdbook build docs` を実行し、`docs/book/index.html` を開きます。
 
-ビルド時に固定バージョンの公式配布物を取得し、SHA-256 を検証します。再ビルドでは `.build/rclone/` のキャッシュを再検証して使います。バージョンとハッシュは `Scripts/bundle-rclone.py` にあり、更新時は公式の署名付き `SHA256SUMS` と照合します。配布物の `Contents/Resources/Licenses/rclone.txt` に rclone の MIT ライセンス、Go と依存ライブラリの表記、対応するソースのリンクを収録します。[rclone のリリース署名](https://rclone.org/release_signing/)・[rclone のライセンス](https://rclone.org/licence/)
+## 開発と配布
 
-## ドキュメント
+| 目的 | コマンド・設定 |
+| --- | --- |
+| テストを実行 | `./Scripts/test.sh`。ビルド済みアプリの rclone、または PATH の rclone を使用 |
+| CPU を指定してビルド | `./Scripts/build-app.sh release universal` は Apple Silicon と Intel の両方に対応。省略時はこの Mac 向け |
+| Developer ID で署名 | `DIMHOP_SIGN_IDENTITY` に署名 ID を指定。本体・機能拡張・rclone に適用。省略時はローカル用の ad hoc 署名 |
 
-[最初の5分](docs/src/start.md) · [目的別ガイド](docs/src/index.md) · [設定](docs/src/configuration.md) · [操作一覧](docs/src/keybindings.md)
+- **同期の往復テスト**はループバックの専用サーバーを使います。`DIMHOP_TEST_<TYPE>_PORT`、`DIMHOP_TEST_<TYPE>_ROOT`、必要に応じて `DIMHOP_TEST_<TYPE>_PATH` で共有を指定します。SMB Kerberos の一覧・取得テストには `DIMHOP_TEST_SMB_KERBEROS_CACHE` と任意の `DIMHOP_TEST_SMB_SPN` も指定します。
+- **iCloud の状態テスト**は `DIMHOP_TEST_CACHED_ICLOUD_DIRECTORY` に全項目を取得済みのテストフォルダを指定します。読み取り専用です。
+- **サイドバーの描画テスト**は画面収録を許可したターミナルで `DIMHOP_TEST_SIDEBAR_COMPOSITING=1 ./Scripts/test.sh --filter sidebarComposites` を実行します。
 
-```sh
-mdbook build docs
-open docs/book/index.html
-```
+rclone のバージョンと SHA-256 は `Scripts/bundle-rclone.py` で固定しています。ビルド時に取得・検証し、再ビルドでもキャッシュを検証します。更新時は公式の署名付き `SHA256SUMS` を照合します。配布物の `Contents/Resources/Licenses/rclone.txt` に MIT ライセンス、Go・依存ライブラリの表記、対応ソースへのリンクがあります。[rclone のリリース署名](https://rclone.org/release_signing/) · [ライセンス](https://rclone.org/licence/)
 
-## テスト
-
-```sh
-./Scripts/test.sh
-```
-
-同期テストはビルド済みの dimhop.app があれば同梱の rclone を使います。アプリを組み立てずにテストする場合は実行可能な rclone を PATH に置いてください。SFTP・SMB・FTPS・NFS・rsync の往復テストは、ループバックで起動した専用サーバーのポート (`DIMHOP_TEST_<TYPE>_PORT`) と一時共有のパス (`DIMHOP_TEST_<TYPE>_ROOT`) を渡すと実行されます。エクスポートやモジュールは `DIMHOP_TEST_<TYPE>_PATH` で指定します。
-全項目を取得済みの iCloud テストフォルダを `DIMHOP_TEST_CACHED_ICLOUD_DIRECTORY` に指定すると、読み取り専用でフォルダの保存状態も検証します。
-サイドバーの半透明表示は `DIMHOP_TEST_SIDEBAR_COMPOSITING=1 ./Scripts/test.sh --filter sidebarComposites` で確認できます。画面収録を許可したターミナルで実行すると、テスト用ウインドウの背後を赤と青に切り替え、サイドバー・タブ・一覧の色を比較します。
-テストスクリプトは、Xcode と単独の Command Line Tools のそれぞれで Swift Testing を使用します。開発時の受け入れ基準は [要件書](REQUIREMENTS.md) にあります。
+[開発要件](REQUIREMENTS.md) · [実装の UML](docs/src/architecture.md)

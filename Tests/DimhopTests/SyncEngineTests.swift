@@ -1110,6 +1110,28 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
         #expect(try await engine.listDirectory("")[name]?.size == 1)
         await engine.session.shutdown()
     }
+    if let cache = env["DIMHOP_TEST_SMB_KERBEROS_CACHE"], let root = env["DIMHOP_TEST_SMB_ROOT"] {
+        let fixture = try Fixture(network: .smb)
+        defer { fixture.cleanUp() }
+        let name = UUID().uuidString + ".txt"
+        let contents = Data("Kerberos share".utf8)
+        let marker = URL.local(root).appending(path: name)
+        try contents.write(to: marker, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        var profile = fixture.engine.profile
+        profile.auth = .kerberos
+        profile.user = nil
+        profile.kerberos_ccache = cache
+        profile.spn = env["DIMHOP_TEST_SMB_SPN"]
+        let engine = SyncEngine(profile: profile, iCloud: fixture.remote, executable: fixture.engine.executable,
+                                stateDirectory: fixture.engine.stateDirectory, lookupPassword: { _ in
+            Issue.record("Kerberos authentication requested a password")
+            return nil
+        })
+        #expect(try await engine.listDirectory("")[name]?.size == Int64(contents.count))
+        #expect(try Data(contentsOf: await engine.fetch(name).url) == contents)
+        await engine.session.shutdown()
+    }
     if let port = env["DIMHOP_TEST_FTPS_IMPLICIT_PORT"].flatMap(Int.init), let root = env["DIMHOP_TEST_FTPS_ROOT"] {
         let fixture = try Fixture(network: .ftps)
         defer { fixture.cleanUp() }

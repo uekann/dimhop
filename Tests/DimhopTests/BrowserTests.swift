@@ -268,6 +268,7 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     checkKeys(Configuration.Editor.CodingKeys.self)
     checkKeys(Configuration.Tabs.CodingKeys.self)
     checkKeys(Configuration.Remote.CodingKeys.self)
+    checkKeys(Configuration.Remote.Retention.CodingKeys.self)
 
     #expect(settings.bindings["j"] == .down && settings.bindings["Down"] == .down)
     #expect(settings.bindings["Ctrl+W v"] == .splitRight)
@@ -284,6 +285,23 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     #expect(settings.visualBindings["Escape"] == .leaveVisual)
     #expect(settings.visualBindings["Ctrl+["] == .leaveVisual)
     #expect(settings.bindings["Ctrl+["] == .clearSearch)
+}
+
+@Test func guideExamplesLoadWithTheApplicationConfigurationDecoder() throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let directory = root.appending(path: "docs/src")
+    let pages = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+    for page in pages where page.pathExtension == "md" && page.lastPathComponent != "defaults.md" {
+        // defaults.md embeds the shipping template, covered by documentedDefaultKeysMatchRuntimeBindings.
+        let markdown = try String(contentsOf: page, encoding: .utf8)
+        for match in markdown.matches(of: #/(?ms)^```toml\n(.*?)^```$/#) {
+            do {
+                _ = try Configuration.decode(Data(match.1.utf8))
+            } catch {
+                Issue.record("\(page.lastPathComponent) contains an invalid configuration example: \(error)")
+            }
+        }
+    }
 }
 
 @Test @MainActor func defaultOpeningIsStoredPerFileType() throws {
@@ -781,30 +799,78 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
 }
 
 
+@MainActor private func playerView(in view: NSView) -> AVPlayerView? {
+    if let player = view as? AVPlayerView { return player }
+    for child in view.subviews {
+        if let player = playerView(in: child) { return player }
+    }
+    return nil
+}
+
+@Test @MainActor func narrowMovieTabKeepsWindowSizeAndCentersTheVideo() async throws {
+    let sample = try #require(Bundle.module.url(forResource: "landscape", withExtension: "mp4"))
+    let root = URL.temporaryDirectory.appending(path: "dimhop-video-layout-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let movie = root.appending(path: "Clip.mp4")
+    try FileManager.default.copyItem(at: sample, to: movie)
+    let app = DimhopApplication(configuration: .init(file: root.appending(path: "config.toml")),
+                                sync: SyncCoordinator(stateDirectory: root.appending(path: "state")))
+    let browser = BrowserWindow(application: app, directory: root, layout: .single)
+    let window = try #require(browser.window)
+    defer { window.close(); withExtendedLifetime(app) {} }
+    window.setFrame(NSRect(x: 40, y: 45, width: 770, height: 850), display: true)
+    window.orderBack(nil)
+    let before = window.frame
+    let deadline = ContinuousClock.now + .seconds(8)
+    while !browser.model.items.contains(where: { $0.id == movie.path }), ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    browser.model.selection = [movie.path]
+    browser.perform(.open)
+    let preview = try #require(browser.currentTab.media)
+    while playerView(in: preview.view)?.isReadyForDisplay != true, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    let player = try #require(playerView(in: preview.view))
+    for size in [before.size, NSSize(width: 600, height: 780), NSSize(width: 960, height: 530)] {
+        if size != before.size { window.setFrame(NSRect(origin: before.origin, size: size), display: true) }
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(window.frame.size == size)
+        let rect = player.convert(player.bounds, to: preview.view)
+        #expect(abs(rect.width - preview.view.bounds.width) < 1)
+        #expect(abs(rect.height - (preview.view.bounds.height - 35)) < 1)
+        // AVKit reports the previous frame until its video layer finishes the resize.
+        let resizeDeadline = ContinuousClock.now + .seconds(3)
+        while (player.videoBounds.isEmpty || abs(player.videoBounds.midX - player.bounds.midX) >= 2 ||
+               abs(player.videoBounds.midY - player.bounds.midY) >= 32), ContinuousClock.now < resizeDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(!player.videoBounds.isEmpty)
+        #expect(abs(player.videoBounds.midX - player.bounds.midX) < 2)
+        // The inline transport may reserve a strip at the bottom of the picture.
+        #expect(abs(player.videoBounds.midY - player.bounds.midY) < 32)
+    }
+}
+
 @Test @MainActor func videoKeysUseOneNativeAVKitTransportInWindowAndFullScreen() async throws {
-    guard let sample = ProcessInfo.processInfo.environment["DIMHOP_TEST_THUMBNAIL_VIDEO"] else { return }
     let sync = SyncCoordinator(stateDirectory: FileManager.default.temporaryDirectory.appending(path: "dimhop-player-test-" + UUID().uuidString))
     let model = BrowserModel()
-    let file = URL(fileURLWithPath: sample)
+    let file = try #require(Bundle.module.url(forResource: "landscape", withExtension: "mp4"))
     let controller = MediaPreviewController(title: "Movie")
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
     window.contentViewController = controller
     defer { window.orderOut(nil) }
     controller.load(.video(.init(url: file, directory: false)), using: model, sync: sync, settings: nil)
-    func player(in view: NSView) -> AVPlayerView? {
-        if let p = view as? AVPlayerView { return p }
-        for child in view.subviews { if let p = player(in: child) { return p } }
-        return nil
-    }
-    for _ in 0..<75 where player(in: controller.view) == nil { try await Task.sleep(for: .milliseconds(20)) }
-    let native = try #require(player(in: controller.view))
+    for _ in 0..<75 where playerView(in: controller.view) == nil { try await Task.sleep(for: .milliseconds(20)) }
+    let native = try #require(playerView(in: controller.view))
     #expect(controller.handle(.playPause))
     #expect(controller.handle(.right))
     #expect(native.controlsStyle == .inline)
     controller.setFullScreenAppearance(true)
     #expect(controller.handle(.left))
     #expect(native.controlsStyle == .floating)
-    #expect(player(in: controller.view) === native)
+    #expect(playerView(in: controller.view) === native)
 }
 
 @Test func browsingSiblingCloudProvidersDoesNotEnqueueICloudActivity() throws {
