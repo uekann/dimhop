@@ -1,3 +1,4 @@
+import DimhopCore
 import AppKit
 import AVKit
 import CoreText
@@ -68,7 +69,7 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
         let profile = Configuration.Remote(id: "test", name: "Test SFTP", type: .sftp, host: "127.0.0.1",
                                            remote_path: "", backingRoot: mirror)
         let config = Configuration(general: .init(zoxide_path: "/usr/bin/true", icloud_path: root.appending(path: "cloud").path),
-                                   remote: [profile])
+                                   appearance: .init(file_icons: true), remote: [profile])
         let parent = "資料 #1"
         let child = "100%2F"
         let relative = parent + "/" + child
@@ -173,15 +174,15 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     "Cmd+Shift+P" = "~/Work"
 
     [keybindings]
-    "Cmd+T" = "new_tab_split_down"
+    new_tab_split_down = ["Cmd+T"]
     """
     let settings = try Configuration.decode(Data(template.utf8))
     #expect(settings.appearance?.font_size == 14)
     #expect(settings.tabs?.new_tab_layout == .right)
     #expect(settings.tabs?.new_window_layout == .down)
     #expect(settings.bindings["Cmd+T"] == .newTabSplitDown)
-    #expect(settings.bindings["j"] == .down)
-    #expect(settings.bindings["z"] == .jump)
+    #expect(settings.bindings["j"] == nil)
+    #expect(settings.bindings["z"] == nil)
     #expect(settings.destinations["g"]?.lastPathComponent == "Projects")
     #expect(settings.destinations["Cmd+Shift+P"]?.lastPathComponent == "Work")
 }
@@ -268,11 +269,17 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     checkKeys(Configuration.Tabs.CodingKeys.self)
     checkKeys(Configuration.Remote.CodingKeys.self)
 
-    let keys = try #require(template.components(separatedBy: "[keybindings]\n").last?.components(separatedBy: "# 既定キーのないアクション").first)
-    let assignments = keys.split(separator: "\n").filter { $0.range(of: #"^# ("[^"]+"|\w+) = "[a-z_]+""#, options: .regularExpression) != nil }
-    let uncommented = "[keybindings]\n" + assignments.map { $0.dropFirst(2) }.joined(separator: "\n")
-    let bindings = try TOMLDecoder().decode(Configuration.self, from: Data(uncommented.utf8))
-    #expect(bindings.keybindings == Action.defaults)
+    #expect(settings.bindings["j"] == .down && settings.bindings["Down"] == .down)
+    #expect(settings.bindings["Ctrl+W v"] == .splitRight)
+    #expect(settings.bindings["d"] == .deleteToRegister && settings.bindings["Cmd+X"] == .cut)
+    #expect(settings.bindings["p"] == .paste && settings.bindings["x"] == nil)
+    #expect(settings.preview_keybindings?.byKey["Space"] == .playPause)
+    #expect(settings.picker_keybindings?.byKey["l"] == .accept)
+    let commented = template.components(separatedBy: .newlines).map { "# " + $0 }.joined(separator: "\n")
+    let empty = try Configuration.decode(Data(commented.utf8))
+    #expect(empty.bindings.isEmpty && empty.visualBindings.isEmpty && empty.destinations.isEmpty)
+    #expect(empty.sidebarPlaces.isEmpty && empty.remotes.isEmpty)
+    #expect(empty.preview_keybindings == nil && empty.picker_keybindings == nil)
     #expect(settings.visualBindings["Space"] == .visualMark)
     #expect(settings.visualBindings["Escape"] == .leaveVisual)
     #expect(settings.visualBindings["Ctrl+["] == .leaveVisual)
@@ -304,14 +311,14 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     let viewport = CGSize(width: 600, height: 400)
     #expect(PreviewNavigation.fit(CGSize(width: 400, height: 800), in: viewport) == 376.0 / 800)
     #expect(PreviewNavigation.fit(CGSize(width: 1200, height: 400), in: viewport) == 576.0 / 1200)
-    #expect(PreviewNavigation.step(for: "h", layout: .paged) == -1)
-    #expect(PreviewNavigation.step(for: "j", layout: .paged) == 1)
-    #expect(PreviewNavigation.step(for: "k", layout: .paged) == -1)
-    #expect(PreviewNavigation.step(for: "l", layout: .paged) == 1)
-    #expect(PreviewNavigation.step(for: "j", layout: .continuous) == 1)
-    #expect(PreviewNavigation.step(for: "k", layout: .continuous) == -1)
-    #expect(PreviewNavigation.zoom(1, key: "+") == 1.25)
-    #expect(PreviewNavigation.zoom(1.25, key: "-") == 1)
+    #expect(PreviewNavigation.step(for: .left, layout: .paged) == -1)
+    #expect(PreviewNavigation.step(for: .down, layout: .paged) == 1)
+    #expect(PreviewNavigation.step(for: .up, layout: .paged) == -1)
+    #expect(PreviewNavigation.step(for: .right, layout: .paged) == 1)
+    #expect(PreviewNavigation.step(for: .down, layout: .continuous) == 1)
+    #expect(PreviewNavigation.step(for: .up, layout: .continuous) == -1)
+    #expect(PreviewNavigation.zoom(1, action: .zoomIn) == 1.25)
+    #expect(PreviewNavigation.zoom(1.25, action: .zoomOut) == 1)
 }
 
 @Test func previewReadsLooseSVGFiles() throws {
@@ -549,13 +556,13 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
         reader.layoutSubtreeIfNeeded()
         reader.reportPosition()
         #expect(page == 1 && count == 3 && zoom == 1)
-        #expect(reader.handle("j"))
+        #expect(reader.handle(.down))
         reader.reportPosition()
         #expect(page == 2)
-        #expect(reader.handle("k"))
-        #expect(reader.handle("+"))
+        #expect(reader.handle(.up))
+        #expect(reader.handle(.zoomIn))
         #expect(page == 1 && zoom == 1.25)
-        #expect(reader.handle("Cmd+0"))
+        #expect(reader.handle(.fit))
         #expect(zoom == 1)
     }
     let chrome = try #require(preview.view.subviews.first { $0 is NSVisualEffectView })
@@ -577,9 +584,9 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     let window = PreviewWindow(contentRect: .init(x: 0, y: 0, width: 600, height: 400),
                                styleMask: [.titled], backing: .buffered, defer: true)
     window.contentViewController = preview
-    #expect(preview.handle("f"))
+    #expect(preview.handle(.fullscreen))
     #expect(window.toggles == 1)
-    #expect(!MediaPreviewController(title: "Vim", isEditor: true).handle("f"))
+    #expect(!MediaPreviewController(title: "Vim", isEditor: true).handle(.fullscreen))
     preview.setFullScreenAppearance(false)
     #expect(!chrome.isHidden)
 }
@@ -593,7 +600,7 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     view.layoutSubtreeIfNeeded()
     view.reportPosition()
     #expect(position == 1)
-    for (key, expected) in [("j", 2), ("j", 3), ("k", 2), ("k", 1)] {
+    for (key, expected) in [(PreviewAction.down, 2), (.down, 3), (.up, 2), (.up, 1)] {
         #expect(view.handle(key))
         view.reportPosition()
         #expect(position == expected)
@@ -718,7 +725,6 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     #expect(!fm.fileExists(atPath: b.path))
     #expect(try Data(contentsOf: copy) == Data("B".utf8))
     #expect(board.pasteboardItems?.isEmpty != false)
-    #expect(Action.defaults["d"] == .deleteToRegister && Action.defaults["Cmd+X"] == .cut && Action.defaults["p"] == .paste && Action.defaults["x"] == nil)
 }
 
 @Test func expandsZipAndCompressedTarWithoutOverwritingOrEscaping() async throws {
@@ -792,11 +798,11 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     }
     for _ in 0..<75 where player(in: controller.view) == nil { try await Task.sleep(for: .milliseconds(20)) }
     let native = try #require(player(in: controller.view))
-    #expect(controller.handle("Space"))
-    #expect(controller.handle("l"))
+    #expect(controller.handle(.playPause))
+    #expect(controller.handle(.right))
     #expect(native.controlsStyle == .inline)
     controller.setFullScreenAppearance(true)
-    #expect(controller.handle("h"))
+    #expect(controller.handle(.left))
     #expect(native.controlsStyle == .floating)
     #expect(player(in: controller.view) === native)
 }
@@ -955,7 +961,7 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
 @Test @MainActor func sidebarUsesTheSystemMaterialAndCanBeMadeOpaque() throws {
     try withDirectory { root in
         let settings = root.appending(path: "config.toml")
-        try Data("[sidebar]\ntranslucent = true".utf8).write(to: settings)
+        try Data("[sidebar]\nvisible = true\ntranslucent = true".utf8).write(to: settings)
         let store = ConfigurationStore(file: settings)
         let app = DimhopApplication(configuration: store, sync: .init(stateDirectory: root))
         let browser = BrowserWindow(application: app, directory: root, layout: .single)
@@ -963,7 +969,7 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
         #expect(store.value.sidebarPlaces == Configuration().sidebarPlaces)
         #expect(window.isOpaque == NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
         let previous = store.value
-        try Data("[sidebar]\ntranslucent = false".utf8).write(to: settings)
+        try Data("[sidebar]\nvisible = true\ntranslucent = false".utf8).write(to: settings)
         store.reload()
         browser.updateConfiguration(store.value, previous: previous)
         #expect(window.isOpaque)
@@ -1033,7 +1039,7 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
     let settings = root.appending(path: "config.toml")
-    try "[sidebar]\nvisible=false".write(to: settings, atomically: true, encoding: .utf8)
+    try "[sidebar]\nvisible=false\n[preview]\nquick_mode='gallery'".write(to: settings, atomically: true, encoding: .utf8)
     let svg = root.appending(path: "a.svg"), txt = root.appending(path: "b.txt")
     try Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20"/></svg>"#.utf8).write(to: svg)
     try Data("text".utf8).write(to: txt)
@@ -1079,7 +1085,7 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     let image = FileManager.default.temporaryDirectory.appending(path: name + ".dmg")
     let mount = URL(fileURLWithPath: "/Volumes/" + name, isDirectory: true)
     let tool = URL(fileURLWithPath: "/usr/bin/hdiutil")
-    func diskImage(_ arguments: [String]) throws {
+    @Sendable func diskImage(_ arguments: [String]) throws {
         let process = Process()
         process.executableURL = tool
         process.arguments = arguments
@@ -1088,9 +1094,12 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
         process.waitUntilExit()
         if process.terminationStatus != 0 { throw DimhopError("hdiutil \(arguments[0]) · \(process.terminationStatus)") }
     }
-    try diskImage(["create", "-size", "16m", "-fs", "HFS+", "-volname", name, image.path])
     defer { try? FileManager.default.removeItem(at: image) }
-    try diskImage(["attach", "-noautoopen", "-mountpoint", mount.path, image.path])
+    // Mounting a test volume can take seconds. Other windows need the main actor for their timers.
+    try await Task.detached {
+        try diskImage(["create", "-size", "16m", "-fs", "HFS+", "-volname", name, image.path])
+        try diskImage(["attach", "-noautoopen", "-mountpoint", mount.path, image.path])
+    }.value
     defer { if FileManager.default.fileExists(atPath: mount.path) { try? diskImage(["detach", mount.path]) } }
     let state = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: state) }

@@ -1,21 +1,24 @@
 # キーバインドに割り当てられる操作
 
-`[keybindings]` にキーと下表の操作名を書きます。指定したキーだけが変わります。`[visual_keybindings]` はビジュアル選択中に優先されます。
+初回起動時に作られる設定ファイルには、各操作に割り当てるキーが書かれています。左辺は操作名、右辺はキーを表す文字列、または複数のキーの配列です。同じ操作を変更するときは既存の行を編集してください。
 
 ```toml
 [keybindings]
-"Cmd+Ctrl+Shift+D" = "remove_local_copy"
-"Cmd+Ctrl+U" = "upload_now"
-"gT" = "previous_tab"
+open = ["l", "Right", "Cmd+O"]
+upload_now = "Cmd+Ctrl+U"
+remove_local_copy = ["Cmd+Ctrl+Shift+D"]
+previous_tab = ["gT", "Ctrl+Shift+Tab"]
 
 [visual_keybindings]
-"Space" = "visual_mark"
-"Escape" = "leave_visual"
+visual_mark = "Space"
+leave_visual = ["Escape", "Ctrl+["]
 ```
+
+割り当てを外すには配列からそのキーを削除します。操作の行を削除する、行頭に `#` を付ける、または `open = []` と書くと、その操作の割り当ては空になります。同じテーブル内で一つのキーを複数回指定すると、設定エラーにどのキーが重複しているかが表示されます。
 
 ## キー名の組み立て方
 
-| 入力したいもの | TOML の左辺 | 規則 |
+| 入力したいもの | 右辺のキー文字列 | 規則 |
 | --- | --- | --- |
 | 小文字、Shift で打つ大文字 | `j`、`V` | 文字だけなら実際に入力される1文字を書く。`v` と `V` は別のキー |
 | 記号 | `"/"`、`":"`、`"?"` | 記号を引用符で囲む。バックスラッシュを含むキーは TOML の単一引用符も使える |
@@ -23,22 +26,26 @@
 | 名前のあるキー | `Escape`、`"Ctrl+Tab"`、`"Cmd+Delete"` | キー名は大文字・小文字まで表の通りにする |
 | 2文字を順番に押す | `gg`、`gT` | 一覧で1文字、続けて0.8秒以内に2文字目を押す。先頭の文字は単独キーとして割り当てていない文字を使う |
 | 修飾キーから始める連続入力 | "Ctrl+W v" | Ctrl+W を離してから0.8秒以内に v を押す。2打目の大文字・記号も区別する |
-| 既定キーを無効にする | `d = "none"` | 右辺を `"none"` にするとそのキーは操作を実行しない |
 
 名前のあるキーは `Return`、`Tab`、`Space`、`Delete`（後退削除）、`ForwardDelete`、`Escape`、`F2`、`Home`、`End`、`PageUp`、`PageDown`、`Left`、`Right`、`Up`、`Down` です。Esc の代替を割り当てるときは `"Ctrl+["` も個別に指定します。
 
 ファイル一覧のビジュアル選択では `[visual_keybindings]` が優先され、そこにないキーは `[keybindings]` を使います。場所へのジャンプには、通常操作と異なるキーを選ぶと衝突を避けられます。検索・名前入力・内蔵エディタにフォーカスがある間は、その入力欄やエディタがキーを受け取ります。
 
-内蔵プレビューにフォーカスがある間は `f` で全画面を切り替えます。画像・PDF では `0` または `⌘0` で表示領域に合わせた倍率に戻します。[プレビューのキー操作](usage.md)
+## プレビューと選択ダイアログ
 
-たとえば写真を扱うときだけ手早くダウンロードする割り当てとして、以下のように書けます。
+`[preview_keybindings]` は通常プレビューにフォーカスがあるときのキーです。ギャラリーで一覧を操作している間は一覧のキーで項目を選べます。
 
-```toml
-[keybindings]
-gd = "download"
-ge = "extract"
-"Ctrl+E" = "remove_local_copy"
-```
+| 操作名 | 動作 |
+| --- | --- |
+| `up` / `down` | 画像・PDF の前後のページへ移動。連続表示では上下に移動 |
+| `left` / `right` | 単ページ表示の前・次。動画では10秒戻る・進む |
+| `zoom_in` / `zoom_out` | 画像・PDF を拡大・縮小 |
+| `fit` | ページや画像が領域に収まる倍率に戻す |
+| `fullscreen` | 全画面を切り替える |
+| `close` | 全画面から戻る、またはプレビューを閉じる |
+| `play_pause` | 動画を再生・一時停止 |
+
+`[picker_keybindings]` はアプリやペインを選ぶ画面で使用します。`up` / `down` は前後の候補、`accept` は確定、`cancel` は取り消しです。`choose_number` にはペイン番号として入力する数字キーを指定します。これらのテーブルには修飾キーを含む一打の割り当てを書きます。たとえば `play_pause = ["Space", "p"]` です。macOS メニューや文字入力欄・エディタの標準操作は各コンポーネントが扱います。[プレビューの操作](usage.md)
 
 ## 既定の選び方
 
@@ -48,7 +55,6 @@ ge = "extract"
 
 | 操作名 | 動作 |
 | --- | --- |
-| `none` | そのキーの割り当てを解除 |
 | `parent` | 上のフォルダ |
 | `down` | 下を選択 |
 | `up` | 上を選択 |
@@ -108,18 +114,18 @@ ge = "extract"
 | `select_all` | すべてを選択 |
 | `deselect_all` | 選択を解除 |
 | `reveal_in_finder` | Finder に表示 |
-| `pane_to_tab` | ペインを新規タブに移す（`gT`） |
-| `tab_to_window` | タブを新規ウインドウに移す（`gW`） |
-| `tab_to_pane_right` | タブを隣のタブの右ペインにする（`gv`） |
-| `tab_to_pane_down` | タブを隣のタブの下ペインにする（`gs`） |
-| `swap_pane_left` | 左のペインと入れ替える（`Ctrl+Shift+H`） |
-| `swap_pane_down` | 下のペインと入れ替える（`Ctrl+Shift+J`） |
-| `swap_pane_up` | 上のペインと入れ替える（`Ctrl+Shift+K`） |
-| `swap_pane_right` | 右のペインと入れ替える（`Ctrl+Shift+L`） |
-| `narrow_pane` | ペインの幅を縮める（`gH`） |
-| `widen_pane` | ペインの幅を広げる（`gL`） |
-| `grow_pane` | ペインの高さを広げる（`gJ`） |
-| `shrink_pane` | ペインの高さを縮める（`gK`） |
+| `pane_to_tab` | ペインを新規タブに移す |
+| `tab_to_window` | タブを新規ウインドウに移す |
+| `tab_to_pane_right` | タブを隣のタブの右ペインにする |
+| `tab_to_pane_down` | タブを隣のタブの下ペインにする |
+| `swap_pane_left` | 左のペインと入れ替える |
+| `swap_pane_down` | 下のペインと入れ替える |
+| `swap_pane_up` | 上のペインと入れ替える |
+| `swap_pane_right` | 右のペインと入れ替える |
+| `narrow_pane` | ペインの幅を縮める |
+| `widen_pane` | ペインの幅を広げる |
+| `grow_pane` | ペインの高さを広げる |
+| `shrink_pane` | ペインの高さを縮める |
 | `pane_left` | 左のペインへ移動 |
 | `pane_down` | 下のペインへ移動 |
 | `pane_up` | 上のペインへ移動 |

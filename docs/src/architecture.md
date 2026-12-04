@@ -2,6 +2,21 @@
 
 Swift のクラス・構造体・列挙型・アクターから、構成と処理に関わるメンバーを抜粋しています。引数ラベルや `async throws` など、シグネチャの一部を省略しています。クラス図の黒ひし形は合成、実線の矢印は保持する参照・値、破線の矢印は生成や呼び出しによる依存を示します。
 
+## ターゲットと機能の境界
+
+アプリは機能別に配置し、画面や通信方式から独立して検証したい処理にはポートとアダプターを使います。SwiftPM の `DimhopCore` は Foundation にだけ依存します。`Dimhop` がこれを利用し、macOS の File Provider 拡張とアプリは別のターゲットとして `ProviderBridge` を共有します。[Ports and Adapters の原典](https://alistair.cockburn.us/hexagonal-architecture)
+
+| 配置 | 責務 |
+| --- | --- |
+| `Sources/DimhopCore` | フォルダの移動履歴、選択範囲、転送の優先順位と同一取得要求の共有、ファイルの版の比較、読み取り専用キャッシュをいつ表示・更新するか |
+| `Sources/Dimhop/App`・`Configuration` | 起動時の組み立て、メニュー、TOML の読み込みとキー割り当て |
+| `Browser`・`Workspace` | 一覧とファイル操作、ウインドウ・タブ・ペイン・サイドバー |
+| `Preview`・`Editor` | 読み取り専用のメディア表示、編集と保存 |
+| `Sync` | 同期の調整、取得順、一覧キャッシュ、同期記録、転送のインターフェース |
+| `Adapters/Storage`・`Adapters/System`・`Adapters/FileProvider` | rclone・rsync・NFS、OS サービス、Finder との接続 |
+
+たとえば `CachedPreview` は `PreviewFileAccess` にローカルの版と再検証を問い合わせます。画面への初回通知はローカルで完結し、再検証後にファイルの版が変わった場合だけ再通知します。`SyncCoordinator` がこのポートを実装し、受領記録の照合や通信は既存の `SyncEngine` と同じ経路を使います。テストではこの境界で応答の遅延・失敗・取り消しを制御できます。
+
 ## ウインドウとタブ
 
 [![ウインドウ、タブ、設定、プレビューの UML クラス図](architecture/window-classes.svg)](architecture/window-classes.svg)

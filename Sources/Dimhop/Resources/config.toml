@@ -1,5 +1,6 @@
 # Dimhop の設定
 # 保存すると自動で読み込みます。# で始まる行は説明または例です。
+# キーや場所はこのファイルに書いたものがすべてです。アプリメニューから配布時の設定例も開けます。
 # ファイルパスには絶対パス、~/ で始まるパスを指定できます。
 # 設定画面からも変更できます。「色-背景」の形式で、色: amber / sage / blue-gray / rose、背景: black / white。
 app_icon = "amber-black"
@@ -36,7 +37,7 @@ file_icons = true              # ファイルとフォルダのアイコンを�
 # font_size = 13               # 9〜30 pt。省略時はシステムサイズ
 # list_text_color = "#222222"   # #RRGGBB。省略時はシステムの文字色
 # list_background_color = "#F7F7F7" # #RRGGBB。省略時はシステムの背景色
-# alternating_rows = true     # リストの交互背景。省略時は背景色を指定していなければ有効
+alternating_rows = true       # リストの交互背景
 
 [sidebar]
 translucent = true # 背景を透かす。macOS の「透明度を下げる」に従います
@@ -105,137 +106,122 @@ source = "volumes"           # SD カードなど、マウント済みボリュ�
 [sync]
 interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モードがオフのときに同期
 
+
+# 操作名 = キーの配列。同じ操作に複数のキーを指定できます。
+# 行を消すかコメントにすると、その操作への割り当てがなくなります。
+# 大文字は Shift を表します。gg は連続入力、Ctrl+W v は Ctrl+W の後に v を押します。
+
 [keybindings]
-# 下記はすべての既定キーです。行をコピーするか # を外して値を変えると上書きできます。
-# "none" は割り当て解除です。修飾キーは Cmd+Ctrl+Option+Shift の順です。
-# 文字キーの大文字は Shift を表します (V = Shift+v)。
-# 連続入力は gg、または "Ctrl+W v" のように書きます。後者は Ctrl+W を離してから v を押します。
+parent = ["h", "Left", "Cmd+Up"]
+down = ["j", "Down"]
+up = ["k", "Up"]
+first_item = ["gg"]
+last_item = ["G"]
+open = ["l", "Right", "Cmd+O"]
+back = ["Cmd+[", "Ctrl+O"]
+forward = ["Cmd+]", "Ctrl+I"]
+refresh = ["Cmd+R"]
+location = ["Cmd+Shift+G"]
+search = ["/", "Cmd+F"]
+clear_search = ["Escape", "Ctrl+["]
+command = [":"]
+jump = ["z"]
+help = ["?"]
+new_window = ["Cmd+N"]
+new_tab = ["Cmd+T"]
+close_tab = ["Cmd+W"]
+open_in_new_tab = ["Cmd+Shift+T"]
+next_tab = ["gt", "Ctrl+Tab", "Cmd+Shift+]"]
+previous_tab = ["gT", "Ctrl+Shift+Tab", "Cmd+Shift+["]
+new_tab_split_right = ["Cmd+Ctrl+T"]
+new_tab_split_down = ["Cmd+Ctrl+Shift+T"]
+split_right = ["Ctrl+W v", "Cmd+Ctrl+\\"]
+split_down = ["Ctrl+W s", "Cmd+Ctrl+-"]
+close_pane = ["Ctrl+W c", "Ctrl+W q", "Cmd+Ctrl+W"]
+pane_left = ["Ctrl+W h"]
+pane_down = ["Ctrl+W j"]
+pane_up = ["Ctrl+W k"]
+pane_right = ["Ctrl+W l"]
+pane_to_tab = ["Ctrl+W T"]
+tab_to_window = ["gW"]
+tab_to_pane_right = ["gv"]
+tab_to_pane_down = ["gs"]
+swap_pane_left = ["Ctrl+W H"]
+swap_pane_down = ["Ctrl+W J"]
+swap_pane_up = ["Ctrl+W K"]
+swap_pane_right = ["Ctrl+W L"]
+narrow_pane = ["Ctrl+W <"]
+widen_pane = ["Ctrl+W >"]
+grow_pane = ["Ctrl+W +"]
+shrink_pane = ["Ctrl+W -"]
+focus_next_pane = ["Ctrl+W w", "Cmd+Ctrl+]"]
+focus_sidebar = ["b", "Cmd+Ctrl+B"]
+new_file = ["n", "Cmd+Option+N"]
+new_folder = ["N", "Cmd+Shift+N"]
+rename = ["r", "F2", "Return"]
+delete_to_register = ["d"]
+trash = ["Cmd+Delete"]
+cut = ["Cmd+X"]
+duplicate = ["Cmd+D"]
+copy = ["y", "Cmd+C"]
+paste = ["p", "Cmd+V"]
+copy_path = ["Y", "Cmd+Option+C"]
+move_here = ["Cmd+Option+V", "m"]
+move_to_other_pane = ["M"]
+info = ["i", "Cmd+I"]
+eject = ["Cmd+E"]
+open_with = ["o", "Cmd+Option+O"]
+preview = ["Space"]
+select_all = ["a", "Cmd+A"]
+visual_select = ["v", "V"]
+download = ["D"]
+view_list = ["Cmd+2"]
+view_columns = ["Cmd+3"]
+toggle_hidden = ["Cmd+Shift+."]
+toggle_sidebar = ["Cmd+Option+S"]
+toggle_path_bar = ["Cmd+Option+P"]
+toggle_status_bar = ["Cmd+/"]
 
-# 移動・検索
-# h = "parent"                 # 親フォルダへ
-# j = "down"                   # 下へ
-# k = "up"                     # 上へ
-# gg = "first_item"            # 一番上へ。g に単独の割り当てがあればそちらを優先
-# G = "last_item"              # 一番下へ
-# l = "open"                   # 開く
-# Left = "parent"
-# Down = "down"
-# Up = "up"
-# Right = "open"
-# "Cmd+Up" = "parent"
-# "Cmd+O" = "open"
-# "Cmd+[" = "back"              # 履歴を戻る
-# "Cmd+]" = "forward"           # 履歴を進む
-# "Ctrl+O" = "back"
-# "Ctrl+I" = "forward"
-# "Cmd+R" = "refresh"
-# "Cmd+Shift+G" = "location"    # パス入力
-# "/" = "search"               # 現在のフォルダ直下を絞り込み
-# "Cmd+F" = "search"
-# Escape = "clear_search"
-# "Ctrl+[" = "clear_search"
-# ":" = "command"              # 例: :sort type、:sort date、:sort date modify desc
-# z = "jump"                   # zoxide。入力なしで Return を押すとホームへ
-# "?" = "help"
+# 必要な操作にキーを指定してください。例: upload_now = ["Cmd+Ctrl+U"]
+# extract = []
+# upload_now = []
+# remove_local_copy = []
+# first_tab = []
+# last_tab = []
+# open_in_other_pane = []
+# copy_to_other_pane = []
+# deselect_all = []
+# reveal_in_finder = []
+# toggle_file_icons = []
 
-# ウインドウ・タブ・ペイン
-# "Cmd+N" = "new_window"
-# "Cmd+T" = "new_tab"
-# "Cmd+W" = "close_tab"
-# "Cmd+Shift+T" = "open_in_new_tab"
-# gt = "next_tab"
-# gT = "previous_tab"
-# "Ctrl+Tab" = "next_tab"
-# "Ctrl+Shift+Tab" = "previous_tab"
-# "Cmd+Shift+]" = "next_tab"
-# "Cmd+Shift+[" = "previous_tab"
-# "Cmd+Ctrl+T" = "new_tab_split_right"
-# "Cmd+Ctrl+Shift+T" = "new_tab_split_down"
-# "Ctrl+W v" = "split_right"            # 現在のペインを左右に分割
-# "Ctrl+W s" = "split_down"             # 現在のペインを上下に分割
-# "Cmd+Ctrl+\\" = "split_right"
-# "Cmd+Ctrl+-" = "split_down"
-# "Ctrl+W c" = "close_pane"
-# "Ctrl+W q" = "close_pane"             # 分割したペインを閉じる
-# "Cmd+Ctrl+W" = "close_pane"
-# "Ctrl+W h" = "pane_left"
-# "Ctrl+W j" = "pane_down"
-# "Ctrl+W k" = "pane_up"
-# "Ctrl+W l" = "pane_right"
-# "Ctrl+W T" = "pane_to_tab"   # ペインを新規タブに移す
-# "gW" = "tab_to_window"   # タブを新規ウインドウに移す
-# "gv" = "tab_to_pane_right"   # タブを隣のタブの右ペインにする
-# "gs" = "tab_to_pane_down"   # タブを隣のタブの下ペインにする
-# "Ctrl+W H" = "swap_pane_left"   # 左のペインと入れ替える
-# "Ctrl+W J" = "swap_pane_down"   # 下のペインと入れ替える
-# "Ctrl+W K" = "swap_pane_up"   # 上のペインと入れ替える
-# "Ctrl+W L" = "swap_pane_right"   # 右のペインと入れ替える
-# "Ctrl+W <" = "narrow_pane"   # ペインの幅を縮める
-# "Ctrl+W >" = "widen_pane"   # ペインの幅を広げる
-# "Ctrl+W +" = "grow_pane"   # ペインの高さを広げる
-# "Ctrl+W -" = "shrink_pane"   # ペインの高さを縮める
-# "Ctrl+W w" = "focus_next_pane"
-# "Cmd+Ctrl+]" = "focus_next_pane" # 内蔵エディタからファイル一覧に戻るときも使用可能
-# b = "focus_sidebar"         # b で戻る。サイドバーでは j/k で移動し l/Return で開く
-# "Cmd+Ctrl+B" = "focus_sidebar"
-
-# ファイル操作・選択・表示
-# n = "new_file"
-# N = "new_folder"
-# "Cmd+Option+N" = "new_file"
-# "Cmd+Shift+N" = "new_folder"
-# r = "rename"
-# F2 = "rename"
-# Return = "rename"
-# d = "delete_to_register"    # 元の場所から取り除き、p で取り出す
-# "Cmd+Delete" = "trash"
-# "Cmd+X" = "cut"
-# "Cmd+D" = "duplicate"
-# y = "copy"
-# "Cmd+C" = "copy"
-# p = "paste"
-# "Cmd+V" = "paste"
-# Y = "copy_path"
-# "Cmd+Option+C" = "copy_path"
-# "Cmd+Option+V" = "move_here"
-# m = "move_here"              # y または Cmd+C でコピーした項目をここに移動
-# M = "move_to_other_pane"     # 選択項目を分割先のペインに移動
-# i = "info"
-# "Cmd+I" = "info"
-# "Cmd+E" = "eject"          # SD カードやマウント済みの共有を取り出す
-# o = "open_with"
-# "Cmd+Option+O" = "open_with"
-# Space = "preview"           # クイックルック。ビジュアル選択中は下記の割り当てが優先
-# a = "select_all"
-# "Cmd+A" = "select_all"
-# v = "visual_select"
-# V = "visual_select"         # j/k で範囲選択、Esc でカーソル位置の1項目に戻る
-# D = "download"              # 項目を開かずに取得。フォルダは中身ごと取得
-# "Cmd+2" = "view_list"
-# "Cmd+3" = "view_columns"
-# "Cmd+Shift+." = "toggle_hidden"
-# "Cmd+Option+S" = "toggle_sidebar"
-# "Cmd+Option+P" = "toggle_path_bar"
-# "Cmd+/" = "toggle_status_bar"
-
-# 既定キーのないアクション
-# "e" = "extract"を割り当てる例
-# "Cmd+Ctrl+U" = "upload_now" # 選択したファイルやフォルダを同期先へ優先送信
-# "Cmd+Ctrl+D" = "remove_local_copy" # 同期先と一致するファイルのローカルコピーを削除
-# "Cmd+Ctrl+1" = "first_tab"
-# "Cmd+Ctrl+9" = "last_tab"
-# "Cmd+Ctrl+O" = "open_in_other_pane"
-# "Cmd+Ctrl+C" = "copy_to_other_pane"
-# "Cmd+Ctrl+M" = "move_to_other_pane"
-# "Cmd+Ctrl+A" = "deselect_all"
-# "Cmd+Ctrl+F" = "reveal_in_finder"
-# "Cmd+Ctrl+I" = "toggle_file_icons"
+# ビジュアル選択中の割り当て。ここにないキーは通常の割り当てを使います。
 
 [visual_keybindings]
-# ビジュアル選択中だけの上書きです。以下が既定です。
-# Space = "visual_mark"       # 最初に範囲を固定。以後はカーソル上の項目を個別に切り替え
-# Escape = "leave_visual"     # カーソル位置の項目を選択して通常モードへ
-# "Ctrl+[" = "leave_visual"
+visual_mark = ["Space"]
+leave_visual = ["Escape", "Ctrl+["]
+
+# 画像・PDF のページ移動と動画の操作。動画の left / right は10秒戻る／進む。
+
+[preview_keybindings]
+up = ["k", "Up"]
+down = ["j", "Down"]
+left = ["h", "Left"]
+right = ["l", "Right"]
+zoom_in = ["+", "="]
+zoom_out = ["-"]
+fit = ["0", "Cmd+0"]
+fullscreen = ["f"]
+close = ["Escape", "Ctrl+["]
+play_pause = ["Space"]
+
+# アプリ・ペインの選択。choose_number はペイン選択時の番号。
+
+[picker_keybindings]
+up = ["k", "Up"]
+down = ["j", "Down"]
+accept = ["l", "Right", "Return"]
+cancel = ["h", "Left", "Escape", "Ctrl+["]
+choose_number = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
 
 # 同期先を追加するには、必要なブロックの # を外し、接続情報を入力します。
 # 接続パスワードはアプリの設定画面から macOS キーチェーンに保存します。

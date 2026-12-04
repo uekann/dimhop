@@ -17,6 +17,7 @@ import Testing
         [general]
         zoxide_path = '/usr/bin/true'
         [sidebar]
+        visible = true
         translucent = \(translucent)
         groups = ["場所", "お気に入り"]
         [[sidebar.place]]

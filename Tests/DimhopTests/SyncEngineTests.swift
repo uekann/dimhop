@@ -1,3 +1,4 @@
+import DimhopCore
 import AppKit
 import AVFoundation
 import Foundation
@@ -713,6 +714,49 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
     }
 }
 
+@Test @MainActor func browserShowsCachedMediaThenRefreshesTheDisplayedRevision() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let names = ["photo.svg", "document.pdf", "notes.txt"]
+    let original = Data("original".utf8), updated = Data("updated on server".utf8)
+    func photo(width: Int) -> Data {
+        Data("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"\(width)\" height=\"12\"><rect width=\"8\" height=\"8\"/></svg>".utf8)
+    }
+    for name in names {
+        try (name == "photo.svg" ? photo(width: 16) : original).write(to: f.remote.appending(path: name))
+    }
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory)
+    let config = Configuration(general: .init(zoxide_path: "/usr/bin/true", icloud_path: f.remote.path), remote: [f.engine.profile])
+    sync.configure(config)
+    try await waitForSyncState("initial listing") { if case .ready = sync.phases[f.engine.profile.id] { true } else { false } }
+    sync.stopSync(f.engine.profile.id)
+    for name in names { _ = try await sync.materialize(f.local.appending(path: name)) }
+    let model = BrowserModel()
+    model.connect(config, sync: sync, at: f.local)
+    try await waitForSyncState("downloaded files in browser") { model.items.count == names.count }
+    let pdf = try #require(model.items.first { $0.name == names[1] })
+    try updated.write(to: f.remote.appending(path: pdf.name))
+    var shown: [Data] = []
+    try await model.presentReadOnlyPreview(pdf) { shown.append(try Data(contentsOf: $0)) }
+    #expect(shown == [original, updated])
+    shown.removeAll()
+    try await model.presentReadOnlyPreview(pdf) { shown.append(try Data(contentsOf: $0)) }
+    #expect(shown == [updated])
+
+    let image = try #require(model.items.first { $0.name == names[0] })
+    try photo(width: 128).write(to: f.remote.appending(path: image.name))
+    var widths: [CGFloat] = []
+    try await model.previewImages([image], queue: ImagePreviewQueue(count: 1)) { _, result in
+        if case .success(let image) = result { widths.append(image.size.width) }
+    }
+    #expect(widths == [16, 128])
+
+    let text = try #require(model.items.first { $0.name == names[2] })
+    #expect(model.cachedPreview(for: text) == nil)
+    try updated.write(to: f.remote.appending(path: text.name))
+    #expect(try Data(contentsOf: await model.localURL(for: text)) == updated)
+}
+
 @Test func staleDownloadsCanBeEvictedOfflineButLocalEditsSurvive() async throws {
     let f = try Fixture()
     defer { f.cleanUp() }
@@ -852,18 +896,17 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
     #expect(try Data(contentsOf: local) == Data("unsent local recording".utf8))
 }
 
-@Test func tomlSupportsOverridesAndReservesMirrorLocations() throws {
+@Test func tomlUsesOnlyDeclaredActionBindingsAndReservesMirrorLocations() throws {
     let valid = """
     [keybindings]
-    "Cmd+T" = "none"
-    "g" = "new_tab"
-    "Cmd+Ctrl+D" = "remove_local_copy"
+    new_tab = "g"
+    remove_local_copy = ["Cmd+Ctrl+D", "e"]
     """
     let config = try TOMLDecoder().decode(Configuration.self, from: Data(valid.utf8))
-    #expect(config.bindings["Cmd+T"] == Action.none)
+    #expect(config.bindings["Cmd+T"] == nil)
     #expect(config.bindings["g"] == .newTab)
     #expect(config.bindings["Cmd+Ctrl+D"] == .removeLocalCopy)
-    #expect(config.bindings["h"] == .parent)
+    #expect(config.bindings["h"] == nil && config.bindings["e"] == .removeLocalCopy)
     let invalid = """
     [[remote]]
     id = "one"

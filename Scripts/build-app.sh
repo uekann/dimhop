@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-root="$(cd "$(dirname "$0")/.." && pwd)"
+root="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$root"
 configuration="${1:-release}"
 usage() { printf 'Usage: %s [debug|release] [native|arm64|x86_64|universal]\n' "$0" >&2; exit 2; }
