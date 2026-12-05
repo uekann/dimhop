@@ -42,6 +42,7 @@ final class ProviderHost {
     private var materializationObserver: NSObjectProtocol?
     private var materialized: [String: [String: Data]] = [:]
     private var scans: [String: Task<Void, Never>] = [:]
+    private var evictionRetries: [String: Task<Void, Never>] = [:]
     private var rescan: Set<String> = []
     private struct Residency {
         let version: FileStamp
@@ -102,6 +103,7 @@ final class ProviderHost {
         for profile in profiles where !active.contains(profile) {
             let id = profile.id
             scans.removeValue(forKey: id)?.cancel()
+            evictionRetries.removeValue(forKey: id)?.cancel()
             publications.removeValue(forKey: id)?.cancel()
             rescan.remove(id)
             materialized[id] = nil
@@ -222,7 +224,8 @@ final class ProviderHost {
                     let files = try await sync.reconcileProviderCopies(profile, root: root, resident: versions, previous: materialized[id])
                     try Task.checkCancellation()
                     materialized[id] = versions
-                    publish(profile, files: files, downloaded: true)
+                    publish(profile, files: files.downloads, downloaded: true)
+                    publish(profile, files: files.evictions, downloaded: false)
                 } catch {
                     if !Task.isCancelled { sync.logProvider(id, level: "INFO", "materialized items · " + error.localizedDescription) }
                     return
@@ -278,9 +281,14 @@ final class ProviderHost {
                     if change.downloaded { remaining[path] = entry }
                 } catch {
                     sync.logProvider(id, level: "ERROR", "residency · " + path + " · " + error.localizedDescription)
-                    if !change.downloaded {
-                        materialized[id] = nil
-                        scheduleScan(profile)
+                    if !change.downloaded, evictionRetries[id] == nil {
+                        evictionRetries[id] = Task { [weak self] in
+                            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                            guard let self else { return }
+                            evictionRetries[id] = nil
+                            materialized[id] = nil
+                            scheduleScan(profile)
+                        }
                     }
                 }
             }

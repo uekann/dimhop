@@ -29,7 +29,7 @@ extension Dictionary where Key == String, Value == FileStamp {
 }
 
 struct SyncEngine: Sendable {
-    private struct DownloadReceipt: Codable {
+    private struct DownloadReceipt: Codable, Equatable {
         let identity: String
         var path: String
         let local: FileStamp
@@ -539,16 +539,6 @@ struct SyncEngine: Sendable {
         return try await checksum(endpoint.file(path), endpoint) == local
     }
 
-    private func removeVerifiedLocalCopy(_ file: URL, path: String, local: FileStamp, remote: FileStamp,
-                                         endpoint: Endpoint, record: () throws -> Void = {}) async throws -> Bool {
-        guard local.size == remote.size, try await haveSameContents(file, path: path, endpoint) else { return false }
-        guard try await remoteStamp(path, endpoint) == remote, try stamp(file) == local else { throw changed(path) }
-        try Task.checkCancellation()
-        try record()
-        try fm.removeItem(at: file)
-        return true
-    }
-
     func removeLocalCopy(_ path: String, expectedRemote: FileStamp? = nil) throws -> (path: String, stamp: FileStamp) {
         let file = try safeFile(in: profile.root.canonicalDirectory, path: path)
         let identity = profile.identity(icloud: iCloud)
@@ -565,7 +555,7 @@ struct SyncEngine: Sendable {
         try Task.checkCancellation()
         guard try stamp(file) == local else { throw changed(path) }
         try fm.removeItem(at: file)
-        journal.entries[path] = .init(remote: remote)
+        journal.entries[path] = .init(remote: remote, locallyEvicted: true)
         try journal.save(at: journalFile)
         try? fm.removeItem(at: location)
         return (path, remote)
@@ -707,13 +697,23 @@ struct SyncEngine: Sendable {
         }
     }
 
+    /// A still-open Finder copy can outlive an eviction request. Retry it without importing the bytes again.
+    func pendingProviderEvictions(in resident: [String: FileStamp]) throws -> [String: FileStamp] {
+        guard !resident.isEmpty else { return [:] }
+        let journal = try cacheRecords.read(journalFile, identity: profile.identity(icloud: iCloud))
+        return try resident.filter { path, version in
+            guard let entry = journal.entries[path], entry.locallyEvicted == true, entry.remote == version else { return false }
+            return try stamp(safeFile(in: profile.root.canonicalDirectory, path: path)) == nil
+        }
+    }
+
     struct FetchResult: Sendable {
         let url: URL
         let version: FileStamp?
         var newlyMaterialized = false
     }
 
-    func fetch(_ path: String, now: Date = Date()) async throws -> FetchResult {
+    func fetch(_ path: String, now: Date? = nil) async throws -> FetchResult {
         let file = try safeFile(in: profile.root.canonicalDirectory, path: path)
         let before = try stamp(file)
         let saved = try before.flatMap { try verifiedVersion(of: path, local: $0) }
@@ -732,7 +732,7 @@ struct SyncEngine: Sendable {
             }
             throw error
         }
-        try recordDownload(remotePath, local: local, remote: remote, now: now)
+        try recordDownload(remotePath, local: local, remote: remote, now: now ?? Date())
         return FetchResult(url: file, version: remote, newlyMaterialized: before == nil)
     }
 
@@ -894,17 +894,91 @@ struct SyncEngine: Sendable {
         }
     }
 
-    func run(now: Date = Date(), inventory: [String: FileStamp]? = nil, protectedPaths: Set<String> = [],
+    /// A failed directory listing must not prevent expiry of a verified download in another folder.
+    private func expireDownloads(now: Date, root: URL, journal: inout SyncJournal,
+                                 inUse: @Sendable (String) async -> Bool) async throws -> SyncOutcome {
+        let receipts = try cacheRecords.readReceipts(in: receiptsDirectory)
+        var candidates = receipts
+        for (path, entry) in journal.entries {
+            guard let date = entry.downloaded, let local = entry.local, let remote = entry.remote else { continue }
+            if let receipt = receipts[path], receipt.identity == journal.identity, receipt.downloaded >= date { continue }
+            candidates[path] = DownloadReceipt(identity: journal.identity, path: path, local: local, remote: remote, downloaded: date)
+        }
+
+        var result = SyncOutcome(remote: [:])
+        var backend: Endpoint?
+        var changedJournal = false
+        for (path, copy) in candidates {
+            if Task.isCancelled { break }
+            guard Self.validRelative(path), !Self.ignored(path), copy.local.isDirectory != true,
+                  journal.entries[path]?.conflict != true, let lifetime = profile.retentionInterval(for: path),
+                  now.timeIntervalSince(copy.downloaded) >= max(2, lifetime) else { continue }
+            do {
+                let file = try safeFile(in: root, path: path)
+                guard let before = try localMetadata(file), before.st_mode & S_IFMT == S_IFREG,
+                      FileStamp.regular(before) == copy.local, !(await inUse(path)) else { continue }
+                if backend == nil { backend = try await endpoint() }
+                let name = copy.path
+                guard let backend, let remote = try await remoteStamp(name, backend),
+                      remote.isDirectory != true, copy.local.size == remote.size else { continue }
+                // An old receipt can point to a different host after reconfiguration. Only the
+                // current endpoint's actual contents can establish that this copy is expendable.
+                let identical = try await haveSameContents(file, path: name, backend)
+                guard try await remoteStamp(name, backend) == remote, !(await inUse(path)),
+                      let after = try localMetadata(file), before.st_dev == after.st_dev, before.st_ino == after.st_ino,
+                      before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec,
+                      FileStamp.regular(after) == copy.local else { continue }
+                let receiptFile = downloadReceipt(path)
+                if let data = try? Data(contentsOf: receiptFile) {
+                    let current = try JSONDecoder().decode(DownloadReceipt.self, from: data)
+                    guard current == receipts[path] else { continue }
+                } else if receipts[path] != nil { continue }
+                try Task.checkCancellation()
+                guard identical else {
+                    if copy.identity == journal.identity, copy.remote == remote {
+                        journal.entries[name] = try await saveConflict(name, local: copy.local, remote: remote, endpoint: backend)
+                        changedJournal = true
+                    }
+                    continue
+                }
+                try fm.removeItem(at: file)
+                journal.entries[name] = .init(remote: remote, locallyEvicted: true)
+                if receipts[path] != nil { try? fm.removeItem(at: receiptFile) }
+                result.remote[name] = remote
+                result.residencyChanges[name] = false
+                changedJournal = true
+            } catch is CancellationError {
+                break
+            } catch {
+                result.errors.append("\(path) · \(error.localizedDescription)")
+                if RcloneDaemon.connectionInterrupted(error) { break }
+            }
+        }
+        if changedJournal { try journal.save(at: journalFile) }
+        result.conflicts = journal.entries.values.filter(\.conflict).count
+        return result
+    }
+
+    func run(now: Date? = nil, inventory: [String: FileStamp]? = nil, retentionOnly: Bool = false,
              priorityPaths: Set<String> = [], uploadSelection: Set<String>? = nil,
              directoryListing: (@Sendable (String) async throws -> [String: FileStamp])? = nil,
+             inUse: @Sendable (String) async -> Bool = { _ in false },
+             didEvict: @Sendable ([String: FileStamp]) async -> Void = { _ in },
              didTransfer: @Sendable (FileTransferProgress) async -> Void = { _ in },
              beforeUpload: @Sendable (String) async throws -> Void = { _ in },
              didUpload: @Sendable (String, FileStamp?) async -> Void = { _, _ in },
              didRead: @Sendable (String, Bool) async -> Void = { _, _ in }) async throws -> SyncOutcome {
         let identity = profile.identity(icloud: iCloud)
         let root = profile.root.canonicalDirectory
-        var journal = try SyncJournal.read(at: journalFile, identity: identity)
+        var journal = try cacheRecords.read(journalFile, identity: identity)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        var expiration = SyncOutcome(remote: [:])
+        if profile.expiresDownloads, uploadSelection == nil {
+            expiration = try await expireDownloads(now: now ?? Date(), root: root, journal: &journal, inUse: inUse)
+            if !expiration.remote.isEmpty { await didEvict(expiration.remote) }
+            try Task.checkCancellation()
+        }
+        if retentionOnly { return expiration }
         let batch = try uploadSelection.map { try localUploads($0, at: root, logSkipped: true) }
         if let batch, batch.files.isEmpty {
             return SyncOutcome(remote: inventory ?? [:], conflicts: journal.entries.values.filter(\.conflict).count)
@@ -929,7 +1003,7 @@ struct SyncEngine: Sendable {
                 observed.insert(path)
             }
         }
-        var outcome = SyncOutcome(remote: remote)
+        var outcome = SyncOutcome(remote: remote, residencyChanges: expiration.residencyChanges, errors: expiration.errors)
         let scope = batch.map { PathSelection($0.selected) }
         let paths = manualUpload ? Set(local.keys) : Set(local.keys).union(outcome.remote.keys)
         try checkNameCollisions(paths.union(scope.map { remote.keys.filter($0.includes) } ?? []), root: root)
@@ -1033,24 +1107,14 @@ struct SyncEngine: Sendable {
                         let updated = try await upload(path, file: file, local: local, remote: remote, endpoint,
                                                        beforeUpload: beforeUpload, didUpload: didUpload)
                         outcome.remote[path] = updated
-                        journal.entries[path] = .init(local: local, remote: updated)
+                        journal.entries[path] = .init(local: local, remote: updated, downloaded: old?.downloaded.map { _ in now ?? Date() })
                     } else if remoteChanged && !manualUpload {
                         await didRead(path, true)
                         do {
                             let updated = try await download(path, to: file, from: endpoint, expectedRemote: remote, expectedLocal: local)
-                            journal.entries[path] = .init(local: updated, remote: remote, downloaded: now)
+                            journal.entries[path] = .init(local: updated, remote: remote, downloaded: now ?? Date())
                             await didRead(path, false)
                         } catch { await didRead(path, false); throw error }
-                    } else if !manualUpload, !protectedPaths.contains(where: { path == $0 || path.hasPrefix($0 + "/") }),
-                              let lifetime = profile.retentionInterval(for: path), let downloaded = old?.downloaded,
-                              now.timeIntervalSince(downloaded) >= max(2, lifetime) {
-                        if try await removeVerifiedLocalCopy(file, path: path, local: local, remote: remote, endpoint: endpoint) {
-                            journal.entries[path] = .init(remote: remote)
-                            inventoryChanged = true
-                            outcome.residencyChanges[path] = false
-                        } else {
-                            journal.entries[path] = try await saveConflict(path, local: local, remote: remote, endpoint: endpoint)
-                        }
                     }
                 case let (local?, nil):
                     if manualUpload || old?.local != local {

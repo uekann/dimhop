@@ -355,7 +355,7 @@ final class BrowserModel: ObservableObject {
         }
     }
 
-    func retainForEditing(_ item: BrowserItem) -> (() -> Void)? { sync?.retainForEditing(item.url) }
+    func retainLocalCopies(_ items: [BrowserItem]) -> (() -> Void)? { sync?.retainLocalCopies(items.map(\.url)) }
 
     func notifyEditorSaved(_ file: URL) {
         sync?.prioritizeUploads([file], force: false)
@@ -447,6 +447,8 @@ final class BrowserModel: ObservableObject {
     private func withLocalURLs<T>(for items: [BrowserItem], title: String? = nil, copyCount: Int = 0,
                                   priority: DownloadPriority = .normal,
                                   use: @escaping @MainActor ([URL], DownloadOperation?) async throws -> T) async throws -> T {
+        let release = retainLocalCopies(items)
+        defer { release?() }
         let items = if items.contains(where: \.nativeCloud) {
             await Task.detached(priority: .userInitiated) {
                 items.map { item in
@@ -858,6 +860,8 @@ final class BrowserModel: ObservableObject {
         register.moving = true
         let previous = fileOperation
         fileOperation = Task {
+            let release = retainLocalCopies(register.files)
+            defer { release?() }
             await previous?.value
             defer {
                 register.moving = false

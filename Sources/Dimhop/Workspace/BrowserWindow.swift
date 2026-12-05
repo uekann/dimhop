@@ -40,6 +40,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     private var previewPanel: NSPanel?
     private var previewRequest: Task<Void, Never>?
     private var previewItem: BrowserItem?
+    private var releaseQuickLookCopy: (() -> Void)?
     private var infoPanel: NSPanel?
     private var pendingKey: (key: String, timestamp: TimeInterval)?
     private var restoreHiddenSidebar = false
@@ -389,8 +390,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             window?.appearance = appearance
         }
         if let previous, previous.preview?.quick_mode != config.preview?.quick_mode {
-            previewRequest?.cancel()
-            previewPanel?.orderOut(nil)
+            hideQuickLook()
             for tab in tabs {
                 for gallery in tab.previews where gallery.gallerySource != nil && tab.leafCount > 1 { tab.closeMedia(gallery) }
             }
@@ -1082,8 +1082,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
 
     private func quickLook() {
         if let previewPanel, previewPanel.isVisible {
-            previewRequest?.cancel()
-            previewPanel.orderOut(nil)
+            hideQuickLook()
             return
         }
         if let gallery = currentTab.previews.first(where: { $0.gallerySource === activePane }) {
@@ -1110,12 +1109,26 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             panel.isReleasedWhenClosed = false
             panel.becomesKeyOnlyIfNeeded = true
             panel.contentView = QLPreviewView(frame: frame, style: .normal)
+            NotificationCenter.default.addObserver(self, selector: #selector(endQuickLook(_:)),
+                                                   name: NSWindow.willCloseNotification, object: panel)
             panel.center()
             previewPanel = panel
         }
         previewItem = nil
         panel.orderFront(nil)
         updatePreview()
+    }
+
+    @objc private func endQuickLook(_ notification: Notification? = nil) {
+        previewRequest?.cancel()
+        releaseQuickLookCopy?()
+        releaseQuickLookCopy = nil
+        previewItem = nil
+    }
+
+    private func hideQuickLook() {
+        endQuickLook()
+        previewPanel?.orderOut(nil)
     }
 
     private func updatePreview() {
@@ -1127,7 +1140,11 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         }
         previewItem = item
         previewRequest?.cancel()
-        if !sameItem { preview.previewItem = nil }
+        if !sameItem {
+            releaseQuickLookCopy?()
+            releaseQuickLookCopy = item.flatMap { model.retainLocalCopies([$0]) }
+            preview.previewItem = nil
+        }
         guard let item else {
             panel.title = Action.preview.title
             return
@@ -1148,10 +1165,10 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
                     else { preview?.previewItem = file as NSURL }
                 }
             } catch is CancellationError {
-                if !Task.isCancelled { panel?.orderOut(nil) }
+                if !Task.isCancelled { self?.hideQuickLook() }
             } catch {
                 guard !Task.isCancelled, panel?.isVisible == true else { return }
-                panel?.orderOut(nil)
+                self?.hideQuickLook()
                 self?.presentError(error.localizedDescription)
             }
         }

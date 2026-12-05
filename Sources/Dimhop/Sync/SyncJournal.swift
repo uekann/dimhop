@@ -6,6 +6,7 @@ struct SyncJournal: Codable, Sendable {
         var local: FileStamp?
         var remote: FileStamp?
         var downloaded: Date?
+        var locallyEvicted: Bool?
         var conflict = false
     }
 

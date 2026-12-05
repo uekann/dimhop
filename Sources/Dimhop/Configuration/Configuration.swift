@@ -165,6 +165,10 @@ struct Configuration: Decodable, Equatable {
         var keep_minutes: Int?
         var retention: [Retention]?
 
+        var expiresDownloads: Bool {
+            keep_days != nil || keep_minutes != nil || retention?.contains { $0.keep_days != nil || $0.keep_minutes != nil } == true
+        }
+
         func retentionInterval(for file: String) -> TimeInterval? {
             // Match ancestors by component so "work" never matches "workshop".
             let parents = file.split(separator: "/").dropLast()

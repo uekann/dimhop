@@ -70,7 +70,7 @@ final class MediaPreviewController: NSViewController {
     private var isFullScreen = false
     private var playerView: AVPlayerView?
     private var loader: RemoteVideoLoader?
-    private var releaseEditor: (() -> Void)?
+    private var releaseCopies: (() -> Void)?
     private var releaseVideo: (() -> Void)?
     private var playerStatus: NSKeyValueObservation?
     private var load: Task<Void, Never>?
@@ -214,6 +214,11 @@ final class MediaPreviewController: NSViewController {
 
     func load(_ selection: MediaSelection, using model: BrowserModel, sync: SyncCoordinator,
               settings: Configuration.Preview?, retainingContent: Bool = false) {
+        releaseCopies?()
+        switch selection {
+        case .images(let items): releaseCopies = model.retainLocalCopies(items)
+        case .pdf(let item), .video(let item): releaseCopies = model.retainLocalCopies([item])
+        }
         if !retainingContent { message(tr("プレビューを準備中…", "Preparing Preview…")) }
         load = Task { [weak self, sync] in
             do {
@@ -320,7 +325,8 @@ final class MediaPreviewController: NSViewController {
     }
 
     func loadEditor(_ item: BrowserItem, using model: BrowserModel, settings: Configuration.Editor?) {
-        releaseEditor = model.retainForEditing(item)
+        releaseCopies?()
+        releaseCopies = model.retainLocalCopies([item])
         message(tr("エディタを準備中…", "Preparing Editor…"))
         load = Task { [weak self, model] in
             do {
@@ -399,8 +405,8 @@ final class MediaPreviewController: NSViewController {
         galleryDelay?.cancel()
         hideControls?.cancel()
         load?.cancel()
-        releaseEditor?()
-        releaseEditor = nil
+        releaseCopies?()
+        releaseCopies = nil
         editor?.stop()
         editor = nil
         playerStatus?.invalidate()

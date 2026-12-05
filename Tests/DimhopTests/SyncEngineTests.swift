@@ -13,7 +13,7 @@ private struct Fixture {
     let remote: URL
     let engine: SyncEngine
 
-    init(keepDays: Int? = nil, retention: [Configuration.Remote.Retention]? = nil, network: Configuration.Remote.Kind? = nil) throws {
+    init(keepDays: Int? = nil, keepMinutes: Int? = nil, retention: [Configuration.Remote.Retention]? = nil, network: Configuration.Remote.Kind? = nil) throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "dimhop-test-\(UUID())")
         self.root = root
         self.local = root.appending(path: "local")
@@ -25,7 +25,7 @@ private struct Fixture {
             user: environment["DIMHOP_TEST_\(id.uppercased())_USER"] ?? (network == .smb ? "guest" : nil),
             port: environment["DIMHOP_TEST_\(id.uppercased())_PORT"].flatMap(Int.init),
             remote_path: environment["DIMHOP_TEST_\(id.uppercased())_PATH"] ?? (network == .smb ? "DIMHOP" : ""),
-            backingRoot: local, keep_days: keepDays, retention: retention,
+            backingRoot: local, keep_days: keepDays, keep_minutes: keepMinutes, retention: retention,
             key_file: network == .sftp ? environment["DIMHOP_TEST_SFTP_KEY"] : nil,
             known_hosts: network == .sftp ? environment["DIMHOP_TEST_SFTP_HOSTS"] : nil)
         profile.auth = environment["DIMHOP_TEST_\(id.uppercased())_AUTH"].flatMap(Configuration.Remote.Auth.init(rawValue:))
@@ -1982,7 +1982,8 @@ func residentICloudFixtureHasASynchronizedFolderBadge() throws {
     }
     try Data("unpublished".utf8).write(to: profile.root.appending(path: "dirty"))
     let publish = try await sync.reconcileProviderCopies(profile, root: root, resident: native, previous: nil)
-    #expect(Set(publish.keys) == ["app"])
+    #expect(Set(publish.downloads.keys) == ["app"])
+    #expect(publish.evictions.isEmpty)
     #expect(try Data(contentsOf: profile.root.appending(path: "finder")) == Data("finder".utf8))
     #expect(try Data(contentsOf: profile.root.appending(path: "dirty")) == Data("unpublished".utf8))
     for name in ["placeholder", "old-version"] { #expect(!FileManager.default.fileExists(atPath: profile.root.appending(path: name).path)) }
@@ -1990,6 +1991,14 @@ func residentICloudFixtureHasASynchronizedFolderBadge() throws {
     let entry = try #require(rows.entries.first { $0.name == "finder" })
     let receipt = try f.engine.copyProviderCache("finder", version: .init(size: entry.size, date: entry.modified), to: f.root.appending(path: "copy"))
     #expect(receipt == .copied && FileManager.default.fileExists(atPath: local.path))
+    // Finder may still have this version open when its first eviction request fails.
+    _ = try f.engine.removeLocalCopy("finder")
+    let retry = try await sync.reconcileProviderCopies(profile, root: root, resident: native, previous: nil)
+    #expect(Set(retry.evictions.keys) == ["finder"])
+    #expect(!FileManager.default.fileExists(atPath: local.path))
+    _ = try await sync.materialize(local)
+    let reopened = try await sync.reconcileProviderCopies(profile, root: root, resident: native, previous: nil)
+    #expect(reopened.evictions.isEmpty)
 }
 
 @Test func partialFinderInventoryKeepsChildrenUntilTheirFolderIsListed() throws {
@@ -2079,6 +2088,108 @@ func residentICloudFixtureHasASynchronizedFolderBadge() throws {
     for name in files.dropFirst() { #expect(FileManager.default.fileExists(atPath: fixture.local.appending(path: name).path)) }
     #expect(FileManager.default.fileExists(atPath: fixture.local.appending(path: "work/team").path))
     for name in files { #expect(try Data(contentsOf: fixture.remote.appending(path: name)) == Data(name.utf8)) }
+}
+
+@Test func expiredReceiptsAreCheckedAgainstTheCurrentServerBeforeListing() async throws {
+    let f = try Fixture(keepMinutes: 1)
+    defer { f.cleanUp() }
+    let fm = FileManager.default, installed = Date()
+    let replacement = f.root.appending(path: "new-server")
+    try fm.createDirectory(at: replacement, withIntermediateDirectories: false)
+    let names = ["same", "different", "gone", "edited"]
+    for name in names {
+        let source = f.remote.appending(path: name)
+        try Data("original".utf8).write(to: source)
+        if name != "gone" {
+            let target = replacement.appending(path: name)
+            try fm.copyItem(at: source, to: target)
+            if name == "different" {
+                let date = try source.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                try Data("new data".utf8).write(to: target)
+                try fm.setAttributes([.modificationDate: try #require(date)], ofItemAtPath: target.path)
+            }
+        }
+        _ = try await f.engine.fetch(name, now: installed)
+    }
+    try Data("unsent local edits".utf8).write(to: f.local.appending(path: "edited"))
+    let engine = SyncEngine(profile: f.engine.profile, iCloud: replacement, executable: f.engine.executable,
+                            stateDirectory: f.engine.stateDirectory)
+    _ = try await engine.run(now: installed.addingTimeInterval(59), retentionOnly: true)
+    #expect(fm.fileExists(atPath: f.local.appending(path: "same").path))
+    await #expect(throws: URLError.self) {
+        _ = try await engine.run(now: installed.addingTimeInterval(60), directoryListing: { _ in throw URLError(.timedOut) })
+    }
+    #expect(!fm.fileExists(atPath: f.local.appending(path: "same").path))
+    #expect(try Data(contentsOf: replacement.appending(path: "same")) == Data("original".utf8))
+    for name in ["different", "gone"] { #expect(try Data(contentsOf: f.local.appending(path: name)) == Data("original".utf8)) }
+    #expect(try Data(contentsOf: f.local.appending(path: "edited")) == Data("unsent local edits".utf8))
+    let journal = try SyncJournal.read(at: engine.journalFile, identity: engine.profile.identity(icloud: replacement))
+    #expect(journal.entries["same"]?.remote != nil && journal.entries["same"]?.local == nil)
+}
+
+@Test @MainActor func retentionContinuesAfterListingTimeoutAndReleasesClosedCopies() async throws {
+    let f = try Fixture(keepMinutes: 1)
+    defer { f.cleanUp() }
+    let path = "folder/cached.pdf", folder = f.remote.appending(path: "folder")
+    let file = f.local.appending(path: path)
+    let rejectListing = f.root.appending(path: "reject-listing")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try Data("data".utf8).write(to: f.remote.appending(path: path))
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory) {
+        fixtureSession { method, _, next in
+            if method == "operations/list", FileManager.default.fileExists(atPath: rejectListing.path) { throw URLError(.timedOut) }
+            return try await next()
+        }
+    }
+    let profile = f.engine.profile
+    defer { sync.stopSync(profile.id) }
+    sync.configure(.init(general: .init(icloud_path: f.remote.path), remote: [profile]))
+    try await waitForSyncState("initial listing") { if case .ready = sync.phases[profile.id] { true } else { false } }
+    let releaseFolder = try #require(sync.retainLocalCopies([file.deletingLastPathComponent()]))
+    _ = try await f.engine.fetch(path, now: Date().addingTimeInterval(-61))
+    _ = try await sync.materialize(file)
+    var evicted: [String] = []
+    sync.providerResidencyChanged = { _, name, _, resident in if !resident { evicted.append(name) } }
+    try Data().write(to: rejectListing)
+    sync.syncNow(profile.id)
+    try await waitForSyncState("unrelated listing timed out") { if case .failed = sync.phases[profile.id] { true } else { false } }
+    #expect(FileManager.default.fileExists(atPath: file.path))
+    releaseFolder()
+    sync.requestRetention()
+    try await waitForSyncState("expiry reached Finder despite sync backoff") { evicted == [path] }
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+    #expect(FileManager.default.fileExists(atPath: file.deletingLastPathComponent().path))
+    #expect(sync.files(for: profile)[path] != nil)
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["DIMHOP_TEST_TIMED_RETENTION"] == "1"))
+@MainActor func sftpDownloadExpiresOnTheTimerAndCanBeReopened() async throws {
+    let backing = try #require(ProcessInfo.processInfo.environment["DIMHOP_TEST_SFTP_ROOT"])
+    let fixture = try Fixture(keepMinutes: 1, network: .sftp)
+    defer { fixture.cleanUp() }
+    let name = UUID().uuidString + ".txt"
+    let remote = URL.local(backing).appending(path: name)
+    let local = fixture.local.appending(path: name)
+    let bytes = Data("keep for one minute".utf8)
+    try bytes.write(to: remote)
+    defer { try? FileManager.default.removeItem(at: remote) }
+    let sync = SyncCoordinator(stateDirectory: fixture.engine.stateDirectory)
+    let profile = fixture.engine.profile
+    defer { sync.stopSync(profile.id) }
+    var evicted = false
+    sync.providerResidencyChanged = { _, path, _, downloaded in if path == name { evicted = !downloaded } }
+    sync.configure(.init(general: .init(rclone_path: fixture.engine.executable.path), sync: .init(interval_seconds: 3600), remote: [profile]))
+    try await waitForSyncState("SFTP fixture listed") { sync.files(for: profile)[name] != nil }
+    _ = try await sync.materialize(local)
+    let start = ContinuousClock.now
+    try await Task.sleep(for: .seconds(55))
+    #expect(try Data(contentsOf: local) == bytes)
+    while !evicted, ContinuousClock.now - start < .seconds(85) { try await Task.sleep(for: .milliseconds(200)) }
+    try #require(evicted)
+    #expect(!FileManager.default.fileExists(atPath: local.path))
+    #expect(try Data(contentsOf: remote) == bytes)
+    #expect(sync.files(for: profile)[name] != nil)
+    #expect(try Data(contentsOf: await sync.materialize(local)) == bytes)
 }
 
 @Test @MainActor func remoteImagePreviewShowsTheFirstImageThenDownloadsTheSelectedPage() async throws {
