@@ -72,7 +72,8 @@ group = "接続"
 | `groups` / `group` | グループの順／項目の所属。未指定のグループは末尾に追加。`group` の省略時は「よく使う項目」 |
 | `name` / `path` | 固定項目の表示名／フォルダ。グループ内は記述順 |
 | `source` | 自動で加える場所。`"icloud"`、`"remotes"`（有効な接続先）、`"volumes"`（マウントされたボリューム） |
-| `icon` / `key` | SF Symbols 名／その場所へ移るキー。いずれも任意 |
+| `icon` | SF Symbols の名前。固定フォルダでは省略すると `folder`。[図柄を一覧から選んで設定行をコピー](sidebar-icons.md) |
+| `key` | その場所へ移るキー。省略可 |
 
 ## ジャンプ · [jumps]
 

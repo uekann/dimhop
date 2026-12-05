@@ -3,6 +3,10 @@ title = "dimhop ユーザーガイド"
 language = "ja"
 src = "src"
 
+[preprocessor.sidebar-icons]
+command = "python3 sidebar-icons/build.py"
+renderers = ["html"]
+
 [output.html]
 default-theme = "light"
 preferred-dark-theme = "navy"

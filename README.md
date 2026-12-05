@@ -26,7 +26,7 @@ SFTP・SMB・FTPS 用の rclone をアプリに同梱しています。NFS・rsy
 | `~/.config/dimhop/config.toml` を編集する | [設定リファレンス](docs/src/configuration.md) · [キーの記法と全操作](docs/src/keybindings.md) |
 | 接続エラーを調べる | [トラブルシューティング](docs/src/troubleshooting.md) |
 
-日本語ガイドをブラウザで読むには `mdbook build docs` を実行し、`docs/book/index.html` を開きます。
+日本語ガイドをブラウザで読むには `mdbook build docs` を実行し、`docs/book/index.html` を開きます。Mac でビルドすると、サイドバーのアイコン一覧に SF Symbols の図柄も収録されます。生成したガイドはオフラインで開けます。
 
 ## 開発と配布
 

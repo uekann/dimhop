@@ -8,6 +8,7 @@
 - [接続と転送](sync.md)
   - [SFTP・SMB の認証](authentication.md)
 - [TOML リファレンス](configuration.md)
+  - [サイドバーのアイコン一覧](sidebar-icons.md)
   - [キーの書き方と全操作](keybindings.md)
   - [配布時の設定全文](defaults.md)
 - [トラブルシューティング](troubleshooting.md)

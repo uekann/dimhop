@@ -1,0 +1,117 @@
+#sidebar-symbols {
+    margin-block: 1.5em;
+}
+
+.symbol-filters, .symbol-pager {
+    display: flex;
+    align-items: end;
+    gap: .8em;
+}
+
+.symbol-filters {
+    flex-wrap: wrap;
+    scroll-margin-top: 4em;
+}
+
+.symbol-filters label {
+    display: grid;
+    gap: .25em;
+    font-size: .9em;
+}
+
+.symbol-filters label:first-child {
+    flex: 1 1 15em;
+}
+
+#sidebar-symbols :is(input, select, button) {
+    box-sizing: border-box;
+    min-width: 0;
+    border: 1px solid var(--table-border-color);
+    border-radius: .45em;
+    padding: .45em .7em;
+    background: var(--bg);
+    color: var(--fg);
+    font: inherit;
+}
+
+#sidebar-symbols button:not(:disabled) {
+    cursor: pointer;
+}
+
+#sidebar-symbols :focus-visible {
+    outline: 2px solid var(--links);
+    outline-offset: 2px;
+}
+
+.symbol-summary, .symbol-page {
+    font-size: .85em;
+    font-variant-numeric: tabular-nums;
+}
+
+.symbol-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(16rem, 100%), 1fr));
+    gap: .4em;
+}
+
+#sidebar-symbols .symbol-card {
+    display: grid;
+    align-content: start;
+    justify-items: start;
+    gap: .6em;
+    padding: .8em;
+    text-align: start;
+    overflow-wrap: anywhere;
+    font-family: var(--mono-font);
+    font-size: .85em;
+}
+
+#sidebar-symbols .symbol-card:is(:hover, :focus-visible) {
+    border-color: var(--links);
+    background: var(--sidebar-bg);
+}
+
+.symbol-glyph {
+    display: none;
+}
+
+.has-previews .symbol-glyph {
+    display: block;
+    width: 24px;
+    height: 24px;
+    background: var(--links);
+    -webkit-mask: var(--symbol-sheet) var(--position) / var(--symbol-sheet-size) no-repeat;
+    mask: var(--symbol-sheet) var(--position) / var(--symbol-sheet-size) no-repeat;
+}
+
+.symbol-pager {
+    justify-content: center;
+    align-items: center;
+    margin-block: 1em;
+}
+
+.symbol-pager button:disabled {
+    opacity: .45;
+}
+
+.symbol-status:not(:empty) {
+    position: fixed;
+    inset: auto 50% 1em auto;
+    transform: translateX(50%);
+    z-index: 10;
+    width: max-content;
+    max-width: 90vw;
+    padding: .5em .9em;
+    border-radius: .4em;
+    overflow-wrap: anywhere;
+    background: var(--fg);
+    color: var(--bg);
+}
+
+.symbol-fallback {
+    width: 100%;
+}
+
+@media print {
+    #sidebar-symbols { display: none; }
+}
