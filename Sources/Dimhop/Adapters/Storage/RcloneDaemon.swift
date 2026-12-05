@@ -192,7 +192,8 @@ final class RcloneDaemon: RcloneServing, @unchecked Sendable {
         if let code = (error as? URLError)?.code,
            [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost].contains(code) { return true }
         let message = error.localizedDescription.lowercased()
-        return ["timeout", "timed out", "タイムアウト", "connection reset by peer", "no route to host", "network is unreachable"]
+        return ["timeout", "timed out", "タイムアウト", "connection reset by peer", "connection lost", "unexpected eof",
+                "connection refused", "no route to host", "network is unreachable"]
             .contains(where: message.contains)
     }
 
@@ -206,8 +207,10 @@ final class RcloneDaemon: RcloneServing, @unchecked Sendable {
         let accepted = try await Task { try await post(method, parameters.merging(["_async": true]) { _, n in n }) }.value
         guard let id = accepted["jobid"] as? Int else { throw DimhopError("\(method) · missing job ID") }
         let label = "rcd[\(id)] \(method)"
-        let path = parameters["remote"] ?? parameters["srcRemote"] ?? parameters["srcFs"] ?? ""
-        trace.write("INFO", operation: label, messages: ["start · \(path)"])
+        let path = (parameters["remote"] ?? parameters["srcRemote"] ?? parameters["srcFs"]) as? String ?? ""
+        let scope = method == "operations/list"
+            ? ((parameters["opt"] as? [String: Bool])?["recurse"] == true ? "tree · " : "directory · ") : ""
+        trace.write("INFO", operation: label, messages: ["start · \(scope)\(path.isEmpty ? "/" : path)"])
         let started = ProcessInfo.processInfo.systemUptime
         do {
             var delay = 10

@@ -7,14 +7,16 @@ extension RcloneDaemon {
         environment["COPYFILE_DISABLE"] = "1"
         let stem = "RCLONE_CONFIG_DIMHOP_"
         environment[stem + "TYPE"] = profile.type == .ftps ? "ftp" : profile.type.rawValue
-        environment[stem + "HOST"] = profile.host
-        environment[stem + "USER"] = profile.user
-        if let port = profile.port { environment[stem + "PORT"] = String(port) }
+        if !(profile.type == .sftp && profile.authentication == .openssh) {
+            environment[stem + "HOST"] = profile.host
+            environment[stem + "USER"] = profile.user
+            if let port = profile.port { environment[stem + "PORT"] = String(port) }
+        }
         switch profile.type {
         case .sftp:
             environment[stem + "SHELL_TYPE"] = "none"
             if profile.authentication == .openssh {
-                var args = ["/usr/bin/ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes"]
+                var args = ["/usr/bin/ssh", "-T", "-oRemoteCommand=none", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes"]
                 if let file = profile.ssh_config { args += ["-F", URL.local(file).path] }
                 if let user = profile.user { args += ["-l", user] }
                 if let port = profile.port { args += ["-p", String(port)] }
@@ -24,6 +26,9 @@ extension RcloneDaemon {
                     args += ["-o", "UserKnownHostsFile=\""+path+"\""]
                 }
                 args += [profile.host ?? ""]
+                // The external OpenSSH process enforces StrictHostKeyChecking. rclone's
+                // internal SSH client is unused in this mode.
+                environment[stem + "KNOWN_HOSTS_FILE"] = "none"
                 // rclone reads a space-delimited CSV argument list, without invoking a shell.
                 environment[stem + "SSH"] = args.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }.joined(separator: " ")
             } else {

@@ -18,13 +18,20 @@ sequenceDiagram
         E->>P: セッションを取得（初回に rcd 起動）
         alt 同期を継続
             E->>J: read(journalFile, identity)
-            J-->>E: entries と inventoried
-            alt 明示的な同期または有効なツリーキャッシュがない
-                E->>P: operations/list (recurse)
-                P-->>E: [path: FileStamp]
-                E-->>C: didList → publishTree
-            else 有効なツリーキャッシュがある
-                Note over C,E: inventories[id] を run に渡して再利用
+            J-->>E: entries
+            alt 通常の同期・今すぐ同期
+                loop ルートとローカルにあるフォルダを親から順に
+                    E->>C: directoryListing(path)
+                    opt 期限切れ・未取得・手動で更新
+                        C->>E: listDirectory(path)
+                        E->>P: operations/list（直下）
+                        P-->>E: 直下の項目
+                        E-->>C: publishDirectory に渡す一覧
+                    end
+                    C-->>E: 直下の FileStamp
+                end
+            else 個別アップロード
+                Note over E,P: 選択した項目と親の版を operations/stat で確認
             end
             loop 対象パスごと
                 E->>E: 現在の local・remote を Entry と照合
@@ -38,7 +45,7 @@ sequenceDiagram
                 E->>J: save(journalFile)
             end
             E-->>C: SyncOutcome またはエラー
-            C->>C: phase・conflicts 更新、失敗を id.log に記録
+            C->>C: phase・conflicts 更新、通信断は接続別に再試行を延期
         else 実行中に同期を停止
             Trigger->>C: stopSync(id)
             C->>C: id を paused に入れて workers[id] を cancel

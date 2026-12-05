@@ -42,8 +42,22 @@ struct EditorDocument {
 
 @MainActor
 final class PlainTextEditor: NSObject, NSTextViewDelegate, @preconcurrency NSTextStorageDelegate {
-    let scroll = NSScrollView()
-    let textView = NSTextView()
+    private final class Viewport: NSScrollView {
+        override func tile() {
+            super.tile()
+            guard let text = documentView as? NSTextView else { return }
+            let size = contentView.bounds.size
+            guard size.width > 0, size.height > 0 else { return }
+            let minimum = NSSize(width: 0, height: size.height)
+            if text.minSize != minimum { text.minSize = minimum }
+            if text.frame.width != size.width || text.frame.height < size.height {
+                text.setFrameSize(NSSize(width: size.width, height: max(text.frame.height, size.height)))
+            }
+        }
+    }
+
+    let scroll: NSScrollView
+    let textView: NSTextView
     private var document: EditorDocument
     private var savedText: String
     private var patterns: [(NSRegularExpression, NSColor)]
@@ -51,11 +65,17 @@ final class PlainTextEditor: NSObject, NSTextViewDelegate, @preconcurrency NSTex
     var onSave: (() -> Void)?
     var dirty: Bool { !savedText.utf8.elementsEqual(textView.string.utf8) }
 
-    init(document: EditorDocument, settings: Configuration.Editor?) {
+    init(document: EditorDocument, settings: Configuration.Editor?, viewportSize: NSSize = .zero) {
+        let frame = NSRect(origin: .zero, size: viewportSize)
+        scroll = Viewport(frame: frame)
+        textView = NSTextView(frame: frame)
         self.document = document
         savedText = document.text
         patterns = Self.colors(for: document.url.pathExtension.lowercased())
         super.init()
+        // The workspace already lays out the toolbar, tab strip and editor header.
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = .init()
         let size = CGFloat(settings?.font_size ?? 13)
         textView.isRichText = false
         textView.font = settings?.font_name.flatMap { NSFont(name: $0, size: size) } ?? .monospacedSystemFont(ofSize: size, weight: .regular)
@@ -67,18 +87,18 @@ final class PlainTextEditor: NSObject, NSTextViewDelegate, @preconcurrency NSTex
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
-        textView.maxSize = .init(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        textView.textContainer?.containerSize = .init(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         textView.textContainer?.widthTracksTextView = true
         textView.textContainerInset = .init(width: 12, height: 10)
         textView.usesFindPanel = true
-        textView.string = document.text
         textView.delegate = self
-        textView.textStorage?.delegate = self
         textView.setAccessibilityLabel(document.url.lastPathComponent)
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.documentView = textView
+        textView.string = document.text
+        textView.textStorage?.delegate = self
         highlight(NSRange(location: 0, length: (document.text as NSString).length))
     }
 

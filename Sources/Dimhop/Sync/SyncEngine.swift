@@ -362,12 +362,11 @@ struct SyncEngine: Sendable {
         }
     }
 
-    private func remoteFiles(_ endpoint: Endpoint, directory: String? = nil, recursive: Bool = false) async throws -> [String: FileStamp] {
-        let recurse = directory == nil || recursive
+    private func remoteFiles(_ endpoint: Endpoint, directory: String, recursive: Bool = false) async throws -> [String: FileStamp] {
         let result = try await endpoint.client.job("operations/list", [
-            "fs": endpoint.prefix, "remote": directory ?? "",
-            "opt": ["noMimeType": true, "recurse": recurse]
-        ], timeout: recurse ? 180 : 18)
+            "fs": endpoint.prefix, "remote": directory,
+            "opt": ["noMimeType": true, "recurse": recursive]
+        ], timeout: recursive ? 180 : 18)
         guard let list = result["list"] as? [[String: Any]] else { throw DimhopError("operations/list · invalid response") }
         let items = try JSONDecoder().decode([RemoteItem].self, from: JSONSerialization.data(withJSONObject: list))
         let parser = ISO8601DateFormatter()
@@ -375,7 +374,7 @@ struct SyncEngine: Sendable {
         for item in items {
             let path = item.Path
             // When explicitly copying a held folder, filter the children relative to that folder.
-            let relative = directory.map { path.hasPrefix($0 + "/") ? String(path.dropFirst($0.count + 1)) : path } ?? path
+            let relative = !directory.isEmpty && path.hasPrefix(directory + "/") ? String(path.dropFirst(directory.count + 1)) : path
             guard !Self.ignored(relative) else { continue }
             guard Self.validRelative(path), files.updateValue(try item.stamp(using: parser), forKey: path) == nil else {
                 throw DimhopError("Invalid or duplicate remote path · \(item.Path)")
@@ -897,7 +896,7 @@ struct SyncEngine: Sendable {
 
     func run(now: Date = Date(), inventory: [String: FileStamp]? = nil, protectedPaths: Set<String> = [],
              priorityPaths: Set<String> = [], uploadSelection: Set<String>? = nil,
-             didList: @Sendable ([String: FileStamp]) async -> Void = { _ in },
+             directoryListing: (@Sendable (String) async throws -> [String: FileStamp])? = nil,
              didTransfer: @Sendable (FileTransferProgress) async -> Void = { _ in },
              beforeUpload: @Sendable (String) async throws -> Void = { _ in },
              didUpload: @Sendable (String, FileStamp?) async -> Void = { _, _ in },
@@ -912,19 +911,43 @@ struct SyncEngine: Sendable {
         }
         let endpoint = try await endpoint()
         let manualUpload = uploadSelection != nil
-        let remote: [String: FileStamp]
-        if let inventory { remote = inventory }
-        else if manualUpload { remote = [:] }
-        else { remote = try await remoteFiles(endpoint); await didList(remote) }
+        let local = try batch?.files ?? localFiles(at: root)
+        var remote = inventory ?? [:]
+        var observed = Set<String>()
+        if inventory == nil && !manualUpload {
+            // Reconcile local contents from their parent listings. Remote-only subtrees are
+            // enumerated by the browser, Finder or an explicit folder download.
+            let parents = Set(local.compactMap { $0.value.isDirectory == true ? $0.key : nil }).union([""])
+            for parent in parents.sorted() {
+                try Task.checkCancellation()
+                guard parent.isEmpty || remote[parent]?.isDirectory == true else { continue }
+                let path = remote.remoteSpelling(of: parent)
+                let entries: [String: FileStamp]
+                if let directoryListing { entries = try await directoryListing(path) }
+                else { entries = try await remoteFiles(endpoint, directory: path) }
+                remote.updateListedFiles(entries)
+                observed.insert(path)
+            }
+        }
         var outcome = SyncOutcome(remote: remote)
         let scope = batch.map { PathSelection($0.selected) }
-        let local = try batch?.files ?? localFiles(at: root)
         let paths = manualUpload ? Set(local.keys) : Set(local.keys).union(outcome.remote.keys)
         try checkNameCollisions(paths.union(scope.map { remote.keys.filter($0.includes) } ?? []), root: root)
         let previousCount = journal.entries.count
-        if !manualUpload { journal.entries = journal.entries.filter { paths.contains($0.key) } }
-        var inventoryChanged = journal.entries.count < previousCount || (!manualUpload && inventory == nil)
-        if !manualUpload && inventory == nil { journal.inventoried = now }
+        if !manualUpload {
+            journal.entries = journal.entries.filter { name, _ in
+                if paths.contains(name) { return true }
+                if inventory != nil { return false }
+                var path = name
+                while !path.isEmpty {
+                    let parent = RemoteInventory.parent(of: path)
+                    if observed.contains(parent) && remote[path]?.isDirectory != true { return false }
+                    path = parent
+                }
+                return true
+            }
+        }
+        var inventoryChanged = journal.entries.count < previousCount
         let receiptNames = Set((try? fm.contentsOfDirectory(atPath: receiptsDirectory.path)) ?? [])
         for (path, localStamp) in local where !receiptNames.isEmpty && localStamp.isDirectory != true {
             let listedPath = remote.remoteSpelling(of: path)
@@ -1055,6 +1078,7 @@ struct SyncEngine: Sendable {
                 outcome.errors.append("\(path) · \(error.localizedDescription)")
                 if RcloneDaemon.connectionInterrupted(error) {
                     guard manualUpload else { throw error }
+                    outcome.connectionInterrupted = true
                     failedPaths.formUnion(work[index...])
                     break
                 }

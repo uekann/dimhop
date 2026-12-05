@@ -11,7 +11,6 @@ struct SyncJournal: Codable, Sendable {
 
     let identity: String
     var entries: [String: Entry] = [:]
-    var inventoried: Date?
 
     static func read(at file: URL, identity: String) throws -> Self {
         guard FileManager.default.fileExists(atPath: file.path) else { return Self(identity: identity) }
@@ -30,6 +29,7 @@ struct SyncOutcome: Sendable {
     var residencyChanges: [String: Bool] = [:]
     var conflicts = 0
     var errors: [String] = []
+    var connectionInterrupted = false
     var retryUploads: Set<String> = []
 }
 

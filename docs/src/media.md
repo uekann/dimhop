@@ -53,7 +53,7 @@ pdf_layout = "continuous"
 
 | 設定 | 選べる値 |
 | --- | --- |
-| `open_in` | `tab` は専用タブ。`split` は幅に余裕のある単一ペインの右に画像・単一 PDF を開く |
+| `open_in` | `tab` は専用タブ。`split` は幅に余裕のある単一ペインの右に画像・単一 PDF・エディタを開く。狭いウインドウでは専用タブを使う |
 | `quick_mode` | `gallery` は一覧の隣に表示。`panel` は独立した Quick Look パネル |
 | `image_layout` / `pdf_layout` | `paged` は1枚ずつ。`continuous` は縦に並べる。`j/k` で1枚ずつ送る |
 

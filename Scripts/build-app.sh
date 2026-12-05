@@ -69,6 +69,27 @@ codesign --force --sign "$identity" --options runtime --entitlements "$stage/pro
 codesign --force --sign "$identity" --options runtime "$app"
 codesign --verify --deep --strict "$app"
 
+# File Provider authenticates the running host against the bundle on disk.
+# Replacing that bundle mid-session breaks both XPC and the running app's resources.
+target="$root/dist/dimhop.app"
+if [[ -d "$target" ]]; then
+    if ! swift - "$target" <<'SWIFT'
+import AppKit
+let target = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath().standardizedFileURL
+let running = NSWorkspace.shared.runningApplications.contains {
+    $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == target.path
+}
+exit(running ? 1 : 0)
+SWIFT
+    then
+        archive="$root/dist/dimhop-update.zip"
+        ditto -c -k --keepParent "$app" "$stage/update.zip"
+        mv -f "$stage/update.zip" "$archive"
+        printf 'The running app is still in place. Quit dimhop before installing the update.\n%s\n' "$archive"
+        exit 0
+    fi
+fi
+
 if [[ -e "$root/dist/dimhop.app" ]]; then
     mv "$root/dist/dimhop.app" "$stage/Previous.app"
 fi

@@ -4,14 +4,15 @@
 
 ## この Mac にインストール
 
-macOS 14 以降に対応します。**ビルド済みの場合**は、起動中の dimhop を終了し、Finder で `dist/dimhop.app` を「アプリケーション」にコピーして、コピー先から起動してください。[インストールと Finder の有効化](docs/src/install.md)
+macOS 14 以降に対応します。**ビルド済みの場合**は、起動中の dimhop を終了し、Finder で `dimhop.app` を「アプリケーション」にコピーして、コピー先から起動してください。更新が `dimhop-update.zip` の場合は先に展開します。[インストールと Finder の有効化](docs/src/install.md)
 
 **ソースから作る場合**は Swift 6.1 以降の Xcode または Command Line Tools を用意して、次を実行します。
 
 ```sh
 ./Scripts/build-app.sh
-open -R dist/dimhop.app
 ```
+
+最後に `dist/dimhop.app`、そのアプリが起動中なら `dist/dimhop-update.zip` のパスが表示されます。
 
 SFTP・SMB・FTPS 用の rclone をアプリに同梱しています。NFS・rsync は macOS のクライアントを使います。
 

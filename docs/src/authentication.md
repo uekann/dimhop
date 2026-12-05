@@ -52,7 +52,7 @@ remote_path = "/srv/work"
 
 **鍵ファイルを直接使う**場合は、エージェントの例で `auth` を `"key"` に変更し、`key_file = "~/.ssh/id_ed25519"` を追加します。パスフレーズ付きの OpenSSH 鍵はエージェントに登録できます。
 
-**ターミナルで `ssh office` を使っている**場合は、同じ別名を指定できます。ユーザー名、ポート、踏み台は OpenSSH が読みます。あらかじめ対話なしで接続できる状態にします。[OpenSSH の設定](https://man.openbsd.org/ssh_config)
+**ターミナルで `ssh office` を使っている**場合は、同じ別名を指定できます。ユーザー名、ポート、鍵、踏み台は OpenSSH が読みます。dimhop は登録済みのホスト鍵を照合し、対話用の `RemoteCommand` と端末割り当てを無効にして SFTP を起動します。[OpenSSH の設定](https://man.openbsd.org/ssh_config)
 
 ```toml
 [[remote]]

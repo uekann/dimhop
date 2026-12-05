@@ -898,7 +898,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             case .editor:
                 for (index, item) in items.enumerated() {
                     let controller = MediaPreviewController(title: item.name, isEditor: true)
-                    display(controller, from: source, inNewTab: index > 0)
+                    display(controller, from: source, inNewTab: index > 0 || (config.preview?.open_in ?? .tab) == .tab)
                     controller.loadEditor(item, using: source.model, settings: config.editor)
                 }
             case .preview:
@@ -913,7 +913,12 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
 
     private func display(_ controller: MediaPreviewController, from source: FilePane, inNewTab: Bool) {
         let tab: PaneWorkspace
-        if inNewTab || currentTab.media != nil || panes.count > 1 || currentTab.view.bounds.width < 650 {
+        // During tiling the pane can still report its width from before the window resize.
+        let view = currentTab.view
+        let visibleWidth = view.window.map { window in
+            window.convertToScreen(view.convert(view.visibleRect, to: nil)).intersection(window.frame).width
+        } ?? 0
+        if inNewTab || currentTab.media != nil || panes.count > 1 || visibleWidth < 650 {
             tab = PaneWorkspace(media: controller, from: source)
             tabs.append(tab)
             showTab(tabs.count - 1)

@@ -5,17 +5,11 @@
 ## ビルド済みのアプリを使う
 
 1. 起動中の dimhop を `⌘Q` で終了します。
-2. Finder で、プロジェクトの `dist` フォルダにある **dimhop.app** を選び、`⌘C` でコピーします。
+2. Finder でビルド時に表示されたファイルを選びます。`dimhop-update.zip` の場合は空のフォルダに移して展開します。**dimhop.app** を `⌘C` でコピーします。
 3. `⇧⌘A` で「アプリケーション」を開き、`⌘V` で貼り付けます。
 4. **「アプリケーション」の dimhop** をダブルクリックします。
 
 更新も同じ手順です。Finder が尋ねたら「置き換える」を選びます。個人設定は `~/.config/dimhop/config.toml` に保存されます。
-
-リポジトリのルートから Finder でアプリを選択するには、次を実行します。
-
-```sh
-open -R dist/dimhop.app
-```
 
 ## ソースからビルドする
 
@@ -23,10 +17,16 @@ Swift 6.1 以上の Xcode または Command Line Tools が必要です。初回�
 
 ```sh
 ./Scripts/build-app.sh
-open -R dist/dimhop.app
 ```
 
-Finder が開いたら、上の手順でアプリをコピーします。この Mac 向けのビルドにはローカル用の署名が付きます。Apple Silicon と Intel の両方に配布するビルドは `./Scripts/build-app.sh release universal` です。
+最後に表示されたパスが今回のビルドです。Finder で選択するコマンドは次の通りです。
+
+| ビルド時の状態 | コマンド |
+| --- | --- |
+| 通常 | `open -R dist/dimhop.app` |
+| `dist/dimhop.app` が起動中 | `open -R dist/dimhop-update.zip` |
+
+この Mac 向けのビルドにはローカル用の署名が付きます。Apple Silicon と Intel の両方に配布するビルドは `./Scripts/build-app.sh release universal` です。
 
 ## Finder からも NAS を開く
 

@@ -331,12 +331,14 @@ final class MediaPreviewController: NSViewController {
                 if (settings?.command ?? "builtin") == "builtin" {
                     let document = try await Task.detached(priority: .userInitiated) { try EditorDocument(file: file) }.valueCancellable()
                     try Task.checkCancellation()
-                    let plain = PlainTextEditor(document: document, settings: settings)
+                    view.layoutSubtreeIfNeeded()
+                    let plain = PlainTextEditor(document: document, settings: settings, viewportSize: body.bounds.size)
                     plain.onEdited = { [weak self] dirty in self?.positionLabel.stringValue = dirty ? tr("編集済み", "Edited") : "" }
                     plain.onSave = { [weak model] in model?.notifyEditorSaved(file) }
                     plainEditor = plain
                     show(plain.scroll)
                     if hasFocus { focus() }
+                    plain.textView.scroll(.zero)
                     return
                 }
                 let session = try EditorSession(settings: settings)

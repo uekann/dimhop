@@ -853,6 +853,68 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     }
 }
 
+@Test(arguments: [false, true], [false, true]) @MainActor
+func builtinEditorFillsTheViewportAndKeepsTheWindowFrame(longLog: Bool, split: Bool) async throws {
+    let root = URL.temporaryDirectory.appending(path: "dimhop-editor-layout-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let file = root.appending(path: longLog ? "Remote.log" : "Note.txt")
+    let line = "operations/list · 取得中 · " + String(repeating: "path/", count: 42) + "\n"
+    let contents = longLog ? String(repeating: line, count: 2700) : "First line"
+    try Data(contents.utf8).write(to: file)
+    let config = root.appending(path: "config.toml")
+    let settings = "[sidebar]\nvisible = true\n[preview]\nopen_in = \"\(split ? "split" : "tab")\""
+    try Data(settings.utf8).write(to: config)
+    let app = DimhopApplication(configuration: .init(file: config), sync: .init(stateDirectory: root.appending(path: "state")))
+    let browser = BrowserWindow(application: app, directory: root, layout: .single)
+    let window = try #require(browser.window)
+    defer { window.close(); withExtendedLifetime(app) {} }
+    // Exercise the preferred split when wide, and its dedicated-tab fallback when tiled.
+    let wide = split && !longLog
+    window.orderBack(nil)
+    let deadline = ContinuousClock.now + .seconds(6)
+    while !browser.model.items.contains(where: { $0.id == file.path }), ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    let tiled = NSRect(x: 40, y: 45, width: wide ? 1200 : 770, height: 850)
+    window.setFrame(tiled, display: true)
+    window.contentView?.layoutSubtreeIfNeeded()
+    let before = window.frame
+    browser.model.selection = [file.path]
+    let availableWidth = browser.currentTab.view.bounds.width
+    #expect(before.size == tiled.size)
+    browser.perform(.open)
+    let controller = try #require(browser.currentTab.media)
+    while controller.plainEditor == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+    let editor = try #require(controller.plainEditor)
+    #expect(browser.currentTab.displaysOnlyMedia == !wide, "Window \(before.size), workspace width \(availableWidth)")
+    #expect(browser.sidebarVisible)
+    #expect(editor.textView.string == contents)
+    for size in [before.size, NSSize(width: wide ? 1050 : 615, height: 740), NSSize(width: 920, height: 550)] {
+        if size != before.size { window.setFrame(NSRect(origin: before.origin, size: size), display: true) }
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(window.frame.size == size)
+        let clip = editor.scroll.contentView
+        let text = editor.textView
+        let rect = editor.scroll.convert(editor.scroll.bounds, to: controller.view)
+        #expect(abs(rect.width - controller.view.bounds.width) < 1)
+        #expect(abs(rect.height - (controller.view.bounds.height - 35)) < 1)
+        #expect(abs(text.frame.width - clip.bounds.width) < 1)
+        #expect(text.frame.height >= clip.bounds.height - 1)
+        if size == before.size {
+            #expect(abs(text.visibleRect.minY) < 1, "Initial visible text origin: \(text.visibleRect.minY)")
+        }
+        let first = text.firstRect(forCharacterRange: NSRange(location: 0, length: 1), actualRange: nil)
+        let viewport = window.convertToScreen(clip.convert(clip.bounds, to: nil))
+        #expect(viewport.maxY - first.maxY >= 0 && viewport.maxY - first.maxY < 35)
+    }
+    if longLog {
+        let end = (contents as NSString).length
+        editor.textView.scrollRangeToVisible(NSRange(location: end, length: 0))
+        #expect(editor.textView.visibleRect.minY > 0)
+    }
+}
+
 @Test @MainActor func videoKeysUseOneNativeAVKitTransportInWindowAndFullScreen() async throws {
     let sync = SyncCoordinator(stateDirectory: FileManager.default.temporaryDirectory.appending(path: "dimhop-player-test-" + UUID().uuidString))
     let model = BrowserModel()

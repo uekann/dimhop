@@ -165,7 +165,7 @@ private func waitForSyncState(_ description: String, _ condition: () -> Bool) as
     #expect(reads.last?.contains("bytes 0-\(size * 2 - 1)") == true)
 }
 
-@Test @MainActor func manualUploadShowsProgressAndBypassesAStalledRecursiveScan() async throws {
+@Test @MainActor func manualUploadShowsProgressAndBypassesAStalledDirectoryListing() async throws {
     let fixture = try Fixture()
     defer { fixture.cleanUp() }
     let blocked = fixture.root.appending(path: "blocked")
@@ -173,7 +173,7 @@ private func waitForSyncState(_ description: String, _ condition: () -> Bool) as
     let other = fixture.local.appending(path: "Other.txt")
     let fm = FileManager.default
     let hook: TestRclone.Intercept = { method, params, next in
-        if method == "operations/list", (params["opt"] as? [String: Bool])?["recurse"] == true {
+        if method == "operations/list", params["remote"] as? String == "" {
             try Data().write(to: blocked)
             try await Task.sleep(for: .seconds(30))
         }
@@ -189,7 +189,7 @@ private func waitForSyncState(_ description: String, _ condition: () -> Bool) as
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         try #require(condition(), "\(state) · \(sync.phases) · \(sync.transfers)")
     }
-    try await waitFor("recursive scan") { fm.fileExists(atPath: blocked.path) }
+    try await waitFor("background root listing") { fm.fileExists(atPath: blocked.path) }
     sync.prioritizeUploads([selected], force: true)
     #expect(sync.transfers.keys.contains { $0.hasPrefix("upload-now/") })
     let received = fixture.remote.appending(path: selected.lastPathComponent)
@@ -978,7 +978,7 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
     #expect(direct[nested + "/Empty"]?.isDirectory == true)
     let outcome = try await fixture.engine.run()
     #expect(outcome.errors.isEmpty)
-    #expect(outcome.remote[path] != nil)
+    #expect(outcome.remote[nested]?.isDirectory == true)
     #expect(!FileManager.default.fileExists(atPath: fixture.local.appending(path: path).path))
     #expect(try Data(contentsOf: remote.appending(path: outbound)) == Data("upload".utf8))
     let urgent = unique + "-priority.txt"
@@ -992,7 +992,7 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
     _ = try fixture.engine.removeLocalCopy(outbound)
     #expect(!FileManager.default.fileExists(atPath: fixture.local.appending(path: outbound).path))
     #expect(try Data(contentsOf: await fixture.engine.fetch(outbound).url) == Data("upload".utf8))
-    let stamp = try #require(outcome.remote[path])
+    let stamp = try #require(direct[path])
     let renamed = nested + "/Renamed.txt"
     try await fixture.engine.relocate(RemoteRelocation(source: path, destination: renamed, expected: stamp))
     #expect(!FileManager.default.fileExists(atPath: remote.appending(path: path).path))
@@ -1081,7 +1081,10 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
             profile.key_file = nil
             if auth == .openssh {
                 profile.host = "dimhop-fixture"
-                profile.ssh_config = config
+                let sshConfig = fixture.root.appending(path: "client.conf")
+                let settings = "Host dimhop-fixture\n    RequestTTY force\n    RemoteCommand false\nHost *\n    Include \"" + config + "\"\n"
+                try settings.write(to: sshConfig, atomically: true, encoding: .utf8)
+                profile.ssh_config = sshConfig.path
                 profile.user = nil
                 profile.port = nil
                 profile.known_hosts = nil
@@ -1093,6 +1096,15 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
             })
             #expect(try await engine.listDirectory("")[name]?.size == 1)
             await engine.session.shutdown()
+            if auth == .openssh {
+                let emptyHosts = fixture.root.appending(path: "empty_known_hosts")
+                try Data().write(to: emptyHosts)
+                profile.known_hosts = emptyHosts.path
+                let unknown = SyncEngine(profile: profile, iCloud: fixture.remote, executable: fixture.engine.executable,
+                                         stateDirectory: fixture.engine.stateDirectory)
+                await #expect(throws: (any Error).self) { try await unknown.listDirectory("") }
+                await unknown.session.shutdown()
+            }
         }
     }
     if let port = env["DIMHOP_TEST_SMB_NTLM_PORT"].flatMap(Int.init), let root = env["DIMHOP_TEST_SMB_ROOT"] {
@@ -1147,15 +1159,77 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
     }
 }
 
+@Test func routineSyncListsLocalDirectoriesWithoutWalkingRemoteOnlyArchives() async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanUp() }
+    let fm = FileManager.default
+    for folder in [fixture.local.appending(path: "work"), fixture.remote.appending(path: "work"),
+                   fixture.remote.appending(path: "archive/deep")] {
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    let remoteFile = fixture.remote.appending(path: "work/report.txt")
+    let localFile = fixture.local.appending(path: "work/report.txt")
+    try Data("one".utf8).write(to: remoteFile)
+    var engine = fixture.engine
+    engine.session = fixtureSession { method, params, next in
+        if method == "operations/list" {
+            #expect((params["opt"] as? [String: Bool])?["recurse"] == false)
+            #expect(["", "work"].contains(params["remote"] as? String ?? "?"))
+        }
+        return try await next()
+    }
+    _ = try await engine.fetch("work/report.txt")
+    #expect(try await engine.run().errors.isEmpty)
+    try Data("new remote revision".utf8).write(to: remoteFile)
+    try Data([7]).write(to: fixture.local.appending(path: "work/upload.txt"))
+    let result = try await engine.run()
+    #expect(result.errors.isEmpty && result.remote["archive"] == .folder)
+    #expect(result.remote["archive/deep"] == nil)
+    #expect(try Data(contentsOf: localFile) == Data("new remote revision".utf8))
+    #expect(try Data(contentsOf: fixture.remote.appending(path: "work/upload.txt")) == Data([7]))
+    #expect(try await fixture.engine.listTree("archive")["archive/deep"] == .folder)
+}
+
+@Test @MainActor func unreachableRemoteWaitsBetweenTicksAndAcceptsAnImmediateManualRetry() async throws {
+    actor Attempts {
+        var count = 0
+        func next() -> Int { count += 1; return count }
+    }
+    let attempts = Attempts()
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory) {
+        fixtureSession { method, _, next in
+            if method == "operations/list", await attempts.next() == 1 { throw URLError(.timedOut) }
+            return try await next()
+        }
+    }
+    let profile = f.engine.profile
+    sync.configure(.init(general: .init(icloud_path: f.remote.path), remote: [profile]))
+    defer { sync.stopSync(profile.id) }
+    try await waitForSyncState("server timeout reported") { if case .failed = sync.phases[profile.id] { true } else { false } }
+    for _ in 0..<3 { sync.requestSync() }
+    #expect(await attempts.count == 1)
+    #expect({ if case .failed = sync.phases[profile.id] { true } else { false } }())
+    sync.syncNow(profile.id)
+    try await waitForSyncState("explicit retry succeeds") { if case .ready = sync.phases[profile.id] { true } else { false } }
+    #expect(await attempts.count == 2)
+}
+
 @Test @MainActor func foregroundDownloadBypassesBlockedBackgroundScan() async throws {
     let fixture = try Fixture()
     defer { fixture.cleanUp() }
     let filename = "Small.txt"
     let contents = Data(repeating: 0x61, count: 100)
     try contents.write(to: fixture.remote.appending(path: filename))
+    for root in [fixture.local, fixture.remote] {
+        let slow = root.appending(path: "Slow")
+        try FileManager.default.createDirectory(at: slow, withIntermediateDirectories: true)
+        try Data([1]).write(to: slow.appending(path: "cached.txt"))
+    }
     let marker = fixture.root.appending(path: "background-started")
     let hook: TestRclone.Intercept = { method, params, next in
-        if method == "operations/list", (params["opt"] as? [String: Bool])?["recurse"] == true {
+        if method == "operations/list", params["remote"] as? String == "Slow" {
             try Data().write(to: marker)
             try await Task.sleep(for: .seconds(8))
         }
@@ -1531,7 +1605,7 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
     let profile = fixture.engine.profile
     let sync = SyncCoordinator(stateDirectory: fixture.engine.stateDirectory) {
         fixtureSession { method, params, next in
-            if method == "operations/list", (params["opt"] as? [String: Bool])?["recurse"] == true {
+            if method == "operations/list", params["remote"] as? String == "" {
                 try Data().write(to: marker)
                 try await Task.sleep(for: .seconds(30))
             }
@@ -1568,7 +1642,9 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
     let id = p.identity(icloud: config.iCloud)
     let first = SyncCoordinator(stateDirectory: fixture.engine.stateDirectory)
     first.configure(config)
-    try await waitForSyncState("remote tree indexed") { first.files(for: p)[b] != nil }
+    try await waitForSyncState("root folder listed") { first.files(for: p)["dir_a"] != nil }
+    first.browse(p.root.appending(path: "dir_a"), in: p)
+    try await waitForSyncState("visited directory indexed") { first.files(for: p)[b] != nil }
     _ = try await first.materialize(p.root.appending(path: a + "/file.txt"))
     first.stopSync(p.id)
     let cached = try #require(RemoteInventory.read(index, identity: id))
@@ -1684,6 +1760,10 @@ func residentICloudFixtureHasASynchronizedFolderBadge() throws {
     defer { sync.stopSync(profile.id) }
     let config = Configuration(general: .init(rclone_path: f.engine.executable.path, icloud_path: f.remote.path), remote: [profile])
     sync.configure(config)
+    try await waitForSyncState("remote root listed") { sync.hasListing(for: profile.root, in: profile) }
+    sync.browse(profile.root.appending(path: "元"), in: profile)
+    try await waitForSyncState("remote parent listed") { sync.files(for: profile)[directory] != nil }
+    sync.browse(profile.root.appending(path: directory), in: profile)
     try await waitForSyncState("seed remote catalog") { sync.files(for: profile)[directory + "/image"] != nil }
     let item = BrowserItem(url: f.local.appending(path: "元/é #1.txt"), directory: false, remoteOnly: true)
     try await sync.holdForPaste(item, batch: UUID())
@@ -1759,7 +1839,7 @@ func residentICloudFixtureHasASynchronizedFolderBadge() throws {
     sync.configure(settings)
     defer { sync.stopSync(nas.id); sync.stopSync(ovh.id) }
     try await waitForSyncState("both inventories are visible to dimhop") {
-        sync.files(for: nas)["Photos/image.jpg"] != nil && sync.files(for: ovh)["Documents/note.txt"] != nil
+        sync.files(for: nas)["Photos"] != nil && sync.files(for: ovh)["Documents"] != nil
     }
     let working = try await sync.providerRequest(.init(.list, domain: nas.id, id: "working-set"), transaction: f.root)
     #expect(Set(working.entries.map(\.name)) == ["Photos", "Untouched"])

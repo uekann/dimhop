@@ -6,6 +6,26 @@ import ProviderBridge
 @MainActor
 final class ProviderHost {
     private let sync: SyncCoordinator
+    private let executableURL = Bundle.main.executableURL
+    private struct ExecutableIdentity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+
+        init?(_ url: URL?) {
+            var file = stat()
+            guard let url, stat(url.path, &file) == 0 else { return nil }
+            device = file.st_dev
+            inode = file.st_ino
+        }
+    }
+    private let launchFileID: ExecutableIdentity?
+    private var appWasReplaced: Bool {
+        launchFileID != nil && ExecutableIdentity(executableURL) != launchFileID
+    }
+    private var restartMessage: String {
+        tr("起動中に dimhop が更新されました。⌘Q で終了し、新しい dimhop を開いてください。",
+           "dimhop was replaced while running. Quit with ⌘Q and reopen the updated app.")
+    }
     private var connections: [String: NSXPCConnection] = [:]
     private var reconnects: [String: Task<Void, Never>] = [:]
     private var registration: Task<Void, Never>?
@@ -34,6 +54,7 @@ final class ProviderHost {
 
     init(sync: SyncCoordinator) {
         self.sync = sync
+        launchFileID = ExecutableIdentity(executableURL)
         sync.providerResidencyChanged = { [weak self] profile, path, version, downloaded in
             self?.publish(profile, files: [path: version], downloaded: downloaded)
         }
@@ -49,6 +70,12 @@ final class ProviderHost {
     }
 
     private func updateAvailability() async {
+        if appWasReplaced {
+            for id in domains.keys where sync.providerIssues[id] != restartMessage {
+                sync.providerIssues[id] = restartMessage
+            }
+            return
+        }
         guard !domains.isEmpty, let registered = try? await NSFileProviderManager.domains() else { return }
         let enableMessage = tr("Finder の「場所」から開き「有効にする」を選んでください。", "Open this location in Finder and choose Enable.")
         for domain in registered where domains[domain.identifier.rawValue] != nil {
@@ -62,6 +89,7 @@ final class ProviderHost {
                     materialized[id] = nil
                     scheduleScan(profile)
                     flush(profile)
+                    signal(domain)
                 }
             }
         }
@@ -125,8 +153,8 @@ final class ProviderHost {
             sync.providerIssues[remote.id] = nil
         } catch {
             sync.providerIssues[remote.id] = error.localizedDescription
-            sync.logProvider(remote.id, level: "ERROR", "registration · " + error.localizedDescription)
-            reconnect(remote.id)
+            sync.logProvider(remote.id, level: "ERROR", "registration · " + Self.diagnostic(error))
+            if !appWasReplaced { reconnect(remote.id) }
         }
     }
 
@@ -144,20 +172,27 @@ final class ProviderHost {
         }
     }
 
+    private static func diagnostic(_ error: Error) -> String {
+        let cause = error as NSError
+        return "\(cause.localizedDescription) [\(cause.domain) \(cause.code)]"
+    }
+
     private func signal(_ domain: NSFileProviderDomain, containers: [NSFileProviderItemIdentifier] = [.workingSet, .rootContainer]) {
         guard !containers.isEmpty, let manager = NSFileProviderManager(for: domain) else { return }
         let id = domain.identifier.rawValue
+        guard connections[id] != nil, !disabledDomains.contains(id) else { return }
         for container in containers {
             manager.signalEnumerator(for: container) { [weak self] error in
                 if let error {
                     Task { @MainActor in self?.sync.logProvider(id, level: "ERROR",
-                        "signal · \(container.rawValue) · \(error.localizedDescription)") }
+                        "signal · \(container.rawValue) · \(Self.diagnostic(error))") }
                 }
             }
         }
     }
 
     private func makeAvailable(_ domain: NSFileProviderDomain) async throws {
+        if appWasReplaced { throw DimhopError(restartMessage) }
         guard let manager = NSFileProviderManager(for: domain) else { throw ProviderBridge.Failure.unavailable }
         async let connected: Void = connect(domain)
         let url = try await manager.getUserVisibleURL(for: .rootContainer)
@@ -323,7 +358,8 @@ final class ProviderHost {
                     return
                 } catch {
                     sync.providerIssues[id] = error.localizedDescription
-                    sync.logProvider(id, level: "ERROR", "XPC reconnect · " + error.localizedDescription)
+                    sync.logProvider(id, level: "ERROR", "XPC reconnect · " + Self.diagnostic(error))
+                    if appWasReplaced { return }
                     delay = min(delay * 2, 60)
                 }
             }

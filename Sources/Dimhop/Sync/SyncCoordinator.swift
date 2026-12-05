@@ -59,6 +59,7 @@ final class SyncCoordinator: ObservableObject {
     private var ticker: Task<Void, Never>?
     private var workers: [String: Task<Void, Never>] = [:]
     private var queued: Set<String> = []
+    private var retrySchedule: [String: (delay: TimeInterval, after: Date)] = [:]
     private var requested: [String] = []
     private var paused: Set<String> = []
     private static let syncLimit = 3
@@ -172,6 +173,7 @@ final class SyncCoordinator: ObservableObject {
         self.config = config
         activeUploadSelections = [:]
         retryUploads.removeAll()
+        retrySchedule.removeAll()
         requested.removeAll()
         queued = Set(config.remotes.filter(\.active).map(\.id))
         paused.formIntersection(config.remotes.filter(\.active).map(\.id))
@@ -197,11 +199,9 @@ final class SyncCoordinator: ObservableObject {
             if let journal = try? SyncJournal.read(at: file, identity: profile.identity(icloud: config.iCloud)) {
                 inventories[profile.id] = journal.entries.compactMapValues(\.remote)
                 conflicts[profile.id] = journal.entries.values.filter(\.conflict).count
-                listedTrees[Directory(profile: profile.id, path: "")] = journal.inventoried
             }
             if let index = RemoteInventory.read(indexFile(profile.id), identity: profile.identity(icloud: config.iCloud)) {
                 inventories[profile.id] = index.files
-                listedTrees[Directory(profile: profile.id, path: "")] = nil
                 for (path, date) in index.directories { listed[Directory(profile: profile.id, path: path)] = date }
                 for (path, date) in index.trees { listedTrees[Directory(profile: profile.id, path: path)] = date }
             }
@@ -303,6 +303,7 @@ final class SyncCoordinator: ObservableObject {
         guard next != gate else { return }
         gate = next
         if gate == .open {
+            retrySchedule.removeAll()
             requestSync()
         } else {
             queued.formUnion(workers.keys)
@@ -377,7 +378,7 @@ final class SyncCoordinator: ObservableObject {
             request.progress.total = request.paths.count
             manualUploads[id] = request
             publishTransfer(request.progress, for: request.key)
-            if force { paused.remove(id) }
+            if force { paused.remove(id); retrySchedule[id] = nil }
             if manualWorkers[id] == nil && uploadPaths[id] == nil && backgroundReads[id] == nil, let worker = workers[id] {
                 queued.insert(id)
                 worker.cancel()
@@ -405,6 +406,7 @@ final class SyncCoordinator: ObservableObject {
         let ids = config.remotes.filter { $0.active && (id == nil || $0.id == id) }.map(\.id)
         for id in ids {
             paused.remove(id)
+            retrySchedule[id] = nil
             resumePendingUploads(id)
             if !requested.contains(id) { requested.append(id) }
             queued.insert(id)
@@ -431,6 +433,7 @@ final class SyncCoordinator: ObservableObject {
 
     func requestSync() {
         for profile in config.remotes where profile.active && !paused.contains(profile.id) && workers[profile.id] == nil {
+            guard (retrySchedule[profile.id]?.after ?? .distantPast) <= Date() else { continue }
             queued.insert(profile.id)
             resumePendingUploads(profile.id)
         }
@@ -441,9 +444,14 @@ final class SyncCoordinator: ObservableObject {
 
     private func startSyncWorkers() {
         guard gate == .open, !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
-        let available = config.remotes.filter {
-            $0.active && !paused.contains($0.id) && !mutatingProfiles.contains($0.id) && holdingBatches[$0.id] == nil && workers[$0.id] == nil &&
-                (queued.contains($0.id) || manualUploads[$0.id] != nil)
+        let now = Date()
+        let available = config.remotes.filter { profile in
+            let id = profile.id
+            let upload = manualUploads[id] != nil
+            let due = (retrySchedule[id]?.after ?? .distantPast) <= now
+            return profile.active && !paused.contains(id) && !mutatingProfiles.contains(id) &&
+                holdingBatches[id] == nil && workers[id] == nil &&
+                (upload || (queued.contains(id) && (due || requested.contains(id))))
         }
         let manual = available.filter { manualUploads[$0.id] != nil }.sorted {
             manualUploads[$0.id]!.progress.started < manualUploads[$1.id]!.progress.started
@@ -483,8 +491,7 @@ final class SyncCoordinator: ObservableObject {
     private func perform(_ profile: Configuration.Remote, config: Configuration,
                          manual: UploadRequest?, refresh: Bool) async {
         let id = profile.id
-        let root = Directory(profile: id, path: "")
-        let cached = manual != nil || (!refresh && fresh(listedTrees[root])) ? files(for: profile) : nil
+        let cached = manual != nil ? files(for: profile) : nil
         let progressKey = manual?.key ?? "sync/" + id
         let protected = Set(pinnedPaths.compactMap { key, time in key.profile == id && time > Date() ? key.path : nil })
             .union(openEditors.keys.filter { $0.profile == id }.map(\.path))
@@ -492,13 +499,12 @@ final class SyncCoordinator: ObservableObject {
         do {
             try Task.checkCancellation()
             let engine = try makeEngine(profile, config: config)
-            let began = Date()
-            let outcome = try await Task.detached(priority: .utility) {
+            let outcome = try await Task.detached(priority: .utility) { [weak self] in
                 try await engine.run(inventory: cached, protectedPaths: protected,
-                                     uploadSelection: manual?.paths) { [weak self] inventory in
-                    guard !Task.isCancelled else { return }
-                    await self?.publishTree(inventory, under: root, began: began, config: config)
-                } didTransfer: { [weak self] progress in
+                                     uploadSelection: manual?.paths, directoryListing: { [weak self] path in
+                    guard let self else { throw CancellationError() }
+                    return try await self.listForSync(path, using: engine, config: config, refresh: refresh)
+                }) { [weak self] progress in
                     guard !Task.isCancelled else { return }
                     var display = manual?.progress ?? progress
                     display.cancellable = true
@@ -515,6 +521,8 @@ final class SyncCoordinator: ObservableObject {
             }.valueCancellable()
             try Task.checkCancellation()
             guard self.config == config, gate == .open else { return }
+            if outcome.retryUploads.isEmpty { retrySchedule[id] = nil }
+            else if outcome.connectionInterrupted { deferNetworkRetry(id) }
             conflicts[id] = outcome.conflicts
             for (path, downloaded) in outcome.residencyChanges {
                 if let stamp = outcome.remote[path] { providerResidencyChanged?(profile, path, stamp, downloaded) }
@@ -531,12 +539,18 @@ final class SyncCoordinator: ObservableObject {
                 if self.config == config, phases[id] == .syncing { phases[id] = .idle }
             } else if self.config == config, gate == .open {
                 phases[id] = .failed(error.localizedDescription)
+                if RcloneDaemon.connectionInterrupted(error) { deferNetworkRetry(id) }
                 log(id, manual == nil ? "sync" : "upload", [error.localizedDescription])
                 // Setup or a local read can fail before the engine can identify individual items.
                 if let manual, !paused.contains(id) { retryUploads[id, default: []].formUnion(manual.paths) }
             }
             revision += 1
         }
+    }
+
+    private func deferNetworkRetry(_ id: String) {
+        let delay = min((retrySchedule[id]?.delay ?? 15) * 2, 300)
+        retrySchedule[id] = (delay, Date().addingTimeInterval(delay))
     }
 
     private func beginUpload(_ path: String, for id: String, manual: Bool) async throws {
@@ -639,8 +653,80 @@ final class SyncCoordinator: ObservableObject {
         }
         inventories[key.profile] = result
         listedTrees[key] = complete ? Date() : nil
+        if !key.path.isEmpty { promoteKnownSubtrees(from: Directory(profile: key.profile, path: RemoteInventory.parent(of: key.path))) }
         saveInventory(key.profile)
         revision += 1
+    }
+
+    private func listForSync(_ path: String, using engine: SyncEngine, config: Configuration, refresh: Bool) async throws -> [String: FileStamp] {
+        let id = engine.profile.id
+        let key = Directory(profile: id, path: path)
+        func cachedChildren() -> [String: FileStamp] {
+            files(for: engine.profile).filter { RemoteInventory.parent(of: $0.key) == path }
+        }
+        try Task.checkCancellation()
+        guard self.config == config else { throw CancellationError() }
+        if !refresh && (fresh(listed[key]) || listedTrees.contains(where: { tree, date in
+            tree.profile == id && fresh(date) && (tree.path.isEmpty || path == tree.path || path.hasPrefix(tree.path + "/"))
+        })) { return cachedChildren() }
+        let began = Date()
+        let entries = try await engine.listDirectory(path)
+        try Task.checkCancellation()
+        guard self.config == config, gate == .open else { throw CancellationError() }
+        if let newer = listed[key], newer > began { return cachedChildren() }
+        publishDirectory(entries, for: key)
+        revision += 1
+        return entries
+    }
+
+    private func publishDirectory(_ entries: [String: FileStamp], for key: Directory) {
+        let id = key.profile
+        let path = key.path
+        var inventory = inventories[id] ?? [:]
+        let prefix = path.isEmpty ? "" : path + "/"
+        let removed = Set(inventory.keys.compactMap { item -> String? in
+            guard item.hasPrefix(prefix), let child = item.dropFirst(prefix.count).split(separator: "/").first else { return nil }
+            let entry = prefix + child
+            return entries[entry] == nil || (inventory[entry]?.isDirectory == true && entries[entry]?.isDirectory != true) ? entry : nil
+        })
+        if !removed.isEmpty {
+            func retained(_ key: Directory) -> Bool {
+                key.profile != id || !removed.contains { key.path == $0 || key.path.hasPrefix($0 + "/") }
+            }
+            listed = listed.filter { retained($0.key) }
+            listedTrees = listedTrees.filter { retained($0.key) }
+            inventory = inventory.filter { item, _ in
+                guard item.hasPrefix(prefix), let child = item.dropFirst(prefix.count).split(separator: "/").first else { return true }
+                return !removed.contains(prefix + child)
+            }
+        }
+        let newFolders = entries.keys.filter { entries[$0]?.isDirectory == true && inventory[$0]?.isDirectory != true }
+        if !newFolders.isEmpty {
+            listedTrees = listedTrees.filter { tree, _ in tree.profile != id ||
+                !newFolders.contains { tree.path.isEmpty || $0 == tree.path || $0.hasPrefix(tree.path + "/") }
+            }
+        }
+        inventory.updateListedFiles(entries)
+        inventories[id] = inventory
+        listingErrors[key] = nil
+        listed[key] = Date()
+        promoteKnownSubtrees(from: key)
+    }
+
+    /// A direct listing covers its whole subtree only after every child directory is known.
+    private func promoteKnownSubtrees(from start: Directory) {
+        var key = start
+        let inventory = inventories[start.profile] ?? [:]
+        while let direct = listed[key] {
+            var oldest = direct
+            for (path, stamp) in inventory where stamp.isDirectory == true && RemoteInventory.parent(of: path) == key.path {
+                guard let child = listedTrees[Directory(profile: key.profile, path: path)] else { return }
+                oldest = min(oldest, child)
+            }
+            listedTrees[key] = oldest
+            guard !key.path.isEmpty else { return }
+            key = Directory(profile: key.profile, path: RemoteInventory.parent(of: key.path))
+        }
     }
 
     private func awaitingFolderUpload(_ path: String, in profile: Configuration.Remote) -> Bool {
@@ -672,34 +758,7 @@ final class SyncCoordinator: ObservableObject {
                 let engine = try makeEngine(profile, config: current)
                 let entries = try await engine.listDirectory(path)
                 try Task.checkCancellation()
-                var inventory = inventories[profile.id] ?? [:]
-                let prefix = path.isEmpty ? "" : path + "/"
-                let removed = Set(inventory.keys.compactMap { item -> String? in
-                    guard item.hasPrefix(prefix), let child = item.dropFirst(prefix.count).split(separator: "/").first else { return nil }
-                    let entry = prefix + child
-                    return entries[entry] == nil ? entry : nil
-                })
-                if !removed.isEmpty {
-                    func retained(_ key: Directory) -> Bool {
-                        key.profile != profile.id || !removed.contains { key.path == $0 || key.path.hasPrefix($0 + "/") }
-                    }
-                    listed = listed.filter { retained($0.key) }
-                    listedTrees = listedTrees.filter { retained($0.key) }
-                    inventory = inventory.filter { item, _ in
-                        guard item.hasPrefix(prefix), let child = item.dropFirst(prefix.count).split(separator: "/").first else { return true }
-                        return !removed.contains(prefix + child)
-                    }
-                }
-                let newFolders = entries.keys.filter { entries[$0]?.isDirectory == true && inventory[$0]?.isDirectory != true }
-                if !newFolders.isEmpty {
-                    listedTrees = listedTrees.filter { tree, _ in tree.profile != profile.id ||
-                        !newFolders.contains { tree.path.isEmpty || $0 == tree.path || $0.hasPrefix(tree.path + "/") }
-                    }
-                }
-                inventory.updateListedFiles(entries)
-                inventories[profile.id] = inventory
-                listingErrors[key] = nil
-                listed[key] = Date()
+                publishDirectory(entries, for: key)
                 saveInventory(profile.id)
                 receivedListing = true
                 if force {
@@ -810,12 +869,14 @@ final class SyncCoordinator: ObservableObject {
         try Task.checkCancellation()
         guard gate == .open else { throw DimhopError(gate.message) }
         guard let profile = profile(for: file), let relative = file.relativePath(in: profile.root),
-              let remote = inventories[profile.id]?[relative], remote.isDirectory != true else {
+              SyncEngine.validRelative(relative), !SyncEngine.ignored(relative),
+              inventories[profile.id]?[relative]?.isDirectory != true else {
             throw DimhopError(tr("同期先にファイルがありません。", "The remote file is unavailable."))
         }
         guard !mutatingProfiles.contains(profile.id) else {
             throw DimhopError(tr("リモートの項目を変更中です。", "A remote change is in progress."))
         }
+        let remote = inventories[profile.id]?[relative]
         let path = files(for: profile).remoteSpelling(of: relative)
         let key = Directory(profile: profile.id, path: path)
         if !downloads.contains(key) || fileReads[key] == nil {
@@ -835,7 +896,7 @@ final class SyncCoordinator: ObservableObject {
                 }
                 try Task.checkCancellation()
                 if let version = result.version, version != remote, inventories[profile.id]?[path] == remote {
-                    inventories[profile.id]?[path] = version
+                    inventories[profile.id, default: [:]][path] = version
                     saveInventory(profile.id)
                 }
                 pinnedPaths[key] = Date().addingTimeInterval(120)

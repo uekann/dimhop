@@ -10,7 +10,7 @@
 | 設定は有効だがサイドバーに出ない | `enabled` と `[[sidebar.place]]` の `source = "remotes"` を確認。保存先は接続 ID で自動管理 |
 | SFTP のホスト鍵エラー | `known_hosts` のホスト名とポートを確認 |
 | エージェントで失敗 | `ssh-add -l` で鍵を確認。Finder 起動時とターミナルで同じエージェントを使っているか確認 |
-| OpenSSH の別名で失敗 | ターミナルで `sftp -oBatchMode=yes office` を試す。`office` は設定の別名に置き換える |
+| OpenSSH の別名で失敗 | ターミナルで `sftp -oBatchMode=yes -oStrictHostKeyChecking=yes -oRequestTTY=no -oRemoteCommand=none office` を試す。`office` は設定の別名に置き換える |
 | パスワードを求められる | 「設定」→ 接続の「パスワード」→「キーチェーンに保存」。`auto`・`password` は初回通信で保存済みの資格情報を照会 |
 | SMB Kerberos で失敗 | `klist -c …` の期限と `kerberos_ccache` のパス、SMB サービスのホスト名を確認 |
 | SMB で `no route to host` | NAS へのネットワーク経路を確認し、対象接続の「今すぐ同期」 |
@@ -26,7 +26,7 @@
 | --- | --- |
 | 一覧にあるファイルを開けない | 同じフォルダで `⌘R`。直下の一覧と、変更された取得済みファイルを照合 |
 | サイズと更新日時が同じなのに中身が古い | 手元が未編集なら右クリック →「ローカルのコピーを削除」→ もう一度開く |
-| 接続がタイムアウト | 該当接続の「同期を停止」。経路が戻ったら「今すぐ同期」 |
+| `dial tcp … i/o timeout` | Mac からホスト・ポートに接続できなかった。ネットワークや VPN を確認し、対象接続の「今すぐ同期」で再試行 |
 | アップロードが始まらない | オフライン・低電力・一時停止の表示を確認。対象項目を右クリック →「今すぐアップロード」 |
 | 新しいフォルダをまだ送信できない | ファイルをそのままペーストできる。通信回復後、親から順に送信 |
 | Mac の空き容量を増やしたい | 「ローカルのコピーを削除」。リモートの名前と中身を保持 |
@@ -34,7 +34,9 @@
 
 | ログの表示 | 意味 |
 | --- | --- |
-| `operations/list` ／ `operations/stat` | フォルダ一覧／項目の版を照会 |
+| `operations/list · start · directory` | 指定フォルダ直下の一覧を取得。`/` は接続のルート |
+| `operations/list · start · tree` | フォルダのダウンロードなどで、対象の子孫も取得 |
+| `operations/stat` | 1項目の種類・サイズ・更新日時を照会 |
 | `operations/copyfile` | ファイル転送 |
 | `upload · skipped` | 送信を見送り。`source no longer exists` は移動・削除済み、`symbolic link` はリンク |
 | `mkdir`・`stat` → `i/o timeout` | 新規フォルダをサーバー上で確認できなかった |
@@ -52,6 +54,7 @@
 | `list · working-set` | macOS がルートと閲覧済みフォルダの一覧を確認中 |
 | `retired identifiers` | 接続先変更後に古い項目の識別子を更新 |
 | `XPC reconnect`・`registration` エラーが続く | 古いビルドを終了し、インストール先の本体を起動 |
+| 「起動中に dimhop が更新されました」 | `⌘Q` で終了し、更新先の dimhop を開く。本体と同じビルドの Finder 拡張が接続する |
 | `operations/list` が失敗 | 上の「接続・認証」を確認 |
 
 **Finder のサイドバーから外した**場合は、Finder の「設定」→「サイドバー」→「場所」で「クラウドストレージ」をオンにします。「よく使う項目」に戻すには `⇧⌘G` で `~/Library/CloudStorage` を開き、⌘ を押しながら対象フォルダをドラッグします。[Apple の Finder サイドバーガイド](https://support.apple.com/ja-jp/127254)

@@ -11,6 +11,10 @@ struct RemoteInventory: Codable, Sendable {
 
     private static let io = DispatchQueue(label: "app.dimhop.directory-index", qos: .utility)
 
+    static func parent(of path: String) -> String {
+        path.lastIndex(of: "/").map { String(path[..<$0]) } ?? ""
+    }
+
     static func finishPendingWrites() { io.sync {} }
 
     static func read(_ url: URL, identity: String) -> Self? {

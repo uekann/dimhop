@@ -99,7 +99,7 @@ gw = "~/Work"
 
 | キー | 配布時 | 選べる値 |
 | --- | --- | --- |
-| `open_in` | `"tab"` | `"tab"` は専用タブ。`"split"` は幅のある単一ペインに画像・単一 PDF を並べる |
+| `open_in` | `"tab"` | `"tab"` は専用タブ。`"split"` は幅のある単一ペインの右に画像・単一 PDF・エディタを開く |
 | `quick_mode` | `"gallery"` | `"gallery"` は選択に追従するペイン。`"panel"` は独立した Quick Look。省略時はパネル |
 | `image_layout` / `pdf_layout` | `"paged"` | `"paged"` は1枚ずつ、`"continuous"` は縦に連続 |
 

@@ -18,7 +18,7 @@ new_tab_layout = "single"      # single = 1 ペイン、right = 左右、down = 
 new_window_layout = "single"   # single / right / down
 
 [preview]
-open_in = "tab"                # 通常プレビュー: tab = 新規タブ、split = 幅に余裕があるときは右ペイン
+open_in = "tab"                # 通常プレビュー・エディタの表示先。tab = 新規タブ、split = 幅に余裕のある単一ペインの右側
 quick_mode = "gallery"         # Space: gallery = 選択に追従するペイン、panel = Quick Look の別パネル
 image_layout = "paged"         # paged = 1 枚ずつ、continuous = 縦に並べる
 pdf_layout = "paged"           # paged = 1 ページずつ、continuous = 縦に並べる
