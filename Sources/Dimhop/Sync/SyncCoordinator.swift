@@ -1355,12 +1355,21 @@ final class SyncCoordinator: ObservableObject {
         }
         let retry = entry.copiedTo != nil
         guard retry || (!fm.fileExists(atPath: target.path) && !remotePath(target)) else { throw CocoaError(.fileWriteFileExists) }
-        if entry.trashURL == nil, !retry, let destination = profile(for: target), destination.id != entry.remote {
-            guard gate == .open, !paused.contains(destination.id), let path = target.relativePath(in: destination.root) else {
-                throw ProviderBridge.Failure.unavailable
-            }
+        if !retry, let destination = profile(for: target), destination.id != entry.remote {
+            guard let path = target.relativePath(in: destination.root),
+                  SyncEngine.validRelative(path), !SyncEngine.ignored(path) else { throw ProviderBridge.Failure.unsupported }
+            let parent = RemoteInventory.parent(of: path)
             let engine = try makeEngine(destination, config: config)
-            guard try await engine.providerStamp(path) == nil else { throw CocoaError(.fileWriteFileExists) }
+            if entry.trashURL == nil {
+                guard gate == .open, !paused.contains(destination.id) else { throw ProviderBridge.Failure.unavailable }
+                guard try await engine.providerStamp(path) == nil else { throw CocoaError(.fileWriteFileExists) }
+            }
+            // Browsing a remote-only folder does not create it on disk. Restore needs its local parent.
+            if !parent.isEmpty {
+                try await Task.detached(priority: .userInitiated) { try engine.prepareFolders([parent]) }.valueCancellable()
+            }
+            guard config.remotes.contains(destination) else { throw ProviderBridge.Failure.unavailable }
+            guard !remotePath(target) else { throw CocoaError(.fileWriteFileExists) }
         }
         if let trash = entry.trashURL {
             try await Task.detached(priority: .userInitiated) { try BrowserFileOperations.restore(trash, to: target) }.value

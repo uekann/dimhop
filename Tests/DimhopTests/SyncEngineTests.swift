@@ -1744,6 +1744,114 @@ func residentICloudFixtureHasASynchronizedFolderBadge() throws {
     #expect(FileManager.default.fileExists(atPath: sync.logsDirectory.appending(path: profile.id + ".log").path))
 }
 
+@Test(arguments: [Configuration.Remote.Kind.icloud, .sftp, .smb])
+@MainActor func localDeletionRegisterPastesIntoAnUndownloadedRemoteFolder(_ kind: Configuration.Remote.Kind) async throws {
+    let networkRoot = ProcessInfo.processInfo.environment["DIMHOP_TEST_\(kind.rawValue.uppercased())_ROOT"]
+    guard kind == .icloud || networkRoot != nil else { return }
+    let f = try Fixture(network: kind == .icloud ? nil : kind)
+    defer { f.cleanUp() }
+    let fm = FileManager.default, profile = f.engine.profile
+    let server = networkRoot.map(URL.local) ?? f.remote
+    let base = "paste-" + UUID().uuidString
+    let nested = base + "/受け取り"
+    let destination = f.local.appending(path: nested)
+    let remote = server.appending(path: nested)
+    try fm.createDirectory(at: remote, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: server.appending(path: base)) }
+    let source = f.root.appending(path: "source")
+    let photo = base + " #1.jpg", album = base + "-album"
+    try fm.createDirectory(at: source.appending(path: album + "/空"), withIntermediateDirectories: true)
+    let bytes = Data("photo".utf8)
+    try bytes.write(to: source.appending(path: photo))
+    try bytes.write(to: source.appending(path: album + "/中身.txt"))
+    let config = Configuration(general: .init(zoxide_path: "/usr/bin/true", rclone_path: f.engine.executable.path, icloud_path: f.remote.path), remote: [profile])
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory)
+    sync.configure(config)
+    defer {
+        sync.stopSync(profile.id)
+        for entry in sync.deletionRegister.entries where entry.original.deletingLastPathComponent().path == source.path {
+            if let trash = entry.trashURL { try? fm.moveItem(at: trash, to: entry.original) }
+        }
+    }
+    let origin = BrowserModel(), receiver = BrowserModel()
+    origin.connect(config, sync: sync, at: source)
+    receiver.connect(config, sync: sync, at: f.local)
+    try await waitForSyncState("source and remote root listed") { origin.items.count == 2 && sync.remotePath(f.local.appending(path: base)) }
+    receiver.visit(f.local.appending(path: base))
+    try await waitForSyncState("nested folder listed") { sync.remotePath(destination) }
+    receiver.visit(destination)
+    try await waitForSyncState("empty remote folder opened") { sync.hasListing(for: destination, in: profile) }
+    #expect(!fm.fileExists(atPath: destination.path))
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    origin.deleteToRegister(origin.items, to: board)
+    receiver.paste(from: board)
+    try await waitForSyncState("remote paste finished") {
+        if receiver.error != nil || origin.error != nil { return true }
+        return sync.deletionRegister.entries.isEmpty && board.string(forType: DeletionRegister.boardType) == nil &&
+            fm.fileExists(atPath: remote.appending(path: album + "/空").path) &&
+            (try? Data(contentsOf: remote.appending(path: album + "/中身.txt"))) == bytes &&
+            (try? Data(contentsOf: remote.appending(path: photo))) == bytes
+    }
+    try #require(receiver.error == nil && origin.error == nil, "\(receiver.error ?? origin.error ?? "")")
+    #expect(!fm.fileExists(atPath: source.appending(path: photo).path))
+    #expect(!fm.fileExists(atPath: source.appending(path: album).path))
+    #expect(sync.deletionRegister.entries.isEmpty)
+}
+
+@Test @MainActor func localDeletionPastePreservesDataOnCollisionAndUploadTimeout() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let fm = FileManager.default, profile = f.engine.profile
+    let name = "paste-" + UUID().uuidString + ".txt"
+    let source = f.root.appending(path: name), contents = Data("from the Mac".utf8)
+    let blocked = f.root.appending(path: "block-upload"), attempted = f.root.appending(path: "attempted")
+    try contents.write(to: source)
+    try Data().write(to: blocked)
+    try Data("already on the server".utf8).write(to: f.remote.appending(path: name))
+    try fm.createDirectory(at: f.remote.appending(path: "inbox"), withIntermediateDirectories: true)
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory) {
+        fixtureSession { method, params, next in
+            if method == "operations/copyfile", params["dstRemote"] as? String == "inbox/" + name,
+               fm.fileExists(atPath: blocked.path) {
+                try Data().write(to: attempted)
+                throw URLError(.timedOut)
+            }
+            return try await next()
+        }
+    }
+    let config = Configuration(general: .init(zoxide_path: "/usr/bin/true", icloud_path: f.remote.path), remote: [profile])
+    sync.configure(config)
+    defer { sync.stopSync(profile.id) }
+    try await waitForSyncState("remote name listed") { sync.remotePath(f.local.appending(path: name)) }
+    try await sync.holdForPaste(.init(url: source, directory: false), batch: UUID())
+    let entry = try #require(sync.deletionRegister.entries.first)
+    let trash = try #require(entry.trashURL)
+    defer { if fm.fileExists(atPath: trash.path) { try? fm.moveItem(at: trash, to: source) } }
+    await #expect(throws: CocoaError.self) { try await sync.pasteHeld(entry, into: f.local) }
+    #expect(sync.deletionRegister.entries.contains { $0.id == entry.id })
+    #expect(try Data(contentsOf: trash) == contents)
+    #expect(try Data(contentsOf: f.remote.appending(path: name)) == Data("already on the server".utf8))
+
+    let inbox = f.local.appending(path: "inbox"), staged = inbox.appending(path: name)
+    sync.stopSync(profile.id)
+    try await sync.pasteHeld(entry, into: inbox)
+    #expect(try Data(contentsOf: staged) == contents)
+    #expect(!fm.fileExists(atPath: attempted.path))
+    sync.syncNow(profile.id)
+    try await waitForSyncState("upload timed out") {
+        if case .failed = sync.phases[profile.id] { return fm.fileExists(atPath: attempted.path) }
+        return false
+    }
+    #expect(try Data(contentsOf: staged) == contents)
+    #expect(!fm.fileExists(atPath: f.remote.appending(path: "inbox/" + name).path))
+    try fm.removeItem(at: blocked)
+    sync.syncNow(profile.id)
+    let uploaded = f.remote.appending(path: "inbox/" + name)
+    try await waitForSyncState("staged paste retried") { sync.remotePath(staged) && fm.fileExists(atPath: uploaded.path) }
+    #expect(try Data(contentsOf: uploaded) == contents)
+}
+
 @Test @MainActor func deletionRegisterMovesCloudOnlyFilesAndRestoresEntireDirectories() async throws {
     let f = try Fixture()
     defer { f.cleanUp() }
