@@ -100,6 +100,9 @@ cancel = ["Escape", "Ctrl+["]
 | `trash` | 確認後に削除。ローカルはゴミ箱、ミラー上のリモート項目は完全削除 |
 | `extract` | 選択した ZIP・tar アーカイブを現在のフォルダに展開 |
 | `download` | ダウンロード |
+| `open_trash` | ゴミ箱を開く |
+| `empty_trash` | ゴミ箱を表示中、確認後に中身を完全削除 |
+| `keep_local` | 選択したリモートファイルの「この Mac に保持」を切り替える |
 | `remove_local_copy` | ローカルのコピーを削除 |
 | `upload_now` | 今すぐアップロード |
 | `reveal_in_finder` | Finder に表示 |

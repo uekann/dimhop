@@ -2348,3 +2348,251 @@ func residentICloudFixtureHasASynchronizedFolderBadge() throws {
     try await session.value
     #expect(displayed == [0, 1, 3, 2])
 }
+
+@Test @MainActor func cacheGraceSurvivesOverlappingDownloadsAndPinningSurvivesRelaunch() throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let dir = f.engine.stateDirectory, policy = CachePolicy(directory: dir)
+    let start = Date(timeIntervalSince1970: 1_600_000_000)
+    func time(_ seconds: Double) -> Date { start.addingTimeInterval(seconds) }
+    func protected(_ key: String, _ seconds: Double) -> Bool {
+        policy.isRecent(key, identity: "server", installed: .distantPast, now: time(seconds))
+    }
+    policy.used("A.mov", identity: "server", now: start)
+    policy.beginForeground(now: time(600))
+    policy.beginForeground(now: time(1800))
+    policy.used("B.mov", identity: "server", now: time(4000))
+    policy.endForeground(now: time(5000))
+    #expect(protected("A.mov", 7700))
+    policy.endForeground(now: time(7800))
+    #expect(protected("A.mov", 10799))
+    #expect(!protected("A.mov", 10800))
+    #expect(protected("B.mov", 11399))
+    #expect(!protected("B.mov", 11400))
+    try policy.setPinned(true, paths: ["work/A.pdf"], identity: "server")
+    policy.relocate("work", to: "old", identity: "server")
+    try policy.save()
+    let reopened = CachePolicy(directory: dir)
+    #expect(reopened.isPinned("old/A.pdf", identity: "server"))
+    #expect(!reopened.isPinned("work/A.pdf", identity: "server"))
+    #expect(!reopened.isPinned("old/A.pdf", identity: "other"))
+    #expect(reopened.isRecent("A.mov", identity: "server", installed: .distantPast, now: time(10799)))
+    reopened.relocate("old", to: nil, identity: "server")
+    #expect(!reopened.isPinned("old/A.pdf", identity: "server"))
+}
+
+@Test @MainActor func cacheTargetEvictsOldestAcrossProfilesAndProtectsPinsOpenFilesAndFreshDownloads() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let fm = FileManager.default
+    let profiles = ["one", "two"].map {
+        Configuration.Remote(id: $0, type: .icloud, remote_path: $0, backingRoot: f.local.appending(path: $0))
+    }
+    // Give every file the same allocated size. The single oldest eligible file is on the second profile.
+    let contents = Data((0..<32768).map { UInt8(truncatingIfNeeded: $0 &* 113) })
+    let files = [("one", "pinned", 10), ("one", "reader", 9), ("one", "younger", 3),
+                 ("two", "oldest", 7), ("two", "recent", 0)]
+    var allocation: Int64 = 0, oldestBytes: Int64 = 0
+    for profile in profiles {
+        let dir = f.remote.appending(path: profile.id)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let engine = SyncEngine(profile: profile, iCloud: f.remote, executable: f.engine.executable, stateDirectory: f.engine.stateDirectory)
+        for (_, name, age) in files.filter({ $0.0 == profile.id }) {
+            try contents.write(to: dir.appending(path: name))
+            _ = try await engine.fetch(name, now: Date().addingTimeInterval(-3600 * Double(age)))
+        }
+        let candidates = try engine.cachedFiles()
+        allocation += candidates.reduce(0) { $0 + $1.bytes }
+        oldestBytes += candidates.first { $0.path == "oldest" }?.bytes ?? 0
+        await engine.session.shutdown()
+    }
+    try #require(oldestBytes > 0)
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory)
+    defer { for p in profiles { sync.stopSync(p.id) } }
+    let reader = Process(), input = Pipe(), ready = Pipe()
+    reader.executableURL = URL(fileURLWithPath: "/bin/sh")
+    reader.arguments = ["-c", #"exec 3<"$1" || exit 1; printf R; read -r line"#, "reader", profiles[0].root.appending(path: "reader").path]
+    reader.standardInput = input
+    reader.standardOutput = ready
+    try reader.run()
+    defer { try? input.fileHandleForWriting.close(); reader.waitUntilExit() }
+    try #require(try ready.fileHandleForReading.read(upToCount: 1) == Data([82]))
+    let config = Configuration(general: .init(icloud_path: f.remote.path),
+        sync: .init(cache_target_gb: Double(allocation - oldestBytes + 1) / 1_000_000_000), remote: profiles)
+    sync.configure(config)
+    try await waitForSyncState("both profiles finished the initial sync") {
+        profiles.allSatisfy { if case .ready = sync.phases[$0.id] { true } else { false } }
+    }
+    try sync.setPinned(true, files: [profiles[0].root.appending(path: "pinned")])
+    var evicted: [String] = []
+    sync.providerResidencyChanged = { _, path, _, downloaded in if !downloaded { evicted.append(path) } }
+    sync.requestRetention()
+    try await waitForSyncState("the colder file on the second profile was freed") { evicted.contains("oldest") }
+    #expect(evicted == ["oldest"])
+    for (profile, name, _) in files {
+        #expect(fm.fileExists(atPath: f.local.appending(path: profile + "/" + name).path) == (name != "oldest"))
+        #expect(try Data(contentsOf: f.remote.appending(path: profile + "/" + name)) == contents)
+    }
+    #expect(sync.files(for: profiles[1])["oldest"] != nil)
+}
+
+@Test @MainActor func cacheDiskShortageReleasesSyncWorkerToEvictAndResume() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let fm = FileManager.default, old = f.local.appending(path: "cold"), newer = f.local.appending(path: "working")
+    let start = Date().addingTimeInterval(-6 * 3600)
+    for name in ["cold", "working"] {
+        try Data(repeating: 97, count: 8192).write(to: f.remote.appending(path: name))
+        _ = try await f.engine.fetch(name, now: start)
+    }
+    _ = try await f.engine.run()
+    let changed = Data(repeating: 98, count: 12288)
+    try changed.write(to: f.remote.appending(path: "working"))
+    let sync = SyncCoordinator(inspectSpace: { url in
+        let device = try DownloadSpace.volume(at: url).device
+        return .init(device: device, available: FileManager.default.fileExists(atPath: old.path) ? 4096 : 12288)
+    }, stateDirectory: f.engine.stateDirectory)
+    let profile = f.engine.profile
+    defer { sync.stopSync(profile.id) }
+    var deficits: [Int64] = []
+    let obs = sync.$spaceNeeded.compactMap { $0 }.sink { deficits.append($0) }
+    defer { obs.cancel() }
+    sync.configure(.init(general: .init(icloud_path: f.remote.path), sync: .init(cache_target_gb: 20), remote: [profile]))
+    try await waitForSyncState("cold cache can be reclaimed while the same remote is waiting for space") {
+        !fm.fileExists(atPath: old.path) && (try? Data(contentsOf: newer)) == changed
+    }
+    #expect(deficits.contains(8192))
+    #expect(sync.spaceNeeded == nil)
+    #expect(fm.fileExists(atPath: f.remote.appending(path: "cold").path))
+}
+
+@Test(arguments: [Configuration.Remote.Kind.icloud, .sftp])
+@MainActor func cacheAllowsSeparateOversizedDownloadsAndProtectsBothCopies(_ kind: Configuration.Remote.Kind) async throws {
+    let server = ProcessInfo.processInfo.environment["DIMHOP_TEST_SFTP_ROOT"]
+    if kind == .sftp && server == nil { return }
+    let f = try Fixture(network: kind == .sftp ? kind : nil)
+    defer { f.cleanUp() }
+    let fm = FileManager.default, profile = f.engine.profile
+    let remote = kind == .sftp ? URL.local(try #require(server)) : f.remote
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory)
+    defer { sync.stopSync(profile.id) }
+    let size = 64 * 1024
+    let data = Data((0..<size).map { UInt8(truncatingIfNeeded: $0) })
+    let prefix = UUID().uuidString
+    let names = [prefix + "-first", prefix + "-second"], cold = prefix + "-cold"
+    defer { for name in names + [cold] { try? fm.removeItem(at: remote.appending(path: name)) } }
+    for name in names + [cold] { try data.write(to: remote.appending(path: name)) }
+    sync.configure(.init(general: .init(icloud_path: f.remote.path),
+                         sync: .init(cache_target_gb: 0.000001), remote: [profile]))
+    try await waitForSyncState("directory listed") { names.allSatisfy { sync.files(for: profile)[$0] != nil } }
+    for name in names {
+        let file = f.local.appending(path: name)
+        let ready = try await sync.withDownload(title: name, count: 1) { _ in try await sync.materialize(file) }
+        #expect(try Data(contentsOf: ready) == data)
+    }
+    _ = try await f.engine.fetch(cold, now: Date().addingTimeInterval(-4 * 3600))
+    try await waitForSyncState("foreground worker released") { if case .ready = sync.phases[profile.id] { true } else { false } }
+    sync.requestRetention()
+    try await waitForSyncState("capacity pass completed a verified eviction") { !fm.fileExists(atPath: f.local.appending(path: cold).path) }
+    #expect(try Data(contentsOf: remote.appending(path: cold)) == data)
+    for name in names { #expect(try Data(contentsOf: f.local.appending(path: name)) == data) }
+}
+
+@Test @MainActor func cacheSpaceReservationsPreventOvercommitAndWaitingCanBeCancelled() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    var observed: [UUID: DownloadSpace.Wait] = [:]
+    let space = DownloadSpace(retry: .milliseconds(10), inspect: { _ in .init(device: 1, available: 100) }) { id, wait in
+        await MainActor.run { observed[id] = wait }
+    }
+    var running = false
+    let first = Task {
+        try await space.withSpace(for: f.root.appending(path: "one"), bytes: 80) {
+            await MainActor.run { running = true }
+            try await Task.sleep(for: .seconds(5))
+        }
+    }
+    defer { first.cancel() }
+    try await waitForSyncState("first transfer reserved its space") { running }
+    let second = Task {
+        try await DownloadSpace.$transfer.withValue("second") {
+            try await space.withSpace(for: f.root.appending(path: "two"), bytes: 80) { 42 }
+        }
+    }
+    defer { second.cancel() }
+    try await waitForSyncState("only the unreserved space can be used") {
+        observed.values.contains { $0.missing == 60 && $0.transfer == "second" }
+    }
+    first.cancel()
+    #expect(try await second.value == 42)
+    #expect(observed.isEmpty)
+    let tooBig = Task { try await space.withSpace(for: f.root.appending(path: "three"), bytes: 101) { 3 } }
+    defer { tooBig.cancel() }
+    try await waitForSyncState("missing physical space is reported") { observed.values.first?.missing == 1 }
+    let id = try #require(observed.keys.first)
+    await space.cancelWait(id)
+    await #expect(throws: CancellationError.self) { try await tooBig.value }
+    #expect(observed.isEmpty)
+}
+
+@Test @MainActor func cachePinProtectsTimedExpiryAfterRelaunchAndUncheckedPinAllowsReclamation() async throws {
+    let f = try Fixture(keepMinutes: 1)
+    defer { f.cleanUp() }
+    let profile = f.engine.profile, local = f.local.appending(path: "pinned")
+    try Data([5]).write(to: f.remote.appending(path: "pinned"))
+    try Data([7]).write(to: f.remote.appending(path: "pending"))
+    _ = try await f.engine.fetch("pinned", now: Date().addingTimeInterval(-120))
+    let policy = CachePolicy(directory: f.engine.stateDirectory)
+    try policy.setPinned(true, paths: ["pinned", "pending"], identity: profile.identity(icloud: f.remote))
+    let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory)
+    defer { sync.stopSync(profile.id) }
+    sync.configure(.init(general: .init(icloud_path: f.remote.path), remote: [profile]))
+    try await waitForSyncState("timed expiry checked the saved pin") { if case .ready = sync.phases[profile.id] { true } else { false } }
+    #expect(sync.isPinned(local))
+    #expect(try Data(contentsOf: local) == Data([5]))
+    let pending = f.local.appending(path: "pending")
+    try await waitForSyncState("the pin not yet downloaded is restored") { (try? Data(contentsOf: pending)) == Data([7]) }
+    try await waitForSyncState("restoration finished") { if case .ready = sync.phases[profile.id] { true } else { false } }
+    try sync.setPinned(false, files: [local])
+    sync.requestRetention()
+    try await waitForSyncState("TTL released the unpinned copy") { !FileManager.default.fileExists(atPath: local.path) }
+    #expect(sync.remotePath(local))
+    #expect(try Data(contentsOf: pending) == Data([7]))
+}
+
+@Test @MainActor func cacheDiskFillingMidDownloadWaitsWithoutPublishingPartialData() async throws {
+    let f = try Fixture()
+    defer { f.cleanUp() }
+    let profile = f.engine.profile, name = "report.pdf", contents = Data(repeating: 1, count: 16384)
+    let failure = f.root.appending(path: "out-of-space"), freed = f.root.appending(path: "freed")
+    let fm = FileManager.default, file = f.local.appending(path: name)
+    try contents.write(to: f.remote.appending(path: name))
+    let sync = SyncCoordinator(inspectSpace: { url in
+        let blocked = FileManager.default.fileExists(atPath: failure.path) && !FileManager.default.fileExists(atPath: freed.path)
+        return .init(device: try DownloadSpace.volume(at: url).device, available: blocked ? 0 : 1_000_000)
+    }, stateDirectory: f.engine.stateDirectory, makeSession: {
+        fixtureSession { method, params, next in
+            if method == "operations/copyfile", !FileManager.default.fileExists(atPath: failure.path),
+               let dir = params["dstFs"] as? String, let output = params["dstRemote"] as? String, output.hasPrefix(".dimhop-partial-") {
+                try Data([7]).write(to: URL(fileURLWithPath: dir).appending(path: output))
+                try Data().write(to: failure)
+                throw POSIXError(.ENOSPC)
+            }
+            return try await next()
+        }
+    })
+    defer { sync.stopSync(profile.id) }
+    sync.configure(.init(general: .init(icloud_path: f.remote.path), remote: [profile]))
+    try await waitForSyncState("remote file is available") { sync.remotePath(file) }
+    let download = Task { try await sync.withDownload(title: name, count: 1) { _ in try await sync.materialize(file) } }
+    defer { download.cancel() }
+    try await waitForSyncState("the original progress bar shows its deficit") {
+        sync.displayedTransfers.contains { $0.title == name && $0.missingBytes == Int64(contents.count) }
+    }
+    #expect(sync.displayedTransfers.filter { $0.missingBytes != nil }.count == 1)
+    #expect(!fm.fileExists(atPath: file.path))
+    #expect(!(try fm.contentsOfDirectory(atPath: f.local.path)).contains { $0.hasPrefix(".dimhop-partial-") })
+    try Data().write(to: freed)
+    #expect(try Data(contentsOf: await download.value) == contents)
+    #expect(sync.spaceNeeded == nil)
+}

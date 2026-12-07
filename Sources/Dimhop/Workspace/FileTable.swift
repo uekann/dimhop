@@ -13,7 +13,13 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
         return formatter
     }()
 
-    let model = BrowserModel()
+    let model: BrowserModel
+
+    init(trashStore: SystemTrash = .system) {
+        model = BrowserModel(trashStore: trashStore)
+        super.init(nibName: nil, bundle: nil)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     let table = FileListView()
     let pathBar = FolderPathControl()
     private let pathSeparator = NSBox()

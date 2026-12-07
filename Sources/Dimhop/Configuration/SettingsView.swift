@@ -45,6 +45,12 @@ struct SettingsView: View {
 
             Section(tr("同期", "Sync")) {
                 LabeledContent(tr("状態", "Status"), value: sync.gate.message)
+                LabeledContent(tr("キャッシュの目標容量", "Cache size target"),
+                               value: config.value.sync?.cache_target_gb.map { $0.formatted() + " GB" } ?? tr("未設定", "Not set"))
+                if let missing = sync.spaceNeeded {
+                    LabeledContent(tr("ダウンロードに必要な追加の空き容量", "More space needed for downloads"),
+                                   value: ByteCountFormatter.string(fromByteCount: missing, countStyle: .file))
+                }
                 LabeledContent(tr("確認間隔", "Check interval"),
                                value: config.value.interval.map { tr("\(Int($0)) 秒", "\(Int($0)) sec") } ?? tr("定期同期なし", "Periodic sync off"))
                 if config.value.remotes.isEmpty {

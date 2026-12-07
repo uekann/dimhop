@@ -60,6 +60,7 @@ struct SyncEngine: Sendable {
     let executable: URL
     let stateDirectory: URL
     var session = RcloneSession()
+    var diskSpace: DownloadSpace?
     var lookupPassword: @Sendable (Configuration.Remote) throws -> String? = { try Credentials.password(for: $0) }
     private var fm: FileManager { .default }
     var journalFile: URL { stateDirectory.appending(path: "\(profile.id).json") }
@@ -456,7 +457,7 @@ struct SyncEngine: Sendable {
         }
     }
 
-    func videoPlayback(_ path: String, reads: DownloadReadQueue) async throws -> (source: RemoteVideoSource?, version: FileStamp?) {
+    func videoPlayback(_ path: String, reads: DownloadReadQueue, cachePolicy: CachePolicy? = nil) async throws -> (source: RemoteVideoSource?, version: FileStamp?) {
         guard Self.validRelative(path), !Self.ignored(path) else { throw changed(path) }
         let file = try safeFile(in: profile.root.canonicalDirectory, path: path)
         let before = try self.stamp(file)
@@ -468,7 +469,7 @@ struct SyncEngine: Sendable {
         let parent = file.deletingLastPathComponent()
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
         let temporary = parent.appending(path: ".dimhop-partial-\(UUID())")
-        let source = try RemoteVideoSource(length: stamp.size, temporary: temporary) { offset, count, priority in
+        let source = try RemoteVideoSource(length: stamp.size, temporary: temporary, diskSpace: diskSpace, cachePolicy: cachePolicy) { offset, count, priority in
             try await reads.run(priority) {
                 try await endpoint.client.bytes(fs: endpoint.prefix, path: name, offset: offset, count: count)
             }
@@ -493,7 +494,7 @@ struct SyncEngine: Sendable {
         _ = try await endpoint.client.job("operations/copyfile", [
             "srcFs": uploading ? local : endpoint.prefix, "srcRemote": uploading ? name : path,
             "dstFs": uploading ? endpoint.prefix : local, "dstRemote": uploading ? path : name,
-            "_config": ["IgnoreTimes": true, "NoCheckDest": true]
+            "_config": ["IgnoreTimes": true, "NoCheckDest": true, "Inplace": !uploading]
         ], timeout: size < 1_048_576 ? 35 : nil)
     }
 
@@ -503,7 +504,22 @@ struct SyncEngine: Sendable {
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let temporary = dir.appending(path: ".dimhop-partial-\(UUID())")
         defer { try? fm.removeItem(at: temporary) }
-        try await transfer(temporary, path: path, uploading: false, endpoint: endpoint, size: expectedRemote.size)
+        let receive: @Sendable () async throws -> Void = {
+            try await transfer(temporary, path: path, uploading: false, endpoint: endpoint, size: expectedRemote.size)
+        }
+        if let diskSpace {
+            while true {
+                do {
+                    try await diskSpace.withSpace(for: temporary, bytes: expectedRemote.size, perform: receive)
+                    break
+                } catch where DownloadSpace.isOutOfSpace(error) {
+                    // Another app may have filled the disk after the reservation. Only our unpublished
+                    // output is disposable. Retry once the destination can fit the complete new version.
+                    if fm.fileExists(atPath: temporary.path) { try fm.removeItem(at: temporary) }
+                    guard try await diskSpace.hasShortfall(for: temporary, bytes: expectedRemote.size) else { throw error }
+                }
+            }
+        } else { try await receive() }
         guard try await remoteStamp(path, endpoint) == expectedRemote else { throw changed(path) }
         try Task.checkCancellation()
         return try installDownloaded(temporary, at: file, expectedRemote: expectedRemote, expectedLocal: expectedLocal)
@@ -894,29 +910,78 @@ struct SyncEngine: Sendable {
         }
     }
 
-    /// A failed directory listing must not prevent expiry of a verified download in another folder.
-    private func expireDownloads(now: Date, root: URL, journal: inout SyncJournal,
-                                 inUse: @Sendable (String) async -> Bool) async throws -> SyncOutcome {
-        let receipts = try cacheRecords.readReceipts(in: receiptsDirectory)
+    struct CachedFile: Sendable {
+        let path: String
+        let bytes: Int64
+        let volume: dev_t
+        let installed: Date
+    }
+
+    private func hasOpenFileDescriptor(_ file: URL) -> Bool {
+        var pid: pid_t = 0
+        return proc_listpidspath(UInt32(PROC_ALL_PIDS), 0, file.path, UInt32(PROC_LISTPIDSPATH_EXCLUDE_EVTONLY),
+                                &pid, Int32(MemoryLayout<pid_t>.size)) != 0
+    }
+
+    private func cachedCopies(_ journal: SyncJournal, receipts: [String: DownloadReceipt], includeUploads: Bool) -> [String: DownloadReceipt] {
         var candidates = receipts
         for (path, entry) in journal.entries {
-            guard let date = entry.downloaded, let local = entry.local, let remote = entry.remote else { continue }
+            guard let local = entry.local, let remote = entry.remote, remote.isDirectory != true,
+                  includeUploads || entry.downloaded != nil else { continue }
+            let date = entry.downloaded ?? .distantPast
             if let receipt = receipts[path], receipt.identity == journal.identity, receipt.downloaded >= date { continue }
             candidates[path] = DownloadReceipt(identity: journal.identity, path: path, local: local, remote: remote, downloaded: date)
         }
+        return candidates
+    }
 
+    func cachedFiles() throws -> [CachedFile] {
+        let identity = profile.identity(icloud: iCloud)
+        let journal = try cacheRecords.read(journalFile, identity: identity)
+        let receipts = try cacheRecords.readReceipts(in: receiptsDirectory)
+        let root = profile.root.canonicalDirectory
+        return try cachedCopies(journal, receipts: receipts, includeUploads: true).compactMap { path, copy in
+            try Task.checkCancellation()
+            guard copy.identity == identity, journal.entries[path]?.conflict != true, !Self.ignored(path),
+                  let file = try? safeFile(in: root, path: path), let stat = try? localMetadata(file),
+                  stat.st_mode & S_IFMT == S_IFREG, FileStamp.regular(stat) == copy.local else { return nil }
+            return CachedFile(path: path, bytes: Int64(stat.st_blocks) * 512, volume: stat.st_dev, installed: copy.downloaded)
+        }
+    }
+
+    /// Only the owning sync worker writes the journal. A capacity pass checks one chosen file;
+    /// time-based expiry checks all download receipts, including receipts left after reconfiguration.
+    private func expireDownloads(now: Date, root: URL, journal: inout SyncJournal, capacityPath: String? = nil,
+                                 inUse: @Sendable (String) async -> Bool,
+                                 allowEviction: @Sendable (String, FileStamp) async -> Bool) async throws -> SyncOutcome {
+        let receipts: [String: DownloadReceipt]
+        let candidates: [String: DownloadReceipt]
+        if let path = capacityPath {
+            let url = downloadReceipt(path)
+            do { receipts = [path: try JSONDecoder().decode(DownloadReceipt.self, from: Data(contentsOf: url))] }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile { receipts = [:] }
+            var entry = SyncJournal(identity: journal.identity)
+            entry.entries[path] = journal.entries[path]
+            candidates = cachedCopies(entry, receipts: receipts, includeUploads: true)
+        } else {
+            receipts = try cacheRecords.readReceipts(in: receiptsDirectory)
+            candidates = cachedCopies(journal, receipts: receipts, includeUploads: false)
+        }
         var result = SyncOutcome(remote: [:])
         var backend: Endpoint?
         var changedJournal = false
         for (path, copy) in candidates {
             if Task.isCancelled { break }
             guard Self.validRelative(path), !Self.ignored(path), copy.local.isDirectory != true,
-                  journal.entries[path]?.conflict != true, let lifetime = profile.retentionInterval(for: path),
-                  now.timeIntervalSince(copy.downloaded) >= max(2, lifetime) else { continue }
+                  journal.entries[path]?.conflict != true else { continue }
+            if capacityPath == nil {
+                guard let lifetime = profile.retentionInterval(for: path),
+                      now.timeIntervalSince(copy.downloaded) >= max(2, lifetime) else { continue }
+            } else if copy.identity != journal.identity { continue }
             do {
                 let file = try safeFile(in: root, path: path)
                 guard let before = try localMetadata(file), before.st_mode & S_IFMT == S_IFREG,
-                      FileStamp.regular(before) == copy.local, !(await inUse(path)) else { continue }
+                      FileStamp.regular(before) == copy.local, !(await inUse(path)), !hasOpenFileDescriptor(file) else { continue }
                 if backend == nil { backend = try await endpoint() }
                 let name = copy.path
                 guard let backend, let remote = try await remoteStamp(name, backend),
@@ -924,7 +989,9 @@ struct SyncEngine: Sendable {
                 // An old receipt can point to a different host after reconfiguration. Only the
                 // current endpoint's actual contents can establish that this copy is expendable.
                 let identical = try await haveSameContents(file, path: name, backend)
-                guard try await remoteStamp(name, backend) == remote, !(await inUse(path)),
+                guard try await remoteStamp(name, backend) == remote, !(await inUse(path)) else { continue }
+                if identical, !(await allowEviction(path, remote)) { continue }
+                guard !(await inUse(path)),
                       let after = try localMetadata(file), before.st_dev == after.st_dev, before.st_ino == after.st_ino,
                       before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec,
                       FileStamp.regular(after) == copy.local else { continue }
@@ -935,12 +1002,14 @@ struct SyncEngine: Sendable {
                 } else if receipts[path] != nil { continue }
                 try Task.checkCancellation()
                 guard identical else {
-                    if copy.identity == journal.identity, copy.remote == remote {
+                    if capacityPath == nil, copy.identity == journal.identity, copy.remote == remote {
                         journal.entries[name] = try await saveConflict(name, local: copy.local, remote: remote, endpoint: backend)
                         changedJournal = true
                     }
                     continue
                 }
+                // External editors and players can hold the backing URL directly.
+                guard !hasOpenFileDescriptor(file) else { continue }
                 try fm.removeItem(at: file)
                 journal.entries[name] = .init(remote: remote, locallyEvicted: true)
                 if receipts[path] != nil { try? fm.removeItem(at: receiptFile) }
@@ -951,7 +1020,7 @@ struct SyncEngine: Sendable {
                 break
             } catch {
                 result.errors.append("\(path) · \(error.localizedDescription)")
-                if RcloneDaemon.connectionInterrupted(error) { break }
+                if RcloneDaemon.connectionInterrupted(error) { result.connectionInterrupted = true; break }
             }
         }
         if changedJournal { try journal.save(at: journalFile) }
@@ -959,10 +1028,11 @@ struct SyncEngine: Sendable {
         return result
     }
 
-    func run(now: Date? = nil, inventory: [String: FileStamp]? = nil, retentionOnly: Bool = false,
+    func run(now: Date? = nil, inventory: [String: FileStamp]? = nil, retentionOnly: Bool = false, capacityPath: String? = nil,
              priorityPaths: Set<String> = [], uploadSelection: Set<String>? = nil,
              directoryListing: (@Sendable (String) async throws -> [String: FileStamp])? = nil,
              inUse: @Sendable (String) async -> Bool = { _ in false },
+             allowEviction: @Sendable (String, FileStamp) async -> Bool = { _, _ in true },
              didEvict: @Sendable ([String: FileStamp]) async -> Void = { _ in },
              didTransfer: @Sendable (FileTransferProgress) async -> Void = { _ in },
              beforeUpload: @Sendable (String) async throws -> Void = { _ in },
@@ -973,8 +1043,8 @@ struct SyncEngine: Sendable {
         var journal = try cacheRecords.read(journalFile, identity: identity)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         var expiration = SyncOutcome(remote: [:])
-        if profile.expiresDownloads, uploadSelection == nil {
-            expiration = try await expireDownloads(now: now ?? Date(), root: root, journal: &journal, inUse: inUse)
+        if (profile.expiresDownloads || capacityPath != nil), uploadSelection == nil {
+            expiration = try await expireDownloads(now: now ?? Date(), root: root, journal: &journal, capacityPath: capacityPath, inUse: inUse, allowEviction: allowEviction)
             if !expiration.remote.isEmpty { await didEvict(expiration.remote) }
             try Task.checkCancellation()
         }
@@ -1138,6 +1208,9 @@ struct SyncEngine: Sendable {
                 }
             } catch is CancellationError {
                 throw CancellationError()
+            } catch where error is DownloadSpace.Deferred || error is DownloadSpace.YieldToDownload {
+                if inventoryChanged { try journal.save(at: journalFile) }
+                throw error
             } catch {
                 outcome.errors.append("\(path) · \(error.localizedDescription)")
                 if RcloneDaemon.connectionInterrupted(error) {

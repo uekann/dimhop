@@ -15,12 +15,16 @@ actor RemoteVideoSource {
     private let handle: FileHandle
     private let fetch: @Sendable (Int64, Int, DownloadPriority) async throws -> Data
     private let install: @Sendable (URL) async throws -> URL
+    private let diskSpace: DownloadSpace?
+    private let cachePolicy: CachePolicy?
     private let chunkSize: Int64
     private var chunks: Set<Int64> = []
 
-    init(length: Int64, temporary: URL, chunkSize: Int64 = 2 * 1024 * 1024,
+    init(length: Int64, temporary: URL, chunkSize: Int64 = 2 * 1024 * 1024, diskSpace: DownloadSpace? = nil, cachePolicy: CachePolicy? = nil,
          fetch: @escaping @Sendable (Int64, Int, DownloadPriority) async throws -> Data,
          install: @escaping @Sendable (URL) async throws -> URL) throws {
+        self.diskSpace = diskSpace
+        self.cachePolicy = cachePolicy
         self.chunkSize = chunkSize
         self.length = length
         self.temporary = temporary
@@ -69,6 +73,17 @@ actor RemoteVideoSource {
     }
 
     private func fill(from offset: Int64, count: Int64, priority: DownloadPriority) async throws {
+        let receive: @Sendable () async throws -> Void = { [self] in
+            if let diskSpace {
+                // Other range requests may be writing this same file.
+                try await diskSpace.withSpace(for: temporary, bytes: count, creditGrowth: false) { try await self.writeChunk(offset, count, priority) }
+            } else { try await writeChunk(offset, count, priority) }
+        }
+        if priority == .preview, let cachePolicy { try await cachePolicy.duringForegroundRead(receive) }
+        else { try await receive() }
+    }
+
+    private func writeChunk(_ offset: Int64, _ count: Int64, _ priority: DownloadPriority) async throws {
         let data = try await fetch(offset, Int(count), priority)
         try Task.checkCancellation()
         guard data.count == count else { throw CocoaError(.fileReadCorruptFile) }

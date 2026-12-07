@@ -429,6 +429,11 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         if !tabs.isEmpty && !sidebar.hasFocus { sidebar.select(model.directory) }
     }
 
+    func volumesChanged(_ config: Configuration) {
+        updateSidebar(config)
+        for tab in tabs { for pane in tab.panes { pane.model.trashVolumesChanged() } }
+    }
+
     func uploadActivityChanged() {
         guard tabs.indices.contains(tabIndex) else { return }
         for pane in currentTab.panes { pane.model.uploadActivityChanged() }
@@ -508,6 +513,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     }
 
     private func tabTitle(for url: URL) -> String {
+        if url.path == SystemTrash.home.path { return tr("ゴミ箱", "Trash") }
         if url.path == URL.dimhopHome.path { return tr("ホーム", "Home") }
         if url.path == application.configuration.value.iCloud.path { return "iCloud Drive" }
         if url.path == "/" { return tr("この Mac", "This Mac") }
@@ -548,7 +554,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     func updateTransfers() {
         guard fullScreenChrome == nil else { return }
         let local = tabs.flatMap(\.panes).compactMap { $0.model.transferProgress }
-        workspace.updateTransfers(local + application.sync.transfers.values + application.sync.iCloud.windowProgress)
+        workspace.updateTransfers(local + application.sync.displayedTransfers + application.sync.iCloud.windowProgress)
     }
 
     func controlTextDidChange(_ notification: Notification) {
@@ -679,6 +685,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     func state(for action: Action) -> NSControl.StateValue {
         let isOn: Bool
         switch action {
+        case .keepLocal: isOn = !model.selected.isEmpty && model.selected.allSatisfy(model.isPinned)
         case .toggleHidden: isOn = model.showHidden
         case .toggleSidebar: isOn = sidebarVisible
         case .togglePathBar: isOn = pathBarVisible
@@ -708,23 +715,26 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         if let direction = direction(action) { return currentTab.adjacent(in: direction) != nil }
         if currentTab.displaysOnlyMedia {
             switch action {
-            case .newTab, .newWindow, .newTabSplitRight, .newTabSplitDown, .closeTab, .closePane, .toggleSidebar, .help: return true
+            case .openTrash, .newTab, .newWindow, .newTabSplitRight, .newTabSplitDown, .closeTab, .closePane, .toggleSidebar, .help: return true
             case .nextTab, .previousTab, .firstTab, .lastTab: return tabs.count > 1
             default: return false
             }
         }
+        if model.isTrash, [.newFolder, .newFile, .paste, .moveHere, .duplicate, .extract, .rename, .deleteToRegister].contains(action) { return false }
         let selected = model.selected
         switch action {
         case .clearSearch: return !model.query.isEmpty || searchItem.searchField.currentEditor() != nil
         case .open: return !selected.isEmpty
         case .rename: return selected.count == 1
-        case .trash: return !selected.isEmpty
+        case .trash: return !model.isTrash && !selected.isEmpty
+        case .emptyTrash: return model.isTrash
+        case .keepLocal: return !selected.isEmpty && selected.allSatisfy(model.canPin)
         case .eject: return volumeToEject != nil
         case .cut, .copy, .deleteToRegister: return !selected.isEmpty
         case .extract: return !selected.isEmpty && selected.allSatisfy { !$0.directory && Archive.supports($0.url) }
         case .download: return selected.contains(where: \.needsDownload)
         case .uploadNow: return selected.contains(where: model.canUpload)
-        case .removeLocalCopy: return !selected.isEmpty && selected.allSatisfy(\.canRemoveLocalCopy)
+        case .removeLocalCopy: return !selected.isEmpty && selected.allSatisfy { $0.canRemoveLocalCopy && !model.isPinned($0) }
         case .revealInFinder: return selected.contains { !$0.remoteOnly || application.sync.visibleURL($0.url) != nil }
         case .duplicate:
             return selected.contains { !$0.remoteOnly }
@@ -797,6 +807,9 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         case .copy: model.copy(files)
         case .paste: model.paste()
         case .moveHere: model.paste(move: true)
+        case .openTrash: visit(model.trashStore.primary)
+        case .emptyTrash: if model.isTrash { confirmEmptyTrash() }
+        case .keepLocal: model.togglePin(files)
         case .trash: confirmTrash(files)
         case .duplicate: model.duplicate(files)
         case .copyPath: model.copyPaths(files)
@@ -1002,6 +1015,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             if item.needsDownload {
                 add([.download])
             }
+            if model.canPin(item) { add([.keepLocal]) }
             if item.canRemoveLocalCopy {
                 add([.removeLocalCopy])
             } else if !item.needsDownload, item.url.relativePath(in: application.configuration.value.iCloud) != nil && !item.directory {
@@ -1017,6 +1031,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         } else {
             add([.newFolder, .newFile, .paste, .moveHere, .copyPath, .refresh])
         }
+        if model.isTrash { menu.addItem(.separator()); add([.emptyTrash]) }
         return menu
     }
 
@@ -1262,14 +1277,37 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         } else {
             alert.messageText = tr("\(items.count) 項目をゴミ箱に入れますか？", "Move \(items.count) items to the Trash?")
         }
-        let trash = alert.addButton(withTitle: hasRemote ? tr("削除", "Delete") : tr("ゴミ箱に入れる", "Move to Trash"))
+        let title = hasRemote ? tr("削除", "Delete") : tr("ゴミ箱に入れる", "Move to Trash")
+        showDeletionSheet(alert, window: window, primary: title) { [weak source] in source?.trash(items) }
+    }
+
+    private func confirmEmptyTrash() {
+        guard let window, window.attachedSheet == nil else { return }
+        let source = model, trash = source.trashStore
+        Task {
+            let snapshot = await Task.detached(priority: .userInitiated) { trash.snapshot() }.value
+            guard model === source, source.isTrash, window.attachedSheet == nil else { return }
+            guard snapshot.errors.isEmpty else { source.error = snapshot.errors.joined(separator: "\n"); return }
+            guard !snapshot.entries.isEmpty else { source.reload(); return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = tr("ゴミ箱の \(snapshot.entries.count) 項目を完全に削除しますか？",
+                                   "Permanently delete \(snapshot.entries.count) items in the Trash?")
+            alert.informativeText = tr("ローカルで d した項目も含まれます。この操作は取り消せません。",
+                                       "This includes local items held for paste with d. This action cannot be undone.")
+            showDeletionSheet(alert, window: window, primary: tr("ゴミ箱を空にする", "Empty Trash")) { source.emptyTrash(snapshot) }
+        }
+    }
+
+    private func showDeletionSheet(_ alert: NSAlert, window: NSWindow, primary title: String, confirmed: @escaping () -> Void) {
+        let trash = alert.addButton(withTitle: title)
         trash.hasDestructiveAction = true
         alert.addButton(withTitle: tr("キャンセル", "Cancel"))
         deleteAlert = alert
         selectDeleteButton(false)
-        alert.beginSheetModal(for: window) { [weak self, weak source] result in
+        alert.beginSheetModal(for: window) { [weak self] result in
             self?.deleteAlert = nil
-            if result == .alertFirstButtonReturn { source?.trash(items) }
+            if result == .alertFirstButtonReturn { confirmed() }
         }
         selectDeleteButton(false)
     }

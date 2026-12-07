@@ -40,6 +40,7 @@ final class SyncCoordinator: ObservableObject {
     @Published private(set) var transfers: [String: FileTransferProgress] = [:]
     @Published var providerRoots: [String: URL] = [:]
     @Published var providerIssues: [String: String] = [:]
+    var providerAllowsEviction: ((Configuration.Remote, String, FileStamp) async -> Bool)?
     var providerResidencyChanged: ((Configuration.Remote, String, FileStamp, Bool) -> Void)?
     let iCloud = ICloudTransfers()
     let directoryCache = DirectoryListingCache()
@@ -59,6 +60,19 @@ final class SyncCoordinator: ObservableObject {
     private var ticker: Task<Void, Never>?
     private var retentionTicker: Task<Void, Never>?
     private var pendingRetention: Set<String> = []
+    let cachePolicy: CachePolicy
+    private var cacheSweep: Task<Void, Never>?
+    private var lastCacheSweep = Date.distantPast
+    private var cacheWaits: [UUID: DownloadSpace.Wait] = [:]
+    @Published private(set) var spaceNeeded: Int64?
+    private let inspectSpace: @Sendable (URL) throws -> DownloadSpace.Volume
+    private lazy var diskSpace = DownloadSpace(inspect: inspectSpace) { [weak self] id, wait in
+        await self?.spaceChanged(id, wait)
+    }
+    private var parkedSync: [String: Task<Void, Never>] = [:]
+    private var uploadsWaitingForSpace: Set<String> = []
+    private var restorePins: Set<String> = []
+    private var pinJobs: [String: Task<Void, Never>] = [:]
     private var workers: [String: Task<Void, Never>] = [:]
     private var queued: Set<String> = []
     private var retrySchedule: [String: (delay: TimeInterval, after: Date)] = [:]
@@ -109,6 +123,7 @@ final class SyncCoordinator: ObservableObject {
     private var providerUploads: [String: UUID] = [:]
     private var uploadPaths: [String: String] = [:]
     private var backgroundReads: [String: String] = [:]
+    private var automaticProviderEvictions: Set<Directory> = []
     private var retainedCopies: [Directory: Int] = [:]
     private var mutatingProfiles: Set<String> = []
     private var localWatcher: FSEventStreamRef?
@@ -118,10 +133,14 @@ final class SyncCoordinator: ObservableObject {
     private let stateDirectory: URL
     private var mountCleanup: Task<Void, Never>?
 
-    init(stateDirectory: URL = URL.dimhopSupport.appending(path: "Sync"), makeSession: @escaping () -> RcloneSession = { RcloneSession() }) {
+    init(inspectSpace: @escaping @Sendable (URL) throws -> DownloadSpace.Volume = { try DownloadSpace.volume(at: $0) },
+         stateDirectory: URL = URL.dimhopSupport.appending(path: "Sync"),
+         makeSession: @escaping () -> RcloneSession = { RcloneSession() }) {
         thumbnails.countLimit = 1024
         self.makeSession = makeSession
+        self.inspectSpace = inspectSpace
         self.stateDirectory = stateDirectory
+        cachePolicy = CachePolicy(directory: stateDirectory)
         deletionRegister = DeletionRegister(directory: stateDirectory.appending(path: "DeletedItems"))
         monitor.pathUpdateHandler = { [weak self] path in
             let available = path.status == .satisfied
@@ -141,7 +160,10 @@ final class SyncCoordinator: ObservableObject {
         monitor.cancel()
         if let power { NotificationCenter.default.removeObserver(power) }
         ticker?.cancel()
+        cacheSweep?.cancel()
         retentionTicker?.cancel()
+        for task in parkedSync.values { task.cancel() }
+        for task in pinJobs.values { task.cancel() }
         for worker in workers.values { worker.cancel() }
         for job in listings.values { job.cancel() }
         for job in activeDownloads.values { job.cancel() }
@@ -155,6 +177,15 @@ final class SyncCoordinator: ObservableObject {
                                    sync: settings.sync, remote: settings.remote)
         guard !configured || config != self.config else { return }
         configured = true
+        cacheSweep?.cancel()
+        lastCacheSweep = .distantPast
+        uploadsWaitingForSpace.removeAll()
+        for task in pinJobs.values { task.cancel() }
+        pinJobs.removeAll()
+        restorePins = Set(config.remotes.filter(\.active).map(\.id))
+        for task in parkedSync.values { task.cancel() }
+        parkedSync.removeAll()
+        cachePolicy.keepIdentities(Set(config.remotes.map { $0.identity(icloud: config.iCloud) }))
         let old = self.config
         if old.remotes != config.remotes || old.iCloud != config.iCloud { directoryCache.clear() }
         for task in thumbnailTasks.values { task.cancel() }
@@ -223,11 +254,11 @@ final class SyncCoordinator: ObservableObject {
             }
         }
         retentionTicker?.cancel()
-        if config.remotes.contains(where: { $0.active && $0.expiresDownloads }) {
+        if config.sync?.cacheTargetBytes != nil || config.remotes.contains(where: { $0.active && $0.expiresDownloads }) {
             retentionTicker = Task { [weak self] in
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(15)) } catch { return }
-                    self?.requestRetention()
+                    self?.requestRetention(periodic: true)
                 }
             }
         }
@@ -316,9 +347,15 @@ final class SyncCoordinator: ObservableObject {
         gate = next
         if gate == .open {
             retrySchedule.removeAll()
+            restorePins = Set(config.remotes.filter(\.active).map(\.id))
             requestSync()
         } else {
             queued.formUnion(workers.keys)
+            for task in parkedSync.values { task.cancel() }
+            parkedSync.removeAll()
+            uploadsWaitingForSpace.removeAll()
+            for task in pinJobs.values { task.cancel() }
+            pinJobs.removeAll()
             for (id, paths) in activeUploadSelections { retryUploads[id, default: []].formUnion(paths) }
             for worker in workers.values { worker.cancel() }
             cancelListings(clearCache: false)
@@ -428,6 +465,9 @@ final class SyncCoordinator: ObservableObject {
 
     func stopSync(_ id: String) {
         paused.insert(id)
+        uploadsWaitingForSpace.remove(id)
+        pinJobs.removeValue(forKey: id)?.cancel()
+        parkedSync.removeValue(forKey: id)?.cancel()
         if let token = providerUploads[id] { activeDownloads[token]?.cancel() }
         requested.removeAll { $0 == id }
         queued.remove(id)
@@ -455,7 +495,145 @@ final class SyncCoordinator: ObservableObject {
         expireDeletions()
     }
 
-    func requestRetention() {
+    func isPinned(_ file: URL) -> Bool {
+        guard let profile = profile(for: file), let identity = thumbnailIdentities[profile.id],
+              let path = file.relativePath(in: profile.root) else { return false }
+        return cachePolicy.isPinned(path, identity: identity)
+    }
+
+    func setPinned(_ pinned: Bool, files: [URL]) throws {
+        guard let first = files.first, let profile = profile(for: first), let identity = thumbnailIdentities[profile.id] else {
+            throw ProviderBridge.Failure.unsupported
+        }
+        let paths = try files.map { file -> String in
+            guard let path = file.relativePath(in: profile.root), SyncEngine.validRelative(path), !SyncEngine.ignored(path),
+                  let version = inventories[profile.id]?[path], version.isDirectory != true
+            else { throw ProviderBridge.Failure.unsupported }
+            return path
+        }
+        try cachePolicy.setPinned(pinned, paths: paths, identity: identity)
+        revision += 1
+        if !pinned { requestCacheSweep() }
+    }
+
+    private func restorePinnedCopies(in profile: Configuration.Remote) {
+        let id = profile.id, settings = config
+        guard restorePins.remove(id) != nil, pinJobs[id] == nil, let identity = thumbnailIdentities[id] else { return }
+        let paths = cachePolicy.pinnedPaths(identity: identity).sorted().filter {
+            SyncEngine.validRelative($0) && !SyncEngine.ignored($0) && !FileManager.default.fileExists(atPath: profile.root.appending(path: $0).path)
+        }
+        guard !paths.isEmpty else { return }
+        pinJobs[id] = Task { [weak self] in
+            guard let self else { return }
+            defer { if !Task.isCancelled { pinJobs[id] = nil } }
+            do {
+                try await withDownload(title: tr("固定したファイルを取得", "Downloading Kept Files"), count: paths.count, priority: .background) { operation in
+                    for path in paths {
+                        try Task.checkCancellation()
+                        guard self.config == settings, !self.paused.contains(id) else { throw CancellationError() }
+                        if self.cachePolicy.isPinned(path, identity: identity) {
+                            do { _ = try await self.materialize(profile.root.appending(path: path), priority: .background) }
+                            catch is CancellationError { throw CancellationError() }
+                            catch { self.log(id, "keep-local", [path + " · " + error.localizedDescription]) }
+                        }
+                        operation.finishFile()
+                    }
+                }
+            } catch { /* Cancellation leaves the pin available for the next connection. */ }
+        }
+    }
+
+    private func spaceChanged(_ id: UUID, _ wait: DownloadSpace.Wait?) {
+        cacheWaits[id] = wait
+        spaceNeeded = cacheWaits.values.map(\.missing).max()
+        if wait != nil { requestCacheSweep() }
+        if cacheWaits.isEmpty, !uploadsWaitingForSpace.isEmpty {
+            uploadsWaitingForSpace.removeAll()
+            startSyncWorkers()
+        }
+    }
+
+    var displayedTransfers: [FileTransferProgress] {
+        var result = transfers
+        for (id, wait) in cacheWaits {
+            let key = wait.transfer ?? "space/" + id.uuidString
+            if result[key] == nil {
+                result[key] = FileTransferProgress(id: id, title: tr("ダウンロード", "Download"), total: 1, cancellable: true)
+            }
+            let shortfall = max(result[key]?.missingBytes ?? 0, wait.missing)
+            result[key]?.missingBytes = shortfall
+        }
+        return Array(result.values)
+    }
+
+    private func requestCacheSweep() {
+        guard let target = config.sync?.cacheTargetBytes, gate == .open, cacheSweep == nil else { return }
+        let settings = config
+        lastCacheSweep = .now
+        cacheSweep = Task { [weak self] in
+            guard let self else { return }
+            defer { cacheSweep = nil }
+            await trimCache(to: target, settings: settings)
+        }
+    }
+
+    /// Sort once across all remotes. Run each verified eviction in its profile's journal-writing slot.
+    private func trimCache(to target: Int64, settings: Configuration) async {
+        var files: [(Configuration.Remote, SyncEngine.CachedFile)] = []
+        for profile in settings.remotes where profile.active {
+            guard !Task.isCancelled, config == settings else { return }
+            do {
+                let engine = try makeEngine(profile, config: settings)
+                let cached = try await Task.detached(priority: .utility) { try engine.cachedFiles() }.valueCancellable()
+                files += cached.map { (profile, $0) }
+            } catch { if !Task.isCancelled { log(profile.id, "cache", [error.localizedDescription]) } }
+        }
+        var total = files.reduce(Int64(0)) { $0 + $1.1.bytes }
+        guard total > target || !cacheWaits.isEmpty else { return }
+        let ranked = files.map { profile, file in
+            (profile, file, cachePolicy.lastUse(file.path, identity: thumbnailIdentities[profile.id] ?? "", installed: file.installed))
+        }.sorted { ($0.2, $0.0.id, $0.1.path) < ($1.2, $1.0.id, $1.1.path) }
+        var freed: [dev_t: Int64] = [:]
+        var unavailable: Set<String> = []
+        let needed = Dictionary(grouping: cacheWaits.values, by: \.volume).mapValues { $0.map(\.missing).max() ?? 0 }
+        for (profile, file, _) in ranked {
+            guard !Task.isCancelled, config == settings, gate == .open else { return }
+            let overTarget = total > target
+            let waiting = Set(cacheWaits.filter { $0.value.volume == file.volume }.keys)
+            if !overTarget && (waiting.isEmpty || (needed[file.volume] ?? 0) <= freed[file.volume, default: 0]) { continue }
+            let id = profile.id
+            guard file.bytes > 0, !unavailable.contains(id), let identity = thumbnailIdentities[id], workers[id] == nil, workers.count < Self.syncLimit,
+                  !copyInUse(file.path, in: profile), !cachePolicy.isRecent(file.path, identity: identity, installed: file.installed, now: .now),
+                  let engine = try? makeEngine(profile, config: settings) else { continue }
+            var removed = false
+            let job = Task {
+                do {
+                    let outcome = try await engine.run(retentionOnly: true, capacityPath: file.path, inUse: { @MainActor [weak self] path in
+                        guard let self, self.config == settings, self.gate == .open else { return true }
+                        if !overTarget && waiting.isDisjoint(with: self.cacheWaits.keys) { return true }
+                        return self.copyInUse(path, in: profile) || self.cachePolicy.isRecent(path, identity: identity, installed: file.installed, now: .now)
+                    }, allowEviction: { [weak self] path, stamp in
+                        await self?.allowEviction(of: path, stamp: stamp, in: profile) ?? false
+                    })
+                    if !outcome.remote.isEmpty {
+                        removed = true
+                        didExpire(outcome.remote, in: profile)
+                    }
+                    if !outcome.errors.isEmpty { log(id, "cache", outcome.errors) }
+                    if outcome.connectionInterrupted { unavailable.insert(id) }
+                } catch { if !Task.isCancelled { log(id, "cache", [error.localizedDescription]) } }
+                automaticProviderEvictions = automaticProviderEvictions.filter { $0.profile != id }
+                workers[id] = nil
+                startSyncWorkers()
+            }
+            workers[id] = job
+            await job.value
+            if removed { total -= file.bytes; freed[file.volume, default: 0] += file.bytes }
+        }
+    }
+
+    func requestRetention(periodic: Bool = false) {
+        if !periodic || !cacheWaits.isEmpty || Date().timeIntervalSince(lastCacheSweep) >= 60 { requestCacheSweep() }
         for profile in config.remotes where profile.active && profile.expiresDownloads && !paused.contains(profile.id) && workers[profile.id] == nil {
             pendingRetention.insert(profile.id)
         }
@@ -470,15 +648,15 @@ final class SyncCoordinator: ObservableObject {
             let upload = manualUploads[id] != nil
             let due = (retrySchedule[id]?.after ?? .distantPast) <= now
             return profile.active && !paused.contains(id) && !mutatingProfiles.contains(id) &&
-                holdingBatches[id] == nil && workers[id] == nil &&
-                (upload || pendingRetention.contains(id) || (queued.contains(id) && (due || requested.contains(id))))
+                holdingBatches[id] == nil && workers[id] == nil && !uploadsWaitingForSpace.contains(id) &&
+                (upload || pendingRetention.contains(id) || (parkedSync[id] == nil && queued.contains(id) && (due || requested.contains(id))))
         }
         let manual = available.filter { manualUploads[$0.id] != nil }.sorted {
             manualUploads[$0.id]!.progress.started < manualUploads[$1.id]!.progress.started
         }
-        let explicit = requested.compactMap { id in available.first { $0.id == id && manualUploads[id] == nil } }
+        let explicit = requested.compactMap { id in available.first { $0.id == id && manualUploads[id] == nil && parkedSync[id] == nil } }
         let other = available.filter { manualUploads[$0.id] == nil && !requested.contains($0.id) }
-        let automatic = other.filter { queued.contains($0.id) && (retrySchedule[$0.id]?.after ?? .distantPast) <= now }
+        let automatic = other.filter { parkedSync[$0.id] == nil && queued.contains($0.id) && (retrySchedule[$0.id]?.after ?? .distantPast) <= now }
         let full = Set((automatic + explicit).map(\.id))
         let ordered = manual + explicit + automatic + other.filter { !full.contains($0.id) }
         for profile in ordered {
@@ -503,10 +681,12 @@ final class SyncCoordinator: ObservableObject {
             workers[id] = Task { [weak self] in
                 guard let self else { return }
                 await perform(profile, config: current, manual: upload, refresh: refresh, retentionOnly: retentionOnly)
+                automaticProviderEvictions = automaticProviderEvictions.filter { $0.profile != id }
                 workers[id] = nil
                 activeUploadSelections[id] = nil
                 manualWorkers[id] = nil
                 if upload != nil { uploadActivity.send() }
+                if uploadsWaitingForSpace.contains(id) { requestCacheSweep() }
                 startSyncWorkers()
             }
         }
@@ -517,32 +697,41 @@ final class SyncCoordinator: ObservableObject {
         let id = profile.id
         let cached = manual != nil ? files(for: profile) : nil
         let progressKey = manual?.key ?? "sync/" + id
-        defer { if !retentionOnly { retireTransfer(progressKey); saveInventory(id) } }
+        defer {
+            if !retentionOnly {
+                if manualUploads[id]?.key != progressKey { retireTransfer(progressKey) }
+                saveInventory(id)
+            }
+        }
         do {
             try Task.checkCancellation()
             let engine = try makeEngine(profile, config: config)
             let outcome = try await Task.detached(priority: .utility) { [weak self] in
-                try await engine.run(inventory: cached, retentionOnly: retentionOnly,
-                                     uploadSelection: manual?.paths, directoryListing: { [weak self] path in
-                    guard let self else { throw CancellationError() }
-                    return try await self.listForSync(path, using: engine, config: config, refresh: refresh)
-                }, inUse: { [weak self] path in
-                    await self?.copyInUse(path, in: profile) ?? true
-                }, didEvict: { [weak self] files in
-                    await self?.didExpire(files, in: profile)
-                }) { [weak self] progress in
-                    guard !Task.isCancelled else { return }
-                    var display = manual?.progress ?? progress
-                    display.cancellable = true
-                    display.total = progress.total
-                    display.completed = progress.completed
-                    await self?.publishTransfer(display, for: progressKey)
-                } beforeUpload: { [weak self] path in
-                    try await self?.beginUpload(path, for: id, manual: manual != nil)
-                } didUpload: { [weak self] path, stamp in
-                    await self?.endUpload(path, stamp: stamp, for: id)
-                } didRead: { [weak self] path, started in
-                    await self?.backgroundDownload(path, for: id, started: started)
+                try await DownloadSpace.$holdsSyncWorker.withValue(true) {
+                    try await engine.run(inventory: cached, retentionOnly: retentionOnly,
+                                         uploadSelection: manual?.paths, directoryListing: { [weak self] path in
+                        guard let self else { throw CancellationError() }
+                        return try await self.listForSync(path, using: engine, config: config, refresh: refresh)
+                    }, inUse: { [weak self] path in
+                        await self?.copyInUse(path, in: profile) ?? true
+                    }, allowEviction: { [weak self] path, stamp in
+                        await self?.allowEviction(of: path, stamp: stamp, in: profile) ?? false
+                    }, didEvict: { [weak self] files in
+                        await self?.didExpire(files, in: profile)
+                    }) { [weak self] progress in
+                        guard !Task.isCancelled else { return }
+                        var display = manual?.progress ?? progress
+                        display.cancellable = true
+                        display.total = progress.total
+                        display.completed = progress.completed
+                        await self?.publishTransfer(display, for: progressKey)
+                    } beforeUpload: { [weak self] path in
+                        try await self?.beginUpload(path, for: id, manual: manual != nil)
+                    } didUpload: { [weak self] path, stamp in
+                        await self?.endUpload(path, stamp: stamp, for: id)
+                    } didRead: { [weak self] path, started in
+                        await self?.backgroundDownload(path, for: id, started: started)
+                    }
                 }
             }.valueCancellable()
             try Task.checkCancellation()
@@ -563,7 +752,35 @@ final class SyncCoordinator: ObservableObject {
             }
             phases[id] = outcome.errors.first.map(Phase.failed) ?? (retryUploads[id]?.isEmpty == false ? .queued : .ready(Date()))
             log(id, manual == nil ? "sync" : "upload", outcome.errors)
+            if manual == nil, outcome.errors.isEmpty { restorePinnedCopies(in: profile) }
             revision += 1
+        } catch is DownloadSpace.YieldToDownload {
+            guard !Task.isCancelled, self.config == config, !paused.contains(id) else { return }
+            if let manual {
+                if manualUploads[id] == nil { manualUploads[id] = manual }
+                else { manualUploads[id]?.paths.formUnion(manual.paths) }
+            } else { queued.insert(id) }
+            phases[id] = .queued
+        } catch let wait as DownloadSpace.Deferred {
+            guard !Task.isCancelled, self.config == config, parkedSync[id] == nil else { return }
+            if let manual { retryUploads[id, default: []].formUnion(manual.paths) }
+            phases[id] = .queued
+            let space = diskSpace
+            parkedSync[id] = Task { [weak self] in
+                do {
+                    try await DownloadSpace.$transfer.withValue("sync/" + id) {
+                        try await space.withSpace(for: wait.output, bytes: wait.bytes) {}
+                    }
+                    try Task.checkCancellation()
+                    guard let self else { return }
+                    parkedSync[id] = nil
+                    syncNow(id)
+                } catch {
+                    guard !Task.isCancelled, let self else { return }
+                    parkedSync[id] = nil
+                    phases[id] = .failed(error.localizedDescription)
+                }
+            }
         } catch {
             if retentionOnly {
                 if !Task.isCancelled { log(id, "retention", [error.localizedDescription]) }
@@ -590,6 +807,11 @@ final class SyncCoordinator: ObservableObject {
 
     private func beginUpload(_ path: String, for id: String, manual: Bool) async throws {
         while reads.hasForeground || !downloads.isEmpty || !folderDownloads.isEmpty {
+            if !cacheWaits.isEmpty, config.sync?.cacheTargetBytes != nil {
+                // Yield the journal to cache eviction while a higher-priority download waits for disk space.
+                uploadsWaitingForSpace.insert(id)
+                throw DownloadSpace.YieldToDownload()
+            }
             try await Task.sleep(for: .milliseconds(60))
         }
         try Task.checkCancellation()
@@ -636,7 +858,7 @@ final class SyncCoordinator: ObservableObject {
     private func makeEngine(_ profile: Configuration.Remote, config: Configuration) throws -> SyncEngine {
         if let engine = engines[profile.id] { return engine }
         let binary = try Executable.locate("rclone", configured: config.general?.rclone_path)
-        let engine = SyncEngine(profile: profile, iCloud: config.iCloud, executable: binary, stateDirectory: stateDirectory, session: makeSession())
+        let engine = SyncEngine(profile: profile, iCloud: config.iCloud, executable: binary, stateDirectory: stateDirectory, session: makeSession(), diskSpace: diskSpace)
         engines[profile.id] = engine
         return engine
     }
@@ -858,7 +1080,7 @@ final class SyncCoordinator: ObservableObject {
         }
         let progressKey = "download/" + operation.id.uuidString
         let job = Task {
-            let value = try await perform(operation)
+            let value = try await DownloadSpace.$transfer.withValue(progressKey) { try await perform(operation) }
             try Task.checkCancellation()
             return value
         }
@@ -881,13 +1103,15 @@ final class SyncCoordinator: ObservableObject {
         if let profile = manualUploads.first(where: { $0.value.progress.id == id })?.key ??
             config.remotes.first(where: { profile in
                 let key = manualWorkers[profile.id] ?? "sync/" + profile.id
-                return transfers[key]?.id == id && workers[profile.id] != nil
+                return (workers[profile.id] != nil || parkedSync[profile.id] != nil) &&
+                    (transfers[key]?.id == id || cacheWaits[id]?.transfer == key)
             })?.id {
             stopSync(profile)
             return
         }
         if let key = videoOperations[id] { videos.removeValue(forKey: key)?.completion?.cancel() }
         activeDownloads[id]?.cancel()
+        if cacheWaits[id] != nil { Task { await diskSpace.cancelWait(id) } }
     }
 
     func retainLocalCopies(_ files: [URL]) -> (() -> Void)? {
@@ -896,11 +1120,17 @@ final class SyncCoordinator: ObservableObject {
             return Directory(profile: profile.id, path: path)
         })
         guard !keys.isEmpty else { return nil }
-        for key in keys { retainedCopies[key, default: 0] += 1 }
+        let identities = thumbnailIdentities
+        func markUsed(_ key: Directory) {
+            if config.sync?.cacheTargetBytes != nil, let identity = identities[key.profile], thumbnailIdentities[key.profile] == identity {
+                cachePolicy.used(key.path, identity: identity)
+            }
+        }
+        for key in keys { retainedCopies[key, default: 0] += 1; markUsed(key) }
         return { [weak self] in
             guard let self else { return }
             for key in keys {
-                if retainedCopies[key] == 1 { retainedCopies[key] = nil }
+                if retainedCopies[key] == 1 { retainedCopies[key] = nil; markUsed(key) }
                 else { retainedCopies[key]? -= 1 }
             }
         }
@@ -908,7 +1138,9 @@ final class SyncCoordinator: ObservableObject {
 
     private func copyInUse(_ path: String, in profile: Configuration.Remote) -> Bool {
         let id = profile.id
-        guard config.remotes.contains(profile), !paused.contains(id), !mutatingProfiles.contains(id) else { return true }
+        guard cachePolicy.protectionKnown, config.remotes.contains(profile), !paused.contains(id), !mutatingProfiles.contains(id),
+              !isPinned(profile.root.appending(path: path)), !isUploading(path, in: profile, directory: false),
+              backgroundReads[id] != path else { return true }
         var relative = path
         while true {
             let key = Directory(profile: id, path: relative)
@@ -918,9 +1150,18 @@ final class SyncCoordinator: ObservableObject {
         }
     }
 
+    private func allowEviction(of path: String, stamp: FileStamp, in profile: Configuration.Remote) async -> Bool {
+        guard !copyInUse(path, in: profile) else { return false }
+        guard let providerAllowsEviction else { return true }
+        let key = Directory(profile: profile.id, path: path)
+        automaticProviderEvictions.insert(key)
+        return await providerAllowsEviction(profile, path, stamp)
+    }
+
     private func didExpire(_ files: [String: FileStamp], in profile: Configuration.Remote) {
         guard config.remotes.contains(profile) else { return }
         inventories[profile.id, default: [:]].updateListedFiles(files)
+        cachePolicy.forgetEvicted(files.keys, identity: profile.identity(icloud: config.iCloud))
         for (path, stamp) in files { providerResidencyChanged?(profile, path, stamp, false) }
         RemoteLog(stateDirectory: stateDirectory, profileID: profile.id).write("INFO", operation: "retention",
                                                                               messages: ["evicted local copies · \(files.count)"])
@@ -948,6 +1189,9 @@ final class SyncCoordinator: ObservableObject {
             fileReads[key]?.priority = .preview
             reads.promoteToPreview(read.id)
         }
+        let foreground = priority != .background && config.sync?.cacheTargetBytes != nil
+        if foreground { cachePolicy.beginForeground() }
+        defer { if foreground { cachePolicy.endForeground() } }
         let readID = fileReads[key]?.id ?? UUID()
         defer { if !downloads.contains(key), fileReads[key]?.id == readID { fileReads[key] = nil } }
         let result = try await downloads.request(key) { [self] in
@@ -955,7 +1199,7 @@ final class SyncCoordinator: ObservableObject {
             do {
                 let engine = try makeEngine(profile, config: config)
                 let result = try await reads.run(fileReads[key]?.priority ?? priority, id: readID) {
-                    try await Task.detached(priority: .userInitiated) { try await engine.fetch(path) }.valueCancellable()
+                    try await engine.fetch(path)
                 }
                 try Task.checkCancellation()
                 if let version = result.version, version != remote, inventories[profile.id]?[path] == remote {
@@ -969,6 +1213,7 @@ final class SyncCoordinator: ObservableObject {
                 throw error
             }
         }
+        if foreground, config.remotes.contains(profile) { cachePolicy.used(path, identity: profile.identity(icloud: config.iCloud)) }
         if notifyFinder, config.remotes.contains(profile), let version = result.version, inventories[profile.id]?[path] == version {
             providerResidencyChanged?(profile, path, version, true)
         }
@@ -992,7 +1237,8 @@ final class SyncCoordinator: ObservableObject {
         let settings = config
         let engine = try makeEngine(profile, config: settings)
         do {
-            let playback = try await reads.run(.preview) { try await engine.videoPlayback(path, reads: reads) }
+            let policy = settings.sync?.cacheTargetBytes == nil ? nil : cachePolicy
+            let playback = try await reads.run(.preview) { try await engine.videoPlayback(path, reads: reads, cachePolicy: policy) }
             try Task.checkCancellation()
             guard settings == config, gate == .open, !mutatingProfiles.contains(profile.id) else { throw CancellationError() }
             if let version = playback.version, version != stamp, inventories[profile.id]?[path] == stamp {
@@ -1163,6 +1409,9 @@ final class SyncCoordinator: ObservableObject {
         }
         let inventory = self.files(for: profile)
         let copies = try files.map { file in
+            if isPinned(file) {
+                throw DimhopError(tr("「この Mac に保持」を解除してください。", "Turn off Keep on This Mac first.") + " · " + file.lastPathComponent)
+            }
             guard let path = file.relativePath(in: profile.root), let stamp = inventory[path], stamp.isDirectory != true else {
                 throw DimhopError(tr("同期先のコピーを確認できません。", "Could not verify the remote copy.") + " · " + file.lastPathComponent)
             }
@@ -1241,6 +1490,7 @@ final class SyncCoordinator: ObservableObject {
             guard gate == .open, config.remotes.contains(profile) else { throw DimhopError(gate.message) }
             try await Task.detached(priority: .userInitiated) { try await engine.relocate(change) }.value
             let visibleTarget = change.destination.flatMap { SyncEngine.ignored($0) ? nil : $0 }
+            cachePolicy.relocate(change.source, to: change.destination, identity: profile.identity(icloud: config.iCloud))
             let catalogURL = stateDirectory.appending(path: "Provider/" + id + ".json")
             if FileManager.default.fileExists(atPath: catalogURL.path) {
                 var catalog = try ProviderCatalog.read(catalogURL, identity: profile.identity(icloud: config.iCloud))
@@ -1559,7 +1809,9 @@ final class SyncCoordinator: ObservableObject {
         if result.adopted { revision += 1 }
         for (path, version) in result.evicted where files(for: profile)[path] == version {
             let url = profile.root.appending(path: path, directoryHint: .notDirectory)
-            guard !isDownloading(path, in: profile), FileManager.default.fileExists(atPath: url.path) else { continue }
+            guard !copyInUse(path, in: profile), !isDownloading(path, in: profile),
+                  !automaticProviderEvictions.contains(Directory(profile: profile.id, path: path)),
+                  FileManager.default.fileExists(atPath: url.path) else { continue }
             // removeLocalCopies rechecks the receipt and the local stamp, preserving edits made during the scan.
             try await removeLocalCopies([url], title: tr("ダウンロードを削除", "Remove Download"), notifyFinder: false)
         }
@@ -1686,6 +1938,7 @@ final class SyncCoordinator: ObservableObject {
         }
         if let source, let expected, request.operation == .delete || source != target {
             try await engine.relocate(.init(source: source, destination: request.operation == .delete ? nil : target, expected: expected))
+            cachePolicy.relocate(source, to: request.operation == .delete ? nil : target, identity: identity)
             catalog = try read()
             let removed = files(for: profile).filter { $0.key == source || $0.key.hasPrefix(source + "/") }
             for (path, stamp) in removed {

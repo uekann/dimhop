@@ -4,6 +4,7 @@ enum Action: String, Decodable, CaseIterable {
     case parent, down, up, open, search, command, jump, help, back, forward, rename, refresh
     case location, cut, copy, paste, trash, duplicate, extract, preview, download, eject
     case clearSearch = "clear_search"
+    case openTrash = "open_trash", emptyTrash = "empty_trash", keepLocal = "keep_local"
     case removeLocalCopy = "remove_local_copy"
     case uploadNow = "upload_now"
     case firstItem = "first_item", lastItem = "last_item", leaveVisual = "leave_visual", info
@@ -80,6 +81,9 @@ enum Action: String, Decodable, CaseIterable {
         case .duplicate: return tr("複製", "Duplicate")
         case .preview: return tr("クイックルック", "Quick Look")
         case .download: return tr("ダウンロード", "Download")
+        case .openTrash: return tr("ゴミ箱を開く", "Open Trash")
+        case .emptyTrash: return tr("ゴミ箱を空にする…", "Empty Trash…")
+        case .keepLocal: return tr("この Mac に保持", "Keep on This Mac")
         case .removeLocalCopy: return tr("ローカルのコピーを削除", "Remove Local Copy")
         case .uploadNow: return tr("今すぐアップロード", "Upload Now")
         case .info: return tr("情報を見る", "Get Info")

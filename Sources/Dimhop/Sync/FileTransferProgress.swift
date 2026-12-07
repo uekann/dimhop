@@ -8,6 +8,7 @@ struct FileTransferProgress: Equatable, Sendable {
     var priority = 1
     var percentage = false
     var cancellable = false
+    var missingBytes: Int64?
     var fraction: Int? = nil
     var started = ContinuousClock.now
 

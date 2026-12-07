@@ -59,6 +59,18 @@ final class ProviderHost {
         sync.providerResidencyChanged = { [weak self] profile, path, version, downloaded in
             self?.publish(profile, files: [path: version], downloaded: downloaded)
         }
+        sync.providerAllowsEviction = { [weak self] profile, path, stamp in
+            guard let self else { return false }
+            guard let domain = domains[profile.id], !disabledDomains.contains(profile.id) else { return true }
+            do {
+                guard let entry = try sync.providerEntries(for: [path: stamp], in: profile)[path],
+                      let manager = NSFileProviderManager(for: domain) else { return false }
+                // fileproviderd checks open descriptors, outstanding edits and Finder's Keep Downloaded flag.
+                try await manager.evictItem(identifier: NSFileProviderItemIdentifier(rawValue: entry.id))
+                return true
+            } catch let error as NSFileProviderError where error.code == .noSuchItem { return true }
+            catch { return false }
+        }
         domainObserver = NotificationCenter.default.addObserver(forName: .fileProviderDomainDidChange, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in await self?.updateAvailability() }
         }

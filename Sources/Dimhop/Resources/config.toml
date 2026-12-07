@@ -90,6 +90,11 @@ icon = "laptopcomputer"
 
 [[sidebar.place]]
 group = "場所"
+source = "trash"             # Mac と接続したローカルボリュームのゴミ箱
+icon = "trash"
+
+[[sidebar.place]]
+group = "場所"
 source = "remotes"           # 有効な同期フォルダを一覧表示
 # icon = "externaldrive.connected.to.line.below"
 
@@ -104,6 +109,7 @@ source = "volumes"           # SD カードなど、マウント済みボリュ�
 # gp = "~/Projects"
 
 [sync]
+cache_target_gb = 20         # 全接続のキャッシュ目標（1 GB = 10億バイト）。省略で容量による整理を停止
 interval_seconds = 30         # 1〜3600 秒。オンラインかつ低電力モードがオフのときに同期
 
 
@@ -186,6 +192,9 @@ toggle_status_bar = ["Cmd+/"]
 # extract = []
 # upload_now = []
 # remove_local_copy = []
+# keep_local = []
+# open_trash = []
+# empty_trash = []
 # first_tab = []
 # last_tab = []
 # open_in_other_pane = []

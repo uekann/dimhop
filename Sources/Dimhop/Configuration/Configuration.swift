@@ -118,7 +118,7 @@ struct Configuration: Decodable, Equatable {
         struct Place: Decodable, Equatable {
             enum CodingKeys: String, CodingKey, CaseIterable { case name, path, key, icon, group, source }
 
-            enum Source: String, Decodable { case icloud, remotes, volumes }
+            enum Source: String, Decodable { case icloud, remotes, volumes, trash }
             var name: String?
             var path: String?
             var key: String?
@@ -133,9 +133,15 @@ struct Configuration: Decodable, Equatable {
     }
 
     struct Sync: Decodable, Equatable {
-        enum CodingKeys: String, CodingKey, CaseIterable { case interval_seconds }
+        enum CodingKeys: String, CodingKey, CaseIterable { case interval_seconds, cache_target_gb }
 
         var interval_seconds: Int?
+        var cache_target_gb: Double?
+
+        var cacheTargetBytes: Int64? {
+            guard let gb = cache_target_gb, let bytes = Int64(exactly: (gb * 1_000_000_000).rounded(.down)), bytes > 0 else { return nil }
+            return bytes
+        }
     }
 
     struct Remote: Decodable, Equatable, Identifiable, Sendable {
@@ -265,7 +271,8 @@ struct Configuration: Decodable, Equatable {
     static var locationGroup: String { tr("場所", "Locations") }
 
     func sidebarURL(_ place: Sidebar.Place) -> URL? {
-        place.source == .icloud ? iCloud : place.path.map(URL.local)
+        if place.source == .trash { return SystemTrash.home }
+        return place.source == .icloud ? iCloud : place.path.map(URL.local)
     }
 
     var sidebarPlaces: [Sidebar.Place] { sidebar?.place ?? [] }
@@ -321,6 +328,9 @@ struct Configuration: Decodable, Equatable {
         }
         if let invalid = picker_keybindings?.byAction[.chooseNumber]?.first(where: { !("1"..."9").contains($0) || $0.count != 1 }) {
             throw DimhopError("choose_number · " + tr("1〜9 を指定してください。", "Use the digits 1–9.") + " · " + invalid)
+        }
+        if sync?.cache_target_gb != nil, sync?.cacheTargetBytes == nil {
+            throw DimhopError("sync.cache_target_gb · " + tr("1 バイト以上で表現可能な容量を GB で指定してください。", "Specify a representable size of at least one byte in GB."))
         }
         if let interval, !(1...3600).contains(interval) {
             throw DimhopError("sync.interval_seconds は 1〜3600 の範囲で指定してください。")

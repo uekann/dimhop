@@ -58,7 +58,7 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
         sync.$providerRoots.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
             if let self { for browser in self.browsers { browser.syncChanged() } }
         }.store(in: &observation)
-        sync.$transfers.receive(on: DispatchQueue.main).sink { [weak self] _ in
+        sync.$transfers.map { _ in () }.merge(with: sync.$spaceNeeded.map { _ in () }).receive(on: DispatchQueue.main).sink { [weak self] _ in
             if let self { for browser in self.browsers { browser.updateTransfers() } }
         }.store(in: &observation)
         sync.iCloud.$progress.receive(on: DispatchQueue.main).sink { [weak self] _ in
@@ -87,7 +87,7 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
         }.store(in: &observation)
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
             NSWorkspace.shared.notificationCenter.publisher(for: name).receive(on: DispatchQueue.main).sink { [weak self] _ in
-                if let self { for browser in self.browsers { browser.updateSidebar(self.configuration.value) } }
+                if let self { for browser in self.browsers { browser.volumesChanged(self.configuration.value) } }
             }.store(in: &observation)
         }
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -111,6 +111,7 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        try? sync.cachePolicy.save()
         if let monitor { NSEvent.removeMonitor(monitor) }
         timer?.invalidate()
         RemoteInventory.finishPendingWrites()
@@ -205,7 +206,7 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
 
         let file = menu("ファイル", "File")
         add(file, [[.newWindow, .newTab, .newFolder, .newFile], [.open, .openWith, .openInNewTab, .openInOtherPane, .closeTab],
-                   [.info, .preview, .download, .extract, .duplicate, .rename, .revealInFinder, .trash], [.eject]])
+                   [.info, .preview, .download, .extract, .duplicate, .rename, .revealInFinder, .trash], [.keepLocal, .emptyTrash, .eject]])
         file.addItem(systemItem(tr("保存", "Save"), #selector(saveEditor), key: "s", target: self))
         let edit = menu("編集", "Edit")
         edit.addItem(systemItem(tr("取り消す", "Undo"), Selector(("undo:")), key: "z"))
@@ -230,10 +231,10 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
         view.addItem(fullScreen)
 
         let go = menu("移動", "Go")
-        add(go, [[.back, .forward, .parent], [.location, .jump, .command],
+        add(go, [[.back, .forward, .parent, .openTrash], [.location, .jump, .command],
                  [.focusSidebar, .focusNextPane, .paneLeft, .paneDown, .paneUp, .paneRight]])
         go.addItem(.separator())
-        for place in config.sidebarPlaces where place.key == nil {
+        for place in config.sidebarPlaces where place.key == nil && place.source != .trash {
             if let path = config.sidebarURL(place) {
                 go.addItem(destinationItem(title: place.name ?? path.lastPathComponent, path: path))
             }

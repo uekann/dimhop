@@ -87,6 +87,8 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
                 entries[group, default: []] += config.remotes.filter(\.active).map {
                     Node($0.title, url: $0.root, symbol: place.icon ?? $0.symbol)
                 }
+            case .trash:
+                entries[group, default: []].append(Node(place.name ?? tr("ゴミ箱", "Trash"), url: SystemTrash.home, symbol: place.icon ?? "trash"))
             case .volumes:
                 entries[group, default: []] += volumes.map { Node($0.title, url: $0.url, symbol: place.icon ?? $0.symbol) }
             default:
@@ -195,7 +197,7 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
 
     func outlineView(_ outlineView: NSOutlineView, validateDrop info: any NSDraggingInfo, proposedItem item: Any?,
                      proposedChildIndex index: Int) -> NSDragOperation {
-        guard (item as? Node)?.url != nil,
+        guard let url = (item as? Node)?.url, url.path != SystemTrash.home.path,
               info.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) else { return [] }
         outlineView.setDropItem(item, dropChildIndex: NSOutlineViewDropOnItemIndex)
         return .copy
@@ -203,7 +205,7 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
 
     func outlineView(_ outlineView: NSOutlineView, acceptDrop info: any NSDraggingInfo, item: Any?, childIndex index: Int) -> Bool {
         let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        guard let destination = (item as? Node)?.url, !urls.isEmpty else { return false }
+        guard let destination = (item as? Node)?.url, destination.path != SystemTrash.home.path, !urls.isEmpty else { return false }
         onDrop?(urls, destination)
         return true
     }

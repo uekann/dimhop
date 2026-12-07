@@ -18,6 +18,9 @@ final class BrowserModel: ObservableObject {
     @Published private(set) var visual: VisualSelection?
     @Published private(set) var transferProgress: FileTransferProgress?
 
+    let trashStore: SystemTrash
+    init(trashStore: SystemTrash = .system) { self.trashStore = trashStore }
+    var isTrash: Bool { directory.standardizedFileURL.path == trashStore.primary.path }
     private var settings = Configuration()
     private weak var sync: SyncCoordinator?
     private var deletionObservation: AnyCancellable?
@@ -39,7 +42,7 @@ final class BrowserModel: ObservableObject {
         }
     }
     private var scan: Task<Void, Never>?
-    private var watch: DispatchSourceFileSystemObject?
+    private var watches: [DispatchSourceFileSystemObject] = []
     private var debounce: Task<Void, Never>?
     private var visited: Task<Void, Never>?
     private var jump: Task<Void, Never>?
@@ -105,7 +108,7 @@ final class BrowserModel: ObservableObject {
         Task { @MainActor [weak sync] in sync?.iCloud.observe([], in: owner) }
         prefetch?.cancel()
         scan?.cancel()
-        watch?.cancel()
+        for source in watches { source.cancel() }
         debounce?.cancel()
         visited?.cancel()
         jump?.cancel()
@@ -172,7 +175,10 @@ final class BrowserModel: ObservableObject {
     func parent() {
         guard directory.path != "/" else { return }
         let child = directory
-        visit(directory.deletingLastPathComponent(), selecting: child)
+        let parent = directory.deletingLastPathComponent()
+        if parent.lastPathComponent == String(geteuid()), parent.deletingLastPathComponent().lastPathComponent == ".Trashes",
+           trashStore.roots().contains(where: { $0.path == parent.path }) { visit(trashStore.primary, selecting: child) }
+        else { visit(parent, selecting: child) }
     }
 
     func moveSelection(_ offset: Int) {
@@ -287,15 +293,19 @@ final class BrowserModel: ObservableObject {
 
     var inventoryRevision: Int { remoteProfile(for: directory) == nil ? 0 : sync?.revision ?? 0 }
 
-    private func locationChanged() {
-        selectOnLoad = true
-        browseRemote()
-        reload(clear: true)
-        watch?.cancel()
-        watch = nil
+    func trashVolumesChanged() {
+        guard isTrash else { return }
+        observeDirectory()
+        reload()
+    }
+
+    private func observeDirectory() {
+        for source in watches { source.cancel() }
+        watches.removeAll()
         let folder = directory
-        let descriptor = Darwin.open(folder.path, O_EVTONLY)
-        if descriptor >= 0 {
+        for watched in isTrash ? trashStore.roots() : [folder] {
+            let descriptor = Darwin.open(watched.path, isTrash ? O_EVTONLY | O_NOFOLLOW : O_EVTONLY)
+            guard descriptor >= 0 else { continue }
             let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor,
                 eventMask: [.write, .rename, .delete, .attrib, .revoke], queue: .main)
             source.setEventHandler { [weak self] in
@@ -309,11 +319,19 @@ final class BrowserModel: ObservableObject {
                 }
             }
             source.setCancelHandler { Darwin.close(descriptor) }
-            watch = source
+            watches.append(source)
             source.resume()
         }
+    }
 
-        guard Self.isDirectory(folder) else { return }
+    private func locationChanged() {
+        selectOnLoad = true
+        browseRemote()
+        reload(clear: true)
+        observeDirectory()
+        let folder = directory
+
+        guard !isTrash, Self.isDirectory(folder) else { return }
         visited?.cancel()
         let configured = settings.general?.zoxide_path
         let environment = settings.zoxideEnvironment
@@ -600,6 +618,33 @@ final class BrowserModel: ObservableObject {
                 self?.error = error.localizedDescription
             }
             self?.reload()
+        }
+    }
+
+    func canPin(_ item: BrowserItem) -> Bool { !item.directory && sync?.remotePath(item.url) == true }
+    func isPinned(_ item: BrowserItem) -> Bool { sync?.isPinned(item.url) == true }
+
+    func togglePin(_ items: [BrowserItem]) {
+        guard !items.isEmpty, items.allSatisfy(canPin), let sync else { return }
+        let pin = !items.allSatisfy(isPinned)
+        do {
+            try sync.setPinned(pin, files: items.map(\.url))
+            if pin, items.contains(where: \.needsDownload) { download(items.filter(\.needsDownload)) }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func emptyTrash(_ snapshot: SystemTrash.Snapshot) {
+        let trash = trashStore
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { trash.empty(snapshot) }.value
+            if let register = sync?.deletionRegister {
+                let removed = Set(result.removed.map(\.path))
+                for entry in register.entries where entry.trashURL.map({ removed.contains($0.standardizedFileURL.path) }) == true {
+                    do { try register.forget(entry.id) } catch { self.error = error.localizedDescription }
+                }
+            }
+            if !result.errors.isEmpty { error = result.errors.joined(separator: "\n") }
+            reload()
         }
     }
 
@@ -943,6 +988,7 @@ final class BrowserModel: ObservableObject {
     }
 
     func receive(_ urls: [URL], at folder: URL, move: Bool = false) {
+        guard folder.standardizedFileURL.path != trashStore.primary.path else { return }
         let files = urls.filter(\.isFileURL)
         guard !files.isEmpty else { return }
         let title = move ? tr("移動中", "Moving") : tr("コピー中", "Copying")
@@ -1052,6 +1098,7 @@ final class BrowserModel: ObservableObject {
     }
 
     private func virtualDirectory(_ url: URL) -> Bool {
+        if url.standardizedFileURL.path == trashStore.primary.path { return true }
         guard let profile = remoteProfile(for: url),
               let path = url.relativePath(in: profile.root) else { return false }
         if path.isEmpty { return true }
@@ -1098,17 +1145,33 @@ final class BrowserModel: ObservableObject {
         if clear || !hasDisplayedListing { hasDisplayedListing = snapshot != nil }
         loading = true
 
+        let trash = isTrash ? trashStore : nil
         scan = Task { [weak self] in
-            let read = Task.detached(priority: .userInitiated) {
-                try Self.list(active.directory, search: active.search, hidden: hidden, order: sort.column, ascending: sort.ascending,
-                              mirror: profile?.root, inventory: inventory, knownTrees: trees, iCloud: iCloud, cacheInspector: inspector)
+            let read = Task.detached(priority: .userInitiated) { () throws -> ([BrowserItem], [String]) in
+                if let trash {
+                    let snapshot = trash.snapshot()
+                    let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isHiddenKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey, .localizedTypeDescriptionKey, .addedToDirectoryDateKey]
+                    let rows = snapshot.entries.compactMap { entry -> BrowserItem? in
+                        let url = entry.url, name = url.lastPathComponent
+                        let v = try? url.resourceValues(forKeys: keys)
+                        guard (hidden || (!name.hasPrefix(".") && v?.isHidden != true)),
+                              active.search.isEmpty || name.localizedStandardContains(active.search) else { return nil }
+                        return BrowserItem(url: url, directory: v?.isDirectory == true && v?.isPackage != true,
+                                           size: v?.fileSize.map(Int64.init), modified: v?.contentModificationDate, kind: v?.localizedTypeDescription,
+                                           added: v?.addedToDirectoryDate, created: v?.creationDate)
+                    }
+                    return (rows.sorted(by: sort.precedes), snapshot.errors)
+                }
+                return (try Self.list(active.directory, search: active.search, hidden: hidden, order: sort.column, ascending: sort.ascending,
+                              mirror: profile?.root, inventory: inventory, knownTrees: trees, iCloud: iCloud, cacheInspector: inspector), [])
             }
             do {
-                let rows = try await withTaskCancellationHandler {
+                let (rows, issues) = try await withTaskCancellationHandler {
                     try await read.value
                 } onCancel: { read.cancel() }
                 try Task.checkCancellation()
                 guard let self else { return }
+                if let issue = issues.first, clear || !self.hasDisplayedListing { self.error = issue }
                 let items = rows.filter { self.sync?.deletionRegister.pendingPaths.contains($0.id) != true }
                 self.items = items.map(self.applyTransferState)
                 self.prefetchThumbnails(items)

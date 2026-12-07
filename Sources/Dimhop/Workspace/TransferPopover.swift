@@ -155,6 +155,10 @@ private final class TransferRow: NSView {
 
 extension FileTransferProgress {
     var summary: String {
+        if let missingBytes {
+            let size = ByteCountFormatter.string(fromByteCount: missingBytes, countStyle: .file)
+            return title + " · " + tr("空き容量を待機中（あと \(size) 必要）", "Waiting for disk space (\(size) more needed)")
+        }
         if let fraction { return "\(title) · \(fraction)%" }
         return percentage ? "\(title) · \(completed)%" : "\(title) · \(completed) / \(total)"
     }
