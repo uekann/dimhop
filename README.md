@@ -45,3 +45,7 @@ rclone のバージョンと SHA-256 は `Scripts/bundle-rclone.py` で固定し
 SwiftTerm、TOMLDecoder、同梱フォントのライセンスは `Contents/Resources/Dimhop_Dimhop.bundle/` にあります。一般配布向けの公証はビルドスクリプトとは別に行います。[Apple の公証手順](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
 [開発要件](REQUIREMENTS.md) · [実装の UML](docs/src/architecture.md)
+
+## ライセンス
+
+dimhop 本体は MIT ライセンスで配布します。アプリには同じ本文を `Contents/Resources/Licenses/dimhop.txt` に同梱しています。依存ライブラリやフォントにはそれぞれのライセンスが適用されます。[MIT ライセンス全文](LICENSE)

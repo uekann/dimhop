@@ -53,7 +53,8 @@ install_product() {
     fi
 }
 app="$stage/dimhop.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/Licenses"
+install -m 644 "$root/LICENSE" "$app/Contents/Resources/Licenses/dimhop.txt"
 install_product dimhop "$app/Contents/MacOS/dimhop"
 ditto "$bin/Dimhop_Dimhop.bundle" "$app/Contents/Resources/Dimhop_Dimhop.bundle"
 ditto "$bin/SwiftTerm_SwiftTerm.bundle" "$app/Contents/Resources/SwiftTerm_SwiftTerm.bundle"
