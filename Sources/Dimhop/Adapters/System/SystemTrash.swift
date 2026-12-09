@@ -25,7 +25,12 @@ struct SystemTrash: Sendable {
     }
     struct Snapshot: Sendable {
         var entries: [Entry] = []
-        var errors: [String] = []
+        var errors: [DimhopError] = []
+
+        var readError: DimhopError? {
+            guard !errors.isEmpty else { return nil }
+            return DimhopError(errors.map(\.message).joined(separator: "\n"), recovery: errors.compactMap(\.recovery).first)
+        }
     }
     struct Result: Sendable {
         var removed: Set<URL> = []
@@ -77,10 +82,11 @@ struct SystemTrash: Sendable {
                 }
             } catch let error as POSIXError where error.code == .ENOENT { continue }
             catch let error as POSIXError where error.code == .EPERM || error.code == .EACCES {
-                result.errors.append(root.path + " · " + tr("ゴミ箱を読み取れません。「システム設定 → プライバシーとセキュリティ → フルディスクアクセス」で dimhop の権限を確認してください。",
-                                                          "Cannot read the Trash. Check dimhop in System Settings → Privacy & Security → Full Disk Access."))
+                let message = tr("ゴミ箱を読み取れません。OK を押すとシステム設定が開きます。「プライバシーとセキュリティ → フルディスクアクセス」で dimhop の権限を確認してください。",
+                                 "Cannot read the Trash. Click OK to open System Settings and check dimhop under Privacy & Security → Full Disk Access.")
+                result.errors.append(DimhopError(root.path + " · " + message, recovery: .fullDiskAccess))
             }
-            catch { result.errors.append(root.path + " · " + error.localizedDescription) }
+            catch { result.errors.append(DimhopError(root.path + " · " + error.localizedDescription)) }
         }
         return result
     }

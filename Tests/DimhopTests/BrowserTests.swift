@@ -15,6 +15,44 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     try body(dir)
 }
 
+@Test @MainActor func fileContextMenuSharesTheSelectionAndCanBeDismissedWithoutSending() async throws {
+    _ = NSApplication.shared
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+    let files = root.appending(path: "files")
+    try fm.createDirectory(at: files, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+    for name in ["a.txt", "b.txt"] { try Data(name.utf8).write(to: files.appending(path: name)) }
+    let config = root.appending(path: "config.toml")
+    try Data("[general]\nzoxide_path = \"/usr/bin/true\"".utf8).write(to: config)
+    let app = DimhopApplication(configuration: .init(file: config), sync: .init(stateDirectory: root.appending(path: "state")))
+    let browser = BrowserWindow(application: app, directory: files, layout: .single)
+    let window = try #require(browser.window)
+    defer { window.close(); withExtendedLifetime(app) {} }
+    window.makeKeyAndOrderFront(nil)
+    let table = browser.activePane.table
+    for _ in 0..<100 where table.numberOfRows != 2 { try await Task.sleep(for: .milliseconds(20)) }
+    try #require(table.numberOfRows == 2)
+    browser.perform(.selectAll)
+    let rect = table.rect(ofRow: 1)
+    let event = try #require(NSEvent.mouseEvent(with: .rightMouseDown,
+        location: table.convert(NSPoint(x: rect.minX + 8, y: rect.midY), to: nil), modifierFlags: [],
+        timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+    for _ in 0..<100 where table.selectedRowIndexes.count != 2 { try await Task.sleep(for: .milliseconds(20)) }
+    let menu = try #require(table.menu(for: event))
+    let share = try #require(menu.items.firstIndex { $0.representedObject as? String == Action.share.rawValue })
+    #expect(browser.model.selected.count == 2)
+    #expect(browser.sharingPicker == nil)
+    menu.performActionForItem(at: share)
+    for _ in 0..<100 where browser.sharingPicker == nil { try await Task.sleep(for: .milliseconds(20)) }
+    try #require(browser.sharingPicker != nil)
+    browser.sharingPicker?.dismiss()
+    for _ in 0..<120 where browser.sharingPicker != nil { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(browser.sharingPicker == nil)
+    browser.perform(.deselectAll)
+    #expect(!browser.canPerform(.share))
+}
+
 @Test func packagedRcloneIsTheDefaultAndAnExplicitPathTakesPrecedence() throws {
     try withDirectory { root in
         let fm = FileManager.default

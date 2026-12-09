@@ -36,6 +36,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     private var input: TextPrompt?
     private weak var searchPrompt: TextPrompt?
     private var chooser: OpenWithController?
+    private(set) weak var sharingPicker: FileSharingPicker?
     private var panePicker: PanePicker?
     private var previewPanel: NSPanel?
     private var previewRequest: Task<Void, Never>?
@@ -45,6 +46,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     private var pendingKey: (key: String, timestamp: TimeInterval)?
     private var restoreHiddenSidebar = false
     private var shownError: String?
+    private let openSettings: (URL) -> Bool
     private let fileOpening = FileOpeningPreferences()
     private(set) var pathBarVisible = true
     private(set) var statusBarVisible = true
@@ -56,8 +58,10 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     private var panes: [FilePane] { currentTab.panes }
     var isTextEditing: Bool { (window?.firstResponder as? NSTextView)?.isEditable == true }
 
-    init(application: DimhopApplication, directory: URL?, layout: Configuration.Layout, adopting moved: PaneWorkspace? = nil) {
+    init(application: DimhopApplication, directory: URL?, layout: Configuration.Layout, adopting moved: PaneWorkspace? = nil,
+         openSettings: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) {
         self.application = application
+        self.openSettings = openSettings
         sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebar)
         let browser = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 950, height: 590),
                                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -261,8 +265,8 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             if activePane === pane { updateChrome() }
             else { updateTransfers() }
         }
-        pane.onError = { [weak self, weak pane] error in
-            if let self, !tabs.isEmpty, panes.contains(where: { $0 === pane }) { presentError(error) }
+        pane.onError = { [weak self, weak pane] issue in
+            if let self, !tabs.isEmpty, panes.contains(where: { $0 === pane }) { presentError(issue.message, recovery: issue.recovery) }
         }
         pane.onMenu = { [weak self] in self?.contextMenu(for: $0) ?? NSMenu() }
     }
@@ -508,6 +512,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         for tab in tabs { for preview in tab.previews { tab.closeMedia(preview) } }
         previewRequest?.cancel()
         previewPanel?.close()
+        sharingPicker?.dismiss()
         infoPanel?.close()
         application.closed(self)
     }
@@ -730,7 +735,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         case .emptyTrash: return model.isTrash
         case .keepLocal: return !selected.isEmpty && selected.allSatisfy(model.canPin)
         case .eject: return volumeToEject != nil
-        case .cut, .copy, .deleteToRegister: return !selected.isEmpty
+        case .cut, .copy, .share, .deleteToRegister: return !selected.isEmpty
         case .extract: return !selected.isEmpty && selected.allSatisfy { !$0.directory && Archive.supports($0.url) }
         case .download: return selected.contains(where: \.needsDownload)
         case .uploadNow: return selected.contains(where: model.canUpload)
@@ -805,6 +810,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         case .eject: if let volume = volumeToEject { eject(volume) }
         case .extract: model.extract(files)
         case .copy: model.copy(files)
+        case .share: share(files, in: activePane)
         case .paste: model.paste()
         case .moveHere: model.paste(move: true)
         case .openTrash: visit(model.trashStore.primary)
@@ -1001,6 +1007,27 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         appendTab(at: url ?? model.directory, layout: choice)
     }
 
+    private func share(_ files: [BrowserItem], in pane: FilePane) {
+        Task { [weak self] in
+            do {
+                try await pane.model.share(files) { urls in
+                    guard let self, !self.tabs.isEmpty, self.activePane === pane, pane.table.window?.isVisible == true else { return }
+                    let picker = FileSharingPicker(urls: urls)
+                    self.sharingPicker?.dismiss()
+                    self.sharingPicker = picker
+                    defer { if self.sharingPicker === picker { self.sharingPicker = nil } }
+                    try await picker.show(atSelectionIn: pane.table)
+                }
+            } catch is CancellationError {
+                return
+            } catch let error as CocoaError where error.code == .userCancelled {
+                return
+            } catch {
+                pane.model.error = error.localizedDescription
+            }
+        }
+    }
+
     private func contextMenu(for item: BrowserItem?) -> NSMenu {
         let menu = NSMenu()
         func add(_ actions: [Action]) {
@@ -1024,6 +1051,11 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             }
             if model.canUpload(item) { add([.uploadNow]) }
             menu.addItem(.separator())
+            let pane = activePane
+            let files = pane.model.selected
+            let shareItem = ClosureMenuItem(Action.share.title) { [weak self] in self?.share(files, in: pane) }
+            shareItem.representedObject = Action.share.rawValue
+            menu.addItem(shareItem)
             add([.revealInFinder])
             let delete = application.item(for: .trash, equivalent: false)
             if model.selected.contains(where: model.isRemote) { delete.title = tr("削除…", "Delete…") }
@@ -1287,7 +1319,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         Task {
             let snapshot = await Task.detached(priority: .userInitiated) { trash.snapshot() }.value
             guard model === source, source.isTrash, window.attachedSheet == nil else { return }
-            guard snapshot.errors.isEmpty else { source.error = snapshot.errors.joined(separator: "\n"); return }
+            if let issue = snapshot.readError { source.issue = issue; return }
             guard !snapshot.entries.isEmpty else { source.reload(); return }
             let alert = NSAlert()
             alert.alertStyle = .warning
@@ -1337,7 +1369,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         return true
     }
 
-    private func presentError(_ error: String) {
+    private func presentError(_ error: String, recovery: DimhopError.Recovery? = nil) {
         guard let window, window.attachedSheet == nil, shownError != error else { return }
         shownError = error
         let alert = NSAlert()
@@ -1345,7 +1377,15 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         alert.informativeText = error
         alert.alertStyle = .warning
         alert.addButton(withTitle: "OK")
-        alert.beginSheetModal(for: window) { [weak self] _ in self?.shownError = nil }
+        if recovery != nil { alert.addButton(withTitle: tr("キャンセル", "Cancel")) }
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            shownError = nil
+            if response == .alertFirstButtonReturn, let recovery, !openSettings(recovery.settingsURL) {
+                presentError(tr("システム設定を開けませんでした。「プライバシーとセキュリティ → フルディスクアクセス」を開いてください。",
+                                "Could not open System Settings. Open Privacy & Security → Full Disk Access."))
+            }
+        }
     }
 }
 

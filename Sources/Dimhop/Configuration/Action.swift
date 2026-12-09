@@ -2,7 +2,7 @@ import Foundation
 
 enum Action: String, Decodable, CaseIterable {
     case parent, down, up, open, search, command, jump, help, back, forward, rename, refresh
-    case location, cut, copy, paste, trash, duplicate, extract, preview, download, eject
+    case location, cut, copy, paste, share, trash, duplicate, extract, preview, download, eject
     case clearSearch = "clear_search"
     case openTrash = "open_trash", emptyTrash = "empty_trash", keepLocal = "keep_local"
     case removeLocalCopy = "remove_local_copy"
@@ -76,6 +76,7 @@ enum Action: String, Decodable, CaseIterable {
         case .eject: return tr("取り出す", "Eject")
         case .extract: return tr("ここに展開", "Extract Here")
         case .copy: return tr("コピー", "Copy")
+        case .share: return tr("共有…", "Share…")
         case .paste: return tr("項目をペースト", "Paste Items")
         case .trash: return tr("ゴミ箱に入れる", "Move to Trash")
         case .duplicate: return tr("複製", "Duplicate")

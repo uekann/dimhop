@@ -12,7 +12,11 @@ final class BrowserModel: ObservableObject {
     @Published private(set) var items: [BrowserItem] = []
     @Published private(set) var loading = false
     @Published private(set) var hasDisplayedListing = false
-    @Published var error: String?
+    @Published var issue: DimhopError?
+    var error: String? {
+        get { issue?.message }
+        set { issue = newValue.map { DimhopError($0) } }
+    }
     @Published var showHidden = false
     @Published private(set) var sort = BrowserSort()
     @Published private(set) var visual: VisualSelection?
@@ -386,6 +390,15 @@ final class BrowserModel: ObservableObject {
 
     func localURLsForPreview(_ items: [BrowserItem]) async throws -> [URL] {
         try await withLocalURLs(for: items, priority: .preview) { files, _ in files }
+    }
+
+    func share(_ items: [BrowserItem], present: ([URL]) async throws -> Void) async throws {
+        guard !items.isEmpty else { return }
+        // A service may still be reading the files after its picker closes.
+        let release = retainLocalCopies(items)
+        defer { release?() }
+        let urls = try await withLocalURLs(for: items) { files, _ in files }
+        try await present(urls)
     }
 
     func cachedPreview(for item: BrowserItem) -> CachedPreview<SyncCoordinator>? {
@@ -1147,7 +1160,7 @@ final class BrowserModel: ObservableObject {
 
         let trash = isTrash ? trashStore : nil
         scan = Task { [weak self] in
-            let read = Task.detached(priority: .userInitiated) { () throws -> ([BrowserItem], [String]) in
+            let read = Task.detached(priority: .userInitiated) { () throws -> ([BrowserItem], DimhopError?) in
                 if let trash {
                     let snapshot = trash.snapshot()
                     let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isHiddenKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey, .localizedTypeDescriptionKey, .addedToDirectoryDateKey]
@@ -1160,18 +1173,18 @@ final class BrowserModel: ObservableObject {
                                            size: v?.fileSize.map(Int64.init), modified: v?.contentModificationDate, kind: v?.localizedTypeDescription,
                                            added: v?.addedToDirectoryDate, created: v?.creationDate)
                     }
-                    return (rows.sorted(by: sort.precedes), snapshot.errors)
+                    return (rows.sorted(by: sort.precedes), snapshot.readError)
                 }
                 return (try Self.list(active.directory, search: active.search, hidden: hidden, order: sort.column, ascending: sort.ascending,
-                              mirror: profile?.root, inventory: inventory, knownTrees: trees, iCloud: iCloud, cacheInspector: inspector), [])
+                              mirror: profile?.root, inventory: inventory, knownTrees: trees, iCloud: iCloud, cacheInspector: inspector), nil)
             }
             do {
-                let (rows, issues) = try await withTaskCancellationHandler {
+                let (rows, issue) = try await withTaskCancellationHandler {
                     try await read.value
                 } onCancel: { read.cancel() }
                 try Task.checkCancellation()
                 guard let self else { return }
-                if let issue = issues.first, clear || !self.hasDisplayedListing { self.error = issue }
+                if let issue, clear || !self.hasDisplayedListing { self.issue = issue }
                 let items = rows.filter { self.sync?.deletionRegister.pendingPaths.contains($0.id) != true }
                 self.items = items.map(self.applyTransferState)
                 self.prefetchThumbnails(items)

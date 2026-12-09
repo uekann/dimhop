@@ -64,7 +64,57 @@ import Testing
     try fm.moveItem(at: disk, to: root.appending(path: "saved"))
     try fm.createSymbolicLink(at: disk, withDestinationURL: other)
     #expect(mounted.empty(snapshot).removed.isEmpty)
+    #expect(mounted.snapshot().readError != nil)
+    #expect(mounted.snapshot().readError?.recovery == nil)
     #expect(try Data(contentsOf: other.appending(path: "photo")) == contents)
+}
+
+@Test(.enabled(if: geteuid() != 0)) @MainActor func trashPermissionSheetOpensFullDiskAccessOnlyOnOK() async throws {
+    _ = NSApplication.shared
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+    let bin = root.appending(path: "bin")
+    try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+    defer {
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: bin.path)
+        try? fm.removeItem(at: root)
+    }
+    try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: bin.path)
+    let config = root.appending(path: "config.toml")
+    try Data("[general]\nzoxide_path = \"/usr/bin/true\"".utf8).write(to: config)
+    let app = DimhopApplication(configuration: .init(file: config), sync: .init(stateDirectory: root.appending(path: "state")))
+    let pane = FilePane(trashStore: SystemTrash(primary: bin) { [] })
+    pane.connect(app.configuration.value, sync: app.sync, directory: root)
+    var opened: [URL] = []
+    let browser = BrowserWindow(application: app, directory: nil, layout: .single, adopting: PaneWorkspace(first: pane)) {
+        opened.append($0)
+        return true
+    }
+    let window = try #require(browser.window)
+    defer { window.close(); withExtendedLifetime(app) {} }
+    window.orderBack(nil)
+    @MainActor func respond(_ response: NSApplication.ModalResponse) async throws {
+        for _ in 0..<120 where window.attachedSheet == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let sheet = try #require(window.attachedSheet)
+        if response == .alertFirstButtonReturn {
+            let ok = try #require(sheet.defaultButtonCell)
+            #expect(ok.title == "OK")
+            ok.performClick(nil)
+        } else {
+            window.endSheet(sheet, returnCode: response)
+        }
+        for _ in 0..<120 where window.attachedSheet != nil { try await Task.sleep(for: .milliseconds(20)) }
+    }
+
+    browser.perform(.openTrash)
+    try await respond(.alertSecondButtonReturn)
+    #expect(opened.isEmpty)
+    browser.perform(.emptyTrash)
+    try await respond(.alertFirstButtonReturn)
+    #expect(opened.map(\.absoluteString) == ["x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles"])
+    pane.model.error = "Unrelated error"
+    try await respond(.alertFirstButtonReturn)
+    #expect(opened.count == 1)
 }
 
 @Test @MainActor func trashWindowRequiresConfirmationAndSupportsKeyboardCancellation() async throws {

@@ -89,6 +89,7 @@ cancel = ["Escape", "Ctrl+["]
 | `rename` | 名前を変更… |
 | `info` | 情報を見る |
 | `open_with` | このアプリケーションで開く… |
+| `share` | 選択した項目を macOS の共有画面で開く。AirDrop などの共有先を選べる |
 | `preview` | 設定したクイックプレビューを開閉 |
 | `copy` | ファイルをコピーする |
 | `copy_path` | パスをコピー |

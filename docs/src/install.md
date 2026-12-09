@@ -1,6 +1,18 @@
 # この Mac にインストールする
 
-**macOS 14 以降**の Mac で使えます。ビルド済みの `dimhop.app` には rclone と Finder 用の機能拡張が入っています。
+ビルド済みの `dimhop.app` には Finder 拡張と rclone が入っています。
+
+| 同梱物 | 最低 OS の宣言値（Intel・Apple Silicon 共通） |
+| --- | --- |
+| dimhop 本体・Finder 拡張 | macOS 14 |
+| rclone v1.76.0 | macOS 26 |
+
+macOS 14・15 でのリモート同期は未検証です。その OS に対応する rclone を別途用意した場合は、設定ファイルの既存の `[general]` に実行ファイルの絶対パスを指定できます。
+
+```toml
+[general]
+rclone_path = "/usr/local/bin/rclone"
+```
 
 ## ビルド済みのアプリを使う
 
@@ -26,7 +38,7 @@ Swift 6.1 以上の Xcode または Command Line Tools が必要です。初回�
 | 通常 | `open -R dist/dimhop.app` |
 | `dist/dimhop.app` が起動中 | `open -R dist/dimhop-update.zip` |
 
-この Mac 向けのビルドにはローカル用の署名が付きます。Apple Silicon と Intel の両方に配布するビルドは `./Scripts/build-app.sh release universal` です。
+Apple Silicon と Intel の両方に対応するビルドは `./Scripts/build-app.sh release universal` です。既定ではローカル用の署名が付きます。一般配布用に Developer ID で署名するには `DIMHOP_SIGN_IDENTITY` を指定し、ビルド後に公証を行います。[Apple の公証手順](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
 ## Finder からも NAS を開く
 
@@ -40,5 +52,6 @@ Swift 6.1 以上の Xcode または Command Line Tools が必要です。初回�
 | --- | --- |
 | ローカル・iCloud Drive の閲覧、画像・動画のプレビュー | dimhop.app |
 | SFTP・SMB・FTPS | dimhop.app と接続先の設定 |
-| NFS・rsync | macOS 付属のクライアントと接続先の設定 |
+| NFS | dimhop.app、macOS の NFS マウント機能、接続先の設定 |
+| rsync | dimhop.app、macOS の rsync、接続先の設定 |
 | `z` でよく使うフォルダへジャンプ | zoxide |

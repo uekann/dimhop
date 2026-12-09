@@ -206,7 +206,7 @@ final class DimhopApplication: NSObject, NSApplicationDelegate, NSMenuItemValida
 
         let file = menu("ファイル", "File")
         add(file, [[.newWindow, .newTab, .newFolder, .newFile], [.open, .openWith, .openInNewTab, .openInOtherPane, .closeTab],
-                   [.info, .preview, .download, .extract, .duplicate, .rename, .revealInFinder, .trash], [.keepLocal, .emptyTrash, .eject]])
+                   [.info, .preview, .share, .download, .extract, .duplicate, .rename, .revealInFinder, .trash], [.keepLocal, .emptyTrash, .eject]])
         file.addItem(systemItem(tr("保存", "Save"), #selector(saveEditor), key: "s", target: self))
         let edit = menu("編集", "Edit")
         edit.addItem(systemItem(tr("取り消す", "Undo"), Selector(("undo:")), key: "z"))

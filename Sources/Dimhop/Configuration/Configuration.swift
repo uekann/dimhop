@@ -7,14 +7,37 @@ func tr(_ japanese: String, _ english: String) -> String {
 }
 
 struct DimhopError: LocalizedError {
+    enum Recovery: Sendable {
+        case fullDiskAccess
+
+        var settingsURL: URL {
+            switch self {
+            case .fullDiskAccess:
+                return URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles")!
+            }
+        }
+    }
+
     let message: String
-    init(_ message: String) { self.message = message }
+    let recovery: Recovery?
+    init(_ message: String, recovery: Recovery? = nil) {
+        self.message = message
+        self.recovery = recovery
+    }
     var errorDescription: String? { message }
 }
 
 extension Bundle {
-    static let dimhopResources = Bundle.main.url(forResource: "Dimhop_Dimhop", withExtension: "bundle")
-        .flatMap { Bundle(url: $0) } ?? .module
+    static let dimhopResources: Bundle = {
+        if let url = Bundle.main.url(forResource: "Dimhop_Dimhop", withExtension: "bundle"), let bundle = Bundle(url: url) {
+            return bundle
+        }
+        #if DIMHOP_APP_BUNDLE
+        preconditionFailure("The app is missing its Dimhop_Dimhop resource bundle.")
+        #else
+        return .module
+        #endif
+    }()
 }
 
 extension URL {

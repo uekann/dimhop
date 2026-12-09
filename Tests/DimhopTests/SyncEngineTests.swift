@@ -1416,6 +1416,47 @@ func interruptedUploadResumesWithTheRemainingFiles(_ reason: String) async throw
     try await waitFor { sync.remotePath(later.appending(path: "Child.txt")) }
 }
 
+@Test @MainActor func sharingResolvesTheWholeSelectionBeforePresentingThePicker() async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanUp() }
+    let fm = FileManager.default
+    let folder = fixture.remote.appending(path: "旅行")
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    let plain = fixture.root.appending(path: "local.txt")
+    let photo = "photo #1.txt"
+    for file in [plain, folder.appending(path: photo), fixture.remote.appending(path: photo)] {
+        try Data(file.lastPathComponent.utf8).write(to: file)
+    }
+    let profile = fixture.engine.profile
+    let config = Configuration(general: .init(zoxide_path: "/usr/bin/true", icloud_path: fixture.remote.path), remote: [profile])
+    let sync = SyncCoordinator(stateDirectory: fixture.engine.stateDirectory)
+    sync.configure(config)
+    defer { sync.stopSync(profile.id) }
+    let model = BrowserModel()
+    model.connect(config, sync: sync, at: fixture.local)
+    let remoteFile = BrowserItem(url: fixture.local.appending(path: photo), directory: false, remoteOnly: true, managed: true)
+    let remoteFolder = BrowserItem(url: fixture.local.appending(path: folder.lastPathComponent), directory: true, remoteOnly: true, managed: true)
+    try await waitForSyncState("remote files listed") { sync.remotePath(remoteFile.url) && sync.remotePath(remoteFolder.url) }
+    #expect(!fm.fileExists(atPath: remoteFile.url.path))
+    #expect(!fm.fileExists(atPath: remoteFolder.url.path))
+    var presentations = 0
+    try await model.share([remoteFolder, .init(url: plain, directory: false), remoteFile]) { urls in
+        presentations += 1
+        #expect(urls.map(\.path) == [remoteFolder.url.path, plain.path, remoteFile.url.path])
+        let nestedBytes = try Data(contentsOf: urls[0].appending(path: photo))
+        let fileBytes = try Data(contentsOf: urls[2])
+        #expect(nestedBytes == Data(photo.utf8))
+        #expect(fileBytes == Data(photo.utf8))
+        #expect(!sync.transfers.contains { $0.key.hasPrefix("download/") && $0.value.cancellable })
+    }
+    let missing = BrowserItem(url: fixture.local.appending(path: "absent"), directory: false, remoteOnly: true, managed: true)
+    await #expect(throws: (any Error).self) {
+        try await model.share([remoteFile, missing]) { _ in presentations += 1 }
+    }
+    try await model.share([]) { _ in presentations += 1 }
+    #expect(presentations == 1)
+}
+
 @Test @MainActor func crossRemoteCutKeepsTheSourceUntilTheDestinationUploads() async throws {
     let fixture = try Fixture()
     defer { fixture.cleanUp() }
@@ -1911,12 +1952,12 @@ func residentICloudFixtureHasASynchronizedFolderBadge() throws {
     defer { f.cleanUp() }
     let fm = FileManager.default
     var nas = Configuration.Remote(id: "nas", type: .icloud, remote_path: "nas", backingRoot: f.local.appending(path: "nas"))
-    var ovh = Configuration.Remote(id: "ovh", type: .icloud, remote_path: "ovh", backingRoot: f.local.appending(path: "ovh"))
-    for path in ["nas/Photos", "nas/Untouched/Deep", "ovh/Documents"] {
+    var archive = Configuration.Remote(id: "archive", type: .icloud, remote_path: "archive", backingRoot: f.local.appending(path: "archive"))
+    for path in ["nas/Photos", "nas/Untouched/Deep", "archive/Documents"] {
         try fm.createDirectory(at: f.remote.appending(path: path), withIntermediateDirectories: true)
     }
     try Data([42]).write(to: f.remote.appending(path: "nas/Photos/image.jpg"))
-    try Data([7]).write(to: f.remote.appending(path: "ovh/Documents/note.txt"))
+    try Data([7]).write(to: f.remote.appending(path: "archive/Documents/note.txt"))
     let environment = ProcessInfo.processInfo.environment
     if let port = environment["DIMHOP_TEST_PROVIDER_SMB_PORT"] {
         nas.type = .smb
@@ -1925,29 +1966,29 @@ func residentICloudFixtureHasASynchronizedFolderBadge() throws {
         nas.auth = .guest
         nas.port = try #require(Int(port))
         nas.remote_path = "DIMHOP"
-        ovh.type = .sftp
-        ovh.host = "127.0.0.1"
-        ovh.port = try #require(environment["DIMHOP_TEST_PROVIDER_SFTP_PORT"].flatMap(Int.init))
-        ovh.user = "fixture"
-        ovh.auth = .key
-        ovh.key_file = try #require(environment["DIMHOP_TEST_PROVIDER_SFTP_KEY"])
-        ovh.known_hosts = try #require(environment["DIMHOP_TEST_PROVIDER_SFTP_HOSTS"])
-        ovh.remote_path = ""
+        archive.type = .sftp
+        archive.host = "127.0.0.1"
+        archive.port = try #require(environment["DIMHOP_TEST_PROVIDER_SFTP_PORT"].flatMap(Int.init))
+        archive.user = "fixture"
+        archive.auth = .key
+        archive.key_file = try #require(environment["DIMHOP_TEST_PROVIDER_SFTP_KEY"])
+        archive.known_hosts = try #require(environment["DIMHOP_TEST_PROVIDER_SFTP_HOSTS"])
+        archive.remote_path = ""
     }
-    let settings = Configuration(general: .init(icloud_path: f.remote.path), remote: [nas, ovh])
+    let settings = Configuration(general: .init(icloud_path: f.remote.path), remote: [nas, archive])
     let catalogs = f.engine.stateDirectory.appending(path: "Provider")
     var old = ProviderCatalog(identity: "previous NAS address")
     let oldRoot = old.apply(["Photos": .folder, "Removed": .folder], in: "", complete: true)
     try old.save(catalogs.appending(path: "nas.json"))
-    var steady = ProviderCatalog(identity: ovh.identity(icloud: settings.iCloud))
+    var steady = ProviderCatalog(identity: archive.identity(icloud: settings.iCloud))
     let documents = try #require(steady.apply(["Documents": .folder], in: "", complete: true).first)
-    try steady.save(catalogs.appending(path: "ovh.json"))
+    try steady.save(catalogs.appending(path: "archive.json"))
 
     let sync = SyncCoordinator(stateDirectory: f.engine.stateDirectory)
     sync.configure(settings)
-    defer { sync.stopSync(nas.id); sync.stopSync(ovh.id) }
+    defer { sync.stopSync(nas.id); sync.stopSync(archive.id) }
     try await waitForSyncState("both inventories are visible to dimhop") {
-        sync.files(for: nas)["Photos"] != nil && sync.files(for: ovh)["Documents"] != nil
+        sync.files(for: nas)["Photos"] != nil && sync.files(for: archive)["Documents"] != nil
     }
     let working = try await sync.providerRequest(.init(.list, domain: nas.id, id: "working-set"), transaction: f.root)
     #expect(Set(working.entries.map(\.name)) == ["Photos", "Untouched"])
@@ -1973,19 +2014,19 @@ func residentICloudFixtureHasASynchronizedFolderBadge() throws {
     }
     let root = try await sync.providerRequest(.init(.list, domain: nas.id, id: "root"), transaction: f.root)
     #expect(root.entries.first { $0.name == "Photos" }?.id == photos.id)
-    let other = try await sync.providerRequest(.init(.list, domain: ovh.id, id: "working-set"), transaction: f.root)
+    let other = try await sync.providerRequest(.init(.list, domain: archive.id, id: "working-set"), transaction: f.root)
     #expect(other.entries == [documents] && other.reset == nil)
     #expect(try Data(contentsOf: nas.root.appending(path: "Photos/image.jpg")) == Data([42]))
-    let ovhFile = ovh.root.appending(path: "Documents/note.txt")
-    _ = try await sync.materialize(ovhFile)
-    let version = try #require(sync.files(for: ovh)["Documents/note.txt"])
-    let published = try sync.providerEntries(for: ["Documents/note.txt": version], in: ovh)
+    let archiveFile = archive.root.appending(path: "Documents/note.txt")
+    _ = try await sync.materialize(archiveFile)
+    let version = try #require(sync.files(for: archive)["Documents/note.txt"])
+    let published = try sync.providerEntries(for: ["Documents/note.txt": version], in: archive)
     let note = try #require(published["Documents/note.txt"])
-    let listing = try await sync.providerRequest(.init(.list, domain: ovh.id, id: documents.id), transaction: f.root)
+    let listing = try await sync.providerRequest(.init(.list, domain: archive.id, id: documents.id), transaction: f.root)
     #expect(listing.entries == [note])
-    let next = f.root.appending(path: "ovh-read")
+    let next = f.root.appending(path: "archive-read")
     try fm.createDirectory(at: next, withIntermediateDirectories: true)
-    _ = try await sync.providerRequest(.init(.fetch, domain: ovh.id, id: note.id, version: note.contentVersion), transaction: next)
+    _ = try await sync.providerRequest(.init(.fetch, domain: archive.id, id: note.id, version: note.contentVersion), transaction: next)
     #expect(try Data(contentsOf: next.appending(path: "output")) == Data([7]))
 }
 

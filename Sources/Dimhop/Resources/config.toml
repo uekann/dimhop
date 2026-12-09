@@ -190,6 +190,7 @@ toggle_status_bar = ["Cmd+/"]
 
 # 必要な操作にキーを指定してください。例: upload_now = ["Cmd+Ctrl+U"]
 # extract = []
+# share = []
 # upload_now = []
 # remove_local_copy = []
 # keep_local = []

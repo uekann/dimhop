@@ -55,7 +55,7 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
     var onFocus: (() -> Void)?
     var onOpen: ((BrowserItem) -> Void)?
     var onChange: (() -> Void)?
-    var onError: ((String) -> Void)?
+    var onError: ((DimhopError) -> Void)?
     var onMenu: ((BrowserItem?) -> NSMenu)?
 
     override func loadView() {
@@ -286,9 +286,9 @@ final class FilePane: NSViewController, NSTableViewDataSource, NSTableViewDelega
 
     private func render() {
         if !isViewLoaded { return }
-        if let error = model.error {
-            model.error = nil
-            onError?(error)
+        if let issue = model.issue {
+            model.issue = nil
+            onError?(issue)
         }
         rendering = true
         let sort = model.sort

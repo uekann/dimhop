@@ -25,7 +25,7 @@ if [[ -z "${DEVELOPER_DIR:-}" && "$developer" == */CommandLineTools && -d "$xcod
 fi
 
 # The AppKit terminal uses Core Graphics. Command Line Tools can build it without the optional Metal compiler.
-build_options=(-c "$configuration")
+build_options=(-c "$configuration" -Xswiftc -DDIMHOP_APP_BUNDLE)
 if ! xcrun metal --version >/dev/null 2>&1; then
     build_options+=(--build-system native)
 fi
@@ -38,6 +38,10 @@ for arch in "${architectures[@]}"; do
     # Swift Build uses the same Products directory for successive architectures.
     mkdir "$stage/$arch"
     install -m 755 "$bin/dimhop" "$bin/DimhopFileProvider" "$stage/$arch/"
+    if [[ "$configuration" == release ]]; then
+        # The Mach-O debug map records the build machine's absolute object paths.
+        xcrun strip -S "$stage/$arch/dimhop" "$stage/$arch/DimhopFileProvider"
+    fi
 done
 install_product() {
     local product="$1" target="$2"
@@ -61,6 +65,21 @@ provider="$app/Contents/PlugIns/DimhopFileProvider.appex"
 mkdir -p "$provider/Contents/MacOS"
 install_product DimhopFileProvider "$provider/Contents/MacOS/DimhopFileProvider"
 cp "$root/Scripts/FileProvider-Info.plist" "$provider/Contents/Info.plist"
+if [[ "$configuration" == release ]]; then
+    # SwiftPM resource accessors and linker debug maps can both embed checkout paths.
+    python3 - "$root" "$app/Contents/MacOS/dimhop" "$provider/Contents/MacOS/DimhopFileProvider" <<'PY'
+import os
+from pathlib import Path
+import sys
+
+directories = [Path(sys.argv[1]), Path.home()]
+prefixes = [os.fsencode(str(path) + "/") for path in directories if path.parent != path]
+for binary in map(Path, sys.argv[2:]):
+    data = binary.read_bytes()
+    if any(prefix in data for prefix in prefixes):
+        raise SystemExit(f"{binary.name} contains an absolute path from the build machine")
+PY
+fi
 identity="${DIMHOP_SIGN_IDENTITY:--}"
 plutil -create xml1 "$stage/provider.entitlements"
 plutil -insert 'com\.apple\.security\.app-sandbox' -bool YES "$stage/provider.entitlements"
@@ -83,7 +102,7 @@ exit(running ? 1 : 0)
 SWIFT
     then
         archive="$root/dist/dimhop-update.zip"
-        ditto -c -k --keepParent "$app" "$stage/update.zip"
+        ditto -c -k --keepParent --norsrc --noextattr --noqtn "$app" "$stage/update.zip"
         mv -f "$stage/update.zip" "$archive"
         printf 'The running app is still in place. Quit dimhop before installing the update.\n%s\n' "$archive"
         exit 0

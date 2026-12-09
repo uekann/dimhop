@@ -14,7 +14,7 @@ macOS 14 以降に対応します。**ビルド済みの場合**は、起動中�
 
 最後に `dist/dimhop.app`、そのアプリが起動中なら `dist/dimhop-update.zip` のパスが表示されます。
 
-SFTP・SMB・FTPS 用の rclone をアプリに同梱しています。NFS・rsync は macOS のクライアントを使います。
+SFTP・SMB・FTPS は同梱の rclone を使います。NFS は macOS がマウントし、その上のファイルを rclone が転送します。rsync 接続には macOS の rsync を使います。同梱 rclone が宣言する最低 OS は macOS 26 です。14・15 でのリモート同期は未検証です。[対応 OS と rclone の指定方法](docs/src/install.md)
 
 ## 使い方
 
@@ -41,5 +41,7 @@ SFTP・SMB・FTPS 用の rclone をアプリに同梱しています。NFS・rsy
 - **サイドバーの描画テスト**は画面収録を許可したターミナルで `DIMHOP_TEST_SIDEBAR_COMPOSITING=1 ./Scripts/test.sh --filter sidebarComposites` を実行します。
 
 rclone のバージョンと SHA-256 は `Scripts/bundle-rclone.py` で固定しています。ビルド時に取得・検証し、再ビルドでもキャッシュを検証します。更新時は公式の署名付き `SHA256SUMS` を照合します。配布物の `Contents/Resources/Licenses/rclone.txt` に MIT ライセンス、Go・依存ライブラリの表記、対応ソースへのリンクがあります。[rclone のリリース署名](https://rclone.org/release_signing/) · [ライセンス](https://rclone.org/licence/)
+
+SwiftTerm、TOMLDecoder、同梱フォントのライセンスは `Contents/Resources/Dimhop_Dimhop.bundle/` にあります。一般配布向けの公証はビルドスクリプトとは別に行います。[Apple の公証手順](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
 [開発要件](REQUIREMENTS.md) · [実装の UML](docs/src/architecture.md)
