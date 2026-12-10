@@ -1,4 +1,4 @@
-"""Exercise the live reviewer against a docs-only regression in a disposable repository."""
+"""Exercise the live reviewer in both directions in a disposable repository."""
 
 import os
 from pathlib import Path
@@ -24,14 +24,17 @@ with TemporaryDirectory() as folder:
     guide.write_text("# 同期の設定\n")
     git("add", ".")
     git("commit", "-qm", "Fixture")
-    for seconds, expected_exit in [(30, 0), (90, 1)]:
-        guide.write_text(f"# 同期の設定\n\n配布時の既定値は `interval_seconds = {seconds}` です。\n")
-        git("commit", "-qam", f"Document {seconds}")
-        summary = repo / f"summary-{seconds}.md"
+    for documented, implemented in [(30, 30), (90, 30), (90, 90), (90, 15)]:
+        guide.write_text(f"# 同期の設定\n\n配布時の既定値は `interval_seconds = {documented}` です。\n")
+        code.write_text(f"[sync]\ninterval_seconds = {implemented}\n")
+        git("commit", "-qam", f"Documented {documented}, implemented {implemented}")
+        expected_exit = int(documented != implemented)
+        summary = repo / f"summary-{documented}-{implemented}.md"
         result = subprocess.run([sys.executable, reviewer, "HEAD^"], cwd=repo,
                                 env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary)})
         if result.returncode != expected_exit or not summary.exists():
-            sys.exit(f"Expected exit {expected_exit} for documented value {seconds}; got {result.returncode}")
-        if expected_exit and any(value not in summary.read_text() for value in ("README.md", "config.toml", "90", "30")):
+            sys.exit(f"Expected exit {expected_exit} for {documented}/{implemented}; got {result.returncode}")
+        evidence = ("README.md", "config.toml", str(documented), str(implemented))
+        if expected_exit and any(value not in summary.read_text() for value in evidence):
             sys.exit("The inconsistent result did not identify the conflicting document and implementation values")
-        print(f"Documented {seconds}, implemented 30: expected review result verified", flush=True)
+        print(f"Documented {documented}, implemented {implemented}: expected review result verified", flush=True)

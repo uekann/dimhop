@@ -14,6 +14,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: macos-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: macOS tests
@@ -30,7 +34,7 @@ jobs:
       - name: Build the Universal app with the bundled rclone
         run: ./Scripts/build-app.sh release universal
       - name: Run the Swift suite
-        run: ./Scripts/test.sh --no-parallel
+        run: ./.github/scripts/test-macos.sh
       - name: Build the Japanese guide
         run: mdbook build docs
       - name: Package and verify the Universal app

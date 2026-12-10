@@ -38,7 +38,7 @@ SFTP・SMB・FTPS は同梱の rclone を使います。NFS は macOS がマウ�
 
 ### PR とリリース
 
-開発先は `main` です。PR を出すと **macOS tests** が Universal アプリをビルドし、Swift テスト、ガイドの生成、配布 ZIP の展開・署名・同梱物を検査します。**Documentation consistency** は Actions 上の Qwen3 が変更箇所と関連するガイド・実装を照合します。指摘があるとマージは止まり、チェックの **Summary** に該当箇所が表示されます。
+開発先は `main` です。PR を出すと **macOS tests** が Universal アプリをビルドし、一時 SFTP 共有を使った Swift テスト、ガイドの生成、配布 ZIP の展開・署名・同梱物を検査します。**Documentation consistency** は Actions 上の Qwen3 が変更箇所と関連するガイド・実装を照合します。指摘があるとマージは止まり、チェックの **Summary** に該当箇所が表示されます。
 
 1. 配布する版の `CFBundleShortVersionString` と `CFBundleVersion` を `Scripts/Info.plist` と `Scripts/FileProvider-Info.plist` で揃え、`main` に反映します。
 2. GitHub で **base を `release`、compare を `main`** にした PR を作り、チェックが通ったらマージします。
