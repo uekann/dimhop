@@ -10,6 +10,7 @@ let package = Package(
         .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", exact: "1.19.0")
     ],
     targets: [
+        .systemLibrary(name: "CRemoveFile"),
         .target(name: "DimhopCore"),
         .target(name: "ProviderBridge"),
         .executableTarget(name: "DimhopFileProvider", dependencies: ["ProviderBridge"],
@@ -17,6 +18,7 @@ let package = Package(
         .executableTarget(
             name: "Dimhop",
             dependencies: [
+                "CRemoveFile",
                 "ProviderBridge",
                 "DimhopCore",
                 .product(name: "TOMLDecoder", package: "TOMLDecoder"),
