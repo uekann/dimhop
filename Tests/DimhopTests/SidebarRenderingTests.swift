@@ -2,6 +2,55 @@ import AppKit
 import Testing
 @testable import Dimhop
 
+@Test @MainActor func sidebarFillsTheLeadingColumnIncludingTheTitlebar() async throws {
+    let root = URL.temporaryDirectory.appending(path: "dimhop-sidebar-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let settings = root.appending(path: "config.toml")
+    try Data("[sidebar]\nvisible = true\ntranslucent = true".utf8).write(to: settings)
+    let app = DimhopApplication(configuration: .init(file: settings), sync: .init(stateDirectory: root))
+    let browser = BrowserWindow(application: app, directory: root, layout: .single)
+    let window = try #require(browser.window)
+    let split = try #require(window.contentViewController as? NSSplitViewController)
+    let sidebar = split.splitViewItems[0].viewController.view
+    let rows = try #require(sidebar.subviews.compactMap { $0 as? NSScrollView }.first)
+    let controls = try #require(window.standardWindowButton(.zoomButton))
+    let history = try #require(window.toolbar?.items.first { $0.itemIdentifier.rawValue == "Navigation" }?.view)
+    let toggle = try #require(window.toolbar?.items.first { $0.itemIdentifier.rawValue == Action.toggleSidebar.rawValue })
+    window.setFrame(NSRect(x: 0, y: 0, width: 820, height: 460), display: false)
+
+    window.orderFront(nil)
+    defer { window.orderOut(nil) }
+    for width: CGFloat in [215, 290] {
+        split.splitViewItems[0].minimumThickness = width
+        split.splitView.setPosition(width, ofDividerAt: 0)
+        split.view.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        let column = sidebar.convert(sidebar.bounds, to: nil)
+        let content = split.view.convert(split.view.bounds, to: nil)
+        #expect(abs(column.minX - content.minX) < 1)
+        #expect(abs(column.minY - content.minY) < 1)
+        #expect(abs(column.maxY - content.maxY) < 1)
+        #expect(abs(column.width - width) < 1)
+        #expect(column.contains(controls.convert(controls.bounds, to: nil)))
+        #expect(abs(rows.convert(rows.bounds, to: nil).maxY - window.contentLayoutRect.maxY) < 1)
+        #expect(history.convert(history.bounds, to: nil).minX >= column.maxX)
+    }
+    let frame = window.frame
+    #expect(browser.validateToolbarItem(toggle))
+    let action = try #require(toggle.action)
+    let sent = NSApp.sendAction(action, to: toggle.target, from: toggle)
+    #expect(sent)
+    try await Task.sleep(for: .milliseconds(350))
+    #expect(!browser.sidebarVisible)
+    let sentAgain = NSApp.sendAction(action, to: toggle.target, from: toggle)
+    #expect(sentAgain)
+    try await Task.sleep(for: .milliseconds(350))
+    #expect(browser.sidebarVisible)
+    #expect(window.frame == frame)
+    withExtendedLifetime(app) {}
+}
+
 @Test(.enabled(if: ProcessInfo.processInfo.environment["DIMHOP_TEST_SIDEBAR_COMPOSITING"] == "1"))
 @MainActor func sidebarCompositesTheBackdropWhileTabsAndFilesStayOpaque() async throws {
     try #require(CGPreflightScreenCaptureAccess(), "Screen recording access is required for the display test.")
@@ -138,6 +187,11 @@ import Testing
             let largestStep = zip(colors, colors.dropFirst()).map(difference).max() ?? 0
             #expect(largestStep < 0.02, "Unexpected horizontal line in the sidebar.")
             #expect(try difference(controls, pixel(bitmap, x, lastRow.midY)) < 0.03, "The controls should share the sidebar material.")
+            // An inset panel leaves a vertical border in the empty area below the last row on Tahoe.
+            let emptyY = frame.minY + 35
+            let columns = stride(from: frame.minX + 3, through: x, by: backdrop.frame.width / CGFloat(bitmap.pixelsWide))
+            let emptyColors = try columns.map { try pixel(bitmap, $0, emptyY) }
+            #expect((zip(emptyColors, emptyColors.dropFirst()).map(difference).max() ?? 0) < 0.02)
         } else {
             let directory = try #require(window.toolbar?.items.first { $0.itemIdentifier.rawValue == "Directory" }?.view)
             let title = window.convertToScreen(directory.convert(directory.bounds, to: nil))
