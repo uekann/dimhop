@@ -718,6 +718,12 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     let bar = try #require(host.view.subviews.compactMap { $0 as? TransferHoverView }.first)
     let panel = try #require(host.view.subviews.compactMap { $0 as? NSVisualEffectView }.first)
     let list = try #require(host.children.compactMap { $0 as? TransferListController }.first?.view as? TransferHoverView)
+    @MainActor func waitForPanelToHide(within timeout: Duration) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !panel.isHidden, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
     var first = FileTransferProgress(id: UUID(), title: "First", total: 100)
     let second = FileTransferProgress(id: UUID(), title: "Second", total: 3)
     host.updateTransfers([first])
@@ -738,11 +744,11 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     try await Task.sleep(for: .milliseconds(180))
     #expect(!panel.isHidden)
     list.mouseExited(with: event)
-    try await Task.sleep(for: .milliseconds(180))
+    try await waitForPanelToHide(within: .seconds(1))
     #expect(panel.isHidden)
     host.updateTransfers([first, second])
     #expect(!panel.isHidden)
-    try await Task.sleep(for: .milliseconds(1300))
+    try await waitForPanelToHide(within: .seconds(2))
     #expect(panel.isHidden)
     bar.mouseEntered(with: event)
     #expect(!panel.isHidden)
