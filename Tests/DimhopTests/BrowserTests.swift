@@ -847,6 +847,12 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     return nil
 }
 
+@MainActor private func layoutTestFrame(_ width: CGFloat, _ height: CGFloat, on screen: NSScreen) -> NSRect {
+    // WindowServer limits window height to the usable area, including on a CI virtual display.
+    let visible = screen.visibleFrame.insetBy(dx: 8, dy: 8)
+    return NSRect(x: visible.minX, y: visible.minY, width: width, height: min(height, floor(visible.height)))
+}
+
 @Test @MainActor func narrowMovieTabKeepsWindowSizeAndCentersTheVideo() async throws {
     let sample = try #require(Bundle.module.url(forResource: "landscape", withExtension: "mp4"))
     let root = URL.temporaryDirectory.appending(path: "dimhop-video-layout-" + UUID().uuidString)
@@ -859,7 +865,8 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
     let browser = BrowserWindow(application: app, directory: root, layout: .single)
     let window = try #require(browser.window)
     defer { window.close(); withExtendedLifetime(app) {} }
-    window.setFrame(NSRect(x: 40, y: 45, width: 770, height: 850), display: true)
+    let screen = try #require(window.screen ?? NSScreen.main)
+    window.setFrame(layoutTestFrame(770, 850, on: screen), display: true)
     window.orderBack(nil)
     let before = window.frame
     let deadline = ContinuousClock.now + .seconds(8)
@@ -873,7 +880,7 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
         try await Task.sleep(for: .milliseconds(20))
     }
     let player = try #require(playerView(in: preview.view))
-    for size in [before.size, NSSize(width: 600, height: 780), NSSize(width: 960, height: 530)] {
+    for size in [before.size, layoutTestFrame(600, 780, on: screen).size, layoutTestFrame(960, 530, on: screen).size] {
         if size != before.size { window.setFrame(NSRect(origin: before.origin, size: size), display: true) }
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(window.frame.size == size)
@@ -916,7 +923,8 @@ func builtinEditorFillsTheViewportAndKeepsTheWindowFrame(longLog: Bool, split: B
     while !browser.model.items.contains(where: { $0.id == file.path }), ContinuousClock.now < deadline {
         try await Task.sleep(for: .milliseconds(20))
     }
-    let tiled = NSRect(x: 40, y: 45, width: wide ? 1200 : 770, height: 850)
+    let screen = try #require(window.screen ?? NSScreen.main)
+    let tiled = layoutTestFrame(wide ? 1200 : 770, 850, on: screen)
     window.setFrame(tiled, display: true)
     window.contentView?.layoutSubtreeIfNeeded()
     let before = window.frame
@@ -930,7 +938,8 @@ func builtinEditorFillsTheViewportAndKeepsTheWindowFrame(longLog: Bool, split: B
     #expect(browser.currentTab.displaysOnlyMedia == !wide, "Window \(before.size), workspace width \(availableWidth)")
     #expect(browser.sidebarVisible)
     #expect(editor.textView.string == contents)
-    for size in [before.size, NSSize(width: wide ? 1050 : 615, height: 740), NSSize(width: 920, height: 550)] {
+    for size in [before.size, layoutTestFrame(wide ? 1050 : 615, 740, on: screen).size,
+                 layoutTestFrame(920, 550, on: screen).size] {
         if size != before.size { window.setFrame(NSRect(origin: before.origin, size: size), display: true) }
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(window.frame.size == size)
