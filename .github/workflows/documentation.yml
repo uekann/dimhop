@@ -1,0 +1,47 @@
+name: Documentation
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: Documentation consistency
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Start the local Qwen3 model
+        env:
+          MODEL_URL: https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+          MODEL_SHA256: 3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597
+          LLAMA_SERVER: ghcr.io/ggml-org/llama.cpp@sha256:d72b6796bdb07975d17bf13664cec542bae6da2a564ec9bd0d4c36827ce5ded9
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --location --silent --show-error --retry 3 --max-time 600 "$MODEL_URL" -o doc-review.gguf
+          echo "$MODEL_SHA256  doc-review.gguf" | sha256sum --check
+          docker run --detach --name doc-review --publish 127.0.0.1:8080:8080 \
+            --mount "type=bind,src=$RUNNER_TEMP/doc-review.gguf,dst=/model.gguf,readonly" \
+            "$LLAMA_SERVER" --model /model.gguf --alias doc-review --host 0.0.0.0 \
+            --port 8080 --ctx-size 16384 --parallel 1 --threads "$(nproc)"
+          curl --silent --show-error --fail --retry 40 --retry-delay 2 --retry-all-errors \
+            --max-time 3 --retry-max-time 100 http://127.0.0.1:8080/health
+      - name: Test reviewer changes against matching and contradictory guides
+        run: |
+          if ! git diff --quiet HEAD^1 HEAD -- .github/scripts/ .github/workflows/documentation.yml; then
+            python3 .github/scripts/test-doc-review.py
+          fi
+      - name: Compare the PR with the resulting guide and source
+        run: python3 .github/scripts/review-docs.py HEAD^1
+      - name: Show model diagnostics on failure
+        if: failure()
+        run: docker logs --tail 30 doc-review

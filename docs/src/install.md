@@ -16,6 +16,8 @@ rclone_path = "/usr/local/bin/rclone"
 
 ## ビルド済みのアプリを使う
 
+配布版は [GitHub Releases](https://github.com/uekann/dimhop/releases) から `dimhop-<バージョン>-universal.zip` を取得して展開します。ダウンロードを検証するときは、同じリリースの `SHA256SUMS` を ZIP と同じフォルダに置き、そこで `shasum -a 256 -c SHA256SUMS` を実行します。現在の自動配布版は ad hoc 署名で、Apple の公証は受けていません。
+
 1. 起動中の dimhop を `⌘Q` で終了します。
 2. Finder でビルド時に表示されたファイルを選びます。`dimhop-update.zip` の場合は空のフォルダに移して展開します。**dimhop.app** を `⌘C` でコピーします。
 3. `⇧⌘A` で「アプリケーション」を開き、`⌘V` で貼り付けます。
