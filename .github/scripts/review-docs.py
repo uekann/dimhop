@@ -30,7 +30,8 @@ Decide whether the CURRENT guide and CURRENT implementation demonstrably conflic
 If the guide says a limit is 8 and the resulting code sets it to 8, select consistent, even if the old
 code set it to 4. If the guide says 8 and the resulting code sets it to 4, select conflict.
 A feature explicitly removed from code and still promised by the guide is a conflict.
-An ambiguous excerpt, internal implementation detail or absence from a partial excerpt alone is insufficient."""
+Judge the two cited statements themselves. A section heading, ambiguous statement, internal implementation
+detail or absence from a partial excerpt alone is insufficient."""
 VERDICT = {"type": "object", "additionalProperties": False, "required": ["verdict"],
            "properties": {"verdict": {"type": "string", "enum": ["consistent", "conflict", "insufficient"]}}}
 
@@ -115,7 +116,14 @@ def patches(base):
         for name in paths:
             diff = git("diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv",
                        "--unified=2", base, "HEAD", "--", name)
-            for block in chunks(diff, 3400):
+            # For replacements the old literal is no longer evidence about the resulting behavior.
+            # Preserve explicit removals in deletion-only hunks so a stale guide can still be flagged.
+            display = []
+            for hunk in re.split(r"^@@[^\n]*\n", diff, flags=re.MULTILINE)[1:]:
+                lines = hunk.splitlines(keepends=True)
+                replaced = any(line.startswith("+") for line in lines)
+                display.extend(line for line in lines if not (replaced and line.startswith("-")))
+            for block in chunks("".join(display) or "(no textual change)", 3400):
                 if parts and size + len(block) > 3800:
                     yield role, parts
                     parts, size = [], 0
@@ -145,13 +153,16 @@ def request_review(batch, excerpts, role):
     sides = {"document": {}, "implementation": {}}
     blocks = []
 
-    def add(path, lines):
+    def add(path, lines, changed=False):
         side = category(path) or "implementation"
         citations = sides[side]
         prefix = "D" if side == "document" else "I"
         display = []
         for state, text in lines:
             if not text.strip():
+                continue
+            if (changed and state == "=") or re.fullmatch(r"\[[\w.-]+\]|#+ .+|[{}(),]+", text.strip()):
+                display.append(f"context {state} {text.strip()}")
                 continue
             key = f"{prefix}{len(citations) + 1}"
             citations[key] = (path, state, text.strip())
@@ -161,15 +172,13 @@ def request_review(batch, excerpts, role):
     for part in batch:
         add(part["path"], [(line[0] if line[0] != " " else "=", line[1:])
                            for line in part["diff"].splitlines() if line.startswith(("+", "-", " "))
-                           and not line.startswith(("+++ ", "--- "))])
+                           and not line.startswith(("+++ ", "--- "))], changed=True)
     for excerpt in excerpts:
         add(excerpt["path"], [("=", line) for line in excerpt["text"].splitlines()])
 
     evidence = {"changed_side": role, "excerpts": blocks}
-    if infer(SYSTEM, evidence, VERDICT, 40)["verdict"] != "conflict":
+    if infer(SYSTEM, evidence, VERDICT, 40)["verdict"] != "conflict" or not all(sides.values()):
         return []
-    if not all(sides.values()):
-        raise RuntimeError("The reviewer reported a conflict without evidence on both sides")
     properties = {name: {"type": "string", "enum": list(lines)} for name, lines in sides.items()}
     properties["reason"] = {"type": "string"}
     schema = {"type": "object", "additionalProperties": False, "required": ["findings"], "properties": {
@@ -180,8 +189,7 @@ def request_review(batch, excerpts, role):
     for finding in infer(CITE, evidence, schema, 650)["findings"]:
         doc, doc_state, doc_text = sides["document"][finding["document"]]
         code, code_state, code_text = sides["implementation"][finding["implementation"]]
-        pair = {"guide": [doc, doc_state, doc_text], "implementation": [code, code_state, code_text],
-                "context": [block for block in blocks if block["path"] in {doc, code}]}
+        pair = {"guide": [doc, doc_state, doc_text], "implementation": [code, code_state, code_text]}
         if infer(CONFIRM, pair, VERDICT, 40)["verdict"] == "conflict":
             confirmed.append({"document": doc, "doc_quote": doc_text, "implementation": code,
                               "code_quote": code_text, "reason": finding["reason"]})

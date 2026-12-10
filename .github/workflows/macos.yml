@@ -30,11 +30,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Install test and guide tools
-        run: brew install mdbook zoxide
+        run: brew install mdbook uv zoxide
       - name: Build the Universal app with the bundled rclone
         run: ./Scripts/build-app.sh release universal
       - name: Run the Swift suite
-        run: ./.github/scripts/test-macos.sh
+        run: uv run --isolated --no-project --python 3.13 --with asyncssh==2.24.2 python .github/scripts/test-macos.py
       - name: Build the Japanese guide
         run: mdbook build docs
       - name: Package and verify the Universal app
