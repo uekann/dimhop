@@ -2,6 +2,7 @@
 
 from collections import Counter
 import html
+from itertools import zip_longest
 import json
 import math
 import os
@@ -44,7 +45,7 @@ def category(name):
     if name in {"README.md", "REQUIREMENTS.md"} or (name.startswith("docs/") and path.suffix == ".md"):
         return "document"
     if (name == "Package.swift" or
-        (name.startswith(("Sources/", "Scripts/")) and path.suffix in {".swift", ".toml", ".sh", ".py", ".plist"}) or
+        (name.startswith(("Sources/", "Scripts/")) and path.suffix in {".swift", ".h", ".c", ".m", ".modulemap", ".toml", ".sh", ".py", ".plist"}) or
         name.startswith(".github/workflows/") and path.suffix in {".yml", ".yaml"}):
         return "implementation"
     return None
@@ -61,8 +62,9 @@ def chunks(text, limit):
 
 
 def terms(text):
-    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text).lower()
-    words = set(re.findall(r"[a-z][a-z0-9_]+|\d+(?:\.\d+)*", text))
+    words = {word.lower() for word in re.findall(r"[A-Za-z][A-Za-z0-9_]+", text)}
+    split = re.sub(r"([a-z])([A-Z])", r"\1 \2", text).lower()
+    words.update(re.findall(r"[a-z][a-z0-9_]+|\d+(?:\.\d+)*", split))
     for phrase in re.findall(r"[ぁ-ヿ一-鿿]+", text):
         words.update(phrase[i:i + 2] for i in range(len(phrase) - 1))
     return words
@@ -82,12 +84,30 @@ def index():
     return sections, weights
 
 
-def review_context(patch, sections, weights):
-    query = terms(patch)
-    ranked = sorted(sections, key=lambda s: sum(weights[t] for t in s[3] & query), reverse=True)
-    return [{"path": name, "text": body}
-            for kind in ("document", "implementation")
-            for _, name, body, _ in [row for row in ranked if row[0] == kind][:5]]
+def review_context(batch, sections, weights):
+    # Rank each changed file independently so a small setting change next to a long patch still gets evidence.
+    rankings = []
+    for part in [p for p in batch if category(p["path"])] or batch[:1]:
+        changes = "\n".join(line[1:] for line in part["diff"].splitlines()
+                            if line.startswith(("+", "-")) and not line.startswith(("+++", "---")))
+        query = terms(part["path"] + "\n" + changes)
+        anchors = terms(" ".join(re.findall(r"`([^`\n]+)`", changes)))
+        importance = {t: weights.get(t, 0) * (9 if t in anchors else 3 if t.isascii() else 1) for t in query}
+        rankings.append(sorted(sections, key=lambda s: sum(importance[t] for t in s[3] & query), reverse=True))
+    excerpts = []
+    for role in ("document", "implementation"):
+        selected = {}
+        for candidates in zip_longest(*[[s for s in ranks if s[0] == role] for ranks in rankings]):
+            for section in candidates:
+                if section is not None:
+                    _, path, body, _ = section
+                    selected[path, body] = {"path": path, "text": body}
+                if len(selected) == 5:
+                    break
+            if len(selected) == 5:
+                break
+        excerpts.extend(selected.values())
+    return excerpts
 
 
 def patches(base):
@@ -146,7 +166,7 @@ def main(base):
     sections, weights = index()
     issues, count = [], 0
     for count, batch in enumerate(patches(base), start=1):
-        excerpts = review_context("\n".join(part["path"] + "\n" + part["diff"] for part in batch), sections, weights)
+        excerpts = review_context(batch, sections, weights)
         try:
             findings = request_review(batch, excerpts)
         except ValueError as error:
@@ -154,6 +174,7 @@ def main(base):
         for finding in findings:
             if finding not in issues:
                 issues.append(finding)
+                print("Finding " + json.dumps(finding, ensure_ascii=False), flush=True)
         print(f"Reviewed change group {count} ({len(findings)} findings)", flush=True)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
         print(f"### ガイドと実装の照合\n\n差分を {count} 組に分けて照合しました。指摘は {len(issues)} 件です。", file=out)
