@@ -31,8 +31,8 @@ ditto -x -k "$stage/$archive" "$stage/verify"
 unpacked="$stage/verify/dimhop.app"
 codesign --verify --all-architectures --deep --strict "$unpacked"
 for binary in Contents/MacOS/dimhop Contents/MacOS/rclone "$provider/Contents/MacOS/DimhopFileProvider"; do
-    lipo -verify_arch arm64 "$unpacked/$binary"
-    lipo -verify_arch x86_64 "$unpacked/$binary"
+    lipo "$unpacked/$binary" -verify_arch arm64
+    lipo "$unpacked/$binary" -verify_arch x86_64
 done
 cmp "$root/LICENSE" "$unpacked/Contents/Resources/Licenses/dimhop.txt"
 cmp "$root/Sources/Dimhop/Resources/config.toml" "$unpacked/Contents/Resources/Dimhop_Dimhop.bundle/config.toml"
