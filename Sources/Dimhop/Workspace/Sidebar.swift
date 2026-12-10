@@ -55,7 +55,10 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
         scroll.drawsBackground = false
         scroll.documentView = outline
         // Extend the sidebar material under the window controls while keeping rows below the toolbar.
-        let surface = NSView()
+        let surface = NSVisualEffectView()
+        surface.material = .sidebar
+        surface.blendingMode = .withinWindow
+        surface.state = .active
         scroll.translatesAutoresizingMaskIntoConstraints = false
         surface.addSubview(scroll)
         NSLayoutConstraint.activate([

@@ -4,11 +4,12 @@ import QuickLookUI
 @MainActor
 final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSToolbarItemValidation, NSSearchFieldDelegate {
     private static let navigationItem = NSToolbarItem.Identifier("Navigation")
+    private static let sidebarToggle = NSToolbarItem.Identifier(Action.toggleSidebar.rawValue)
     private static let sidebarDivider = NSToolbarItem.Identifier("dimhop.SidebarDivider")
     private static let searchID = NSToolbarItem.Identifier("FolderSearch")
     private static let directoryID = NSToolbarItem.Identifier("Directory")
     private static let toolbarActions: [(action: Action, symbol: String)] = [
-        (.newTab, "plus.rectangle.on.rectangle"), (.newWindow, "macwindow.badge.plus"),
+        (.toggleSidebar, "sidebar.left"), (.newTab, "plus.rectangle.on.rectangle"), (.newWindow, "macwindow.badge.plus"),
         (.newFolder, "folder.badge.plus"), (.newFile, "doc.badge.plus"),
         (.splitRight, "rectangle.split.2x1"), (.splitDown, "rectangle.split.1x2"), (.closePane, "rectangle.split.2x1.slash"),
         (.toggleFileIcons, "photo.on.rectangle"), (.togglePathBar, "point.topleft.down.curvedto.point.bottomright.up"),
@@ -62,7 +63,9 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
          openSettings: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) {
         self.application = application
         self.openSettings = openSettings
-        sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebar)
+        // A system sidebar item puts its content inside an inset glass panel on Tahoe.
+        // Use a full-height split column so the sidebar can own the surface under the window controls.
+        sidebarItem = NSSplitViewItem(viewController: sidebar)
         let browser = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 950, height: 590),
                                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                backing: .buffered, defer: false)
@@ -91,7 +94,10 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         sidebarItem.maximumThickness = 335
         sidebarItem.isCollapsed = application.configuration.value.sidebar?.visible != true
         sidebarItem.canCollapse = true
-        sidebarItem.allowsFullHeightLayout = true
+        sidebarItem.canCollapseFromWindowResize = true
+        sidebarItem.isSpringLoaded = true
+        sidebarItem.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
+        sidebarItem.titlebarSeparatorStyle = .none
         let main = NSSplitViewItem(viewController: workspace)
         main.minimumThickness = 285
         container.addSplitViewItem(sidebarItem)
@@ -140,20 +146,31 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         searchItem.searchField.action = #selector(submitSearch)
         searchItem.searchField.setAccessibilityLabel(searchItem.toolTip ?? searchItem.label)
         window.toolbar = toolbar
-        if let index = toolbar.items.firstIndex(where: { $0.itemIdentifier == .sidebarTrackingSeparator }) {
-            toolbar.removeItem(at: index)
-            toolbar.insertItem(withItemIdentifier: Self.sidebarDivider, at: index)
-        }
+        Self.restoreSidebarToolbarItems(in: toolbar)
         toolbar.isVisible = true
     }
 
+    static func restoreSidebarToolbarItems(in toolbar: NSToolbar) {
+        for (previous, current) in [(NSToolbarItem.Identifier.toggleSidebar, sidebarToggle),
+                                    (.sidebarTrackingSeparator, sidebarDivider)] {
+            guard toolbar.items.contains(where: { $0.itemIdentifier == previous }) else { continue }
+            // AppKit may have inserted the new default in addition to the user's saved item.
+            if let added = toolbar.items.firstIndex(where: { $0.itemIdentifier == current }) {
+                toolbar.removeItem(at: added)
+            }
+            guard let index = toolbar.items.firstIndex(where: { $0.itemIdentifier == previous }) else { continue }
+            toolbar.removeItem(at: index)
+            toolbar.insertItem(withItemIdentifier: current, at: index)
+        }
+    }
+
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, Self.sidebarDivider, Self.navigationItem, Self.directoryID, Self.searchID, .space, .flexibleSpace]
+        [Self.sidebarDivider, Self.navigationItem, Self.directoryID, Self.searchID, .space, .flexibleSpace]
             + Self.toolbarActions.map { .init($0.action.rawValue) }
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, Self.sidebarDivider, Self.navigationItem, Self.directoryID, .flexibleSpace, Self.searchID]
+        [Self.sidebarToggle, Self.sidebarDivider, Self.navigationItem, Self.directoryID, .flexibleSpace, Self.searchID]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemID: NSToolbarItem.Identifier,
@@ -243,6 +260,9 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
 
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
         guard let action = Action(rawValue: item.itemIdentifier.rawValue) else { return true }
+        if action == .toggleSidebar {
+            item.toolTip = sidebarVisible ? tr("サイドバーを隠す", "Hide Sidebar") : action.title
+        }
         updateTool(item, action)
         return canPerform(action)
     }
@@ -865,7 +885,11 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             }
         case .toggleSidebar:
             restoreHiddenSidebar = false
-            container.toggleSidebar(nil)
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                sidebarItem.isCollapsed.toggle()
+            } else {
+                sidebarItem.animator().isCollapsed = !sidebarItem.isCollapsed
+            }
         case .togglePathBar:
             pathBarVisible.toggle()
             for tab in tabs { for pane in tab.panes { pane.showBars(path: pathBarVisible, status: statusBarVisible) } }
