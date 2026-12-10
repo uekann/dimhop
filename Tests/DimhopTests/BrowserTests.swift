@@ -670,6 +670,7 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
         let settings = root.appending(path: "config.toml")
         try """
         [sidebar]
+        visible = true
         [[sidebar.place]]
         name = "日本語のフォルダ名表示テスト"
         path = "\(root.path)"
@@ -698,7 +699,8 @@ private func withDirectory(_ body: (URL) throws -> Void) throws {
         browser.perform(.splitRight)
         controller.view.layoutSubtreeIfNeeded()
         #expect(window.toolbar === toolbar)
-        #expect(split.splitViewItems[0].minimumThickness >= 220)
+        let sidebar = try #require(split.splitViewItems.first?.viewController as? SidebarController)
+        #expect(sidebar.initialWidth >= 220 && abs(sidebar.view.frame.width - sidebar.initialWidth) <= 1)
         #expect(abs(split.view.convert(split.view.bounds, to: nil).maxY - window.contentView!.bounds.maxY) < 1)
         browser.openTab(at: root)
         controller.view.layoutSubtreeIfNeeded()
