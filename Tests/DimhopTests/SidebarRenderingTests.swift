@@ -2,6 +2,68 @@ import AppKit
 import Testing
 @testable import Dimhop
 
+@Test(arguments: [true, false]) @MainActor
+func sidebarKeepsItsWidthWhenTheWindowIsResized(initiallyVisible: Bool) async throws {
+    let root = URL.temporaryDirectory.appending(path: "dimhop-sidebar-width-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let settings = root.appending(path: "config.toml")
+    try Data("""
+    [sidebar]
+    visible = \(initiallyVisible)
+    [[sidebar.place]]
+    name = "ダウンロード"
+    path = "\(root.path)"
+    """.utf8).write(to: settings)
+    let app = DimhopApplication(configuration: .init(file: settings), sync: .init(stateDirectory: root))
+    let browser = BrowserWindow(application: app, directory: root, layout: .single)
+    let window = try #require(browser.window)
+    defer { window.close(); withExtendedLifetime(app) {} }
+    let split = try #require(window.contentViewController as? NSSplitViewController)
+    let sidebar = try #require(split.splitViewItems.first?.viewController as? SidebarController)
+    let files = try #require(split.splitViewItems.last?.viewController.view)
+    func resize(to width: CGFloat) {
+        window.setContentSize(NSSize(width: width, height: 460))
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(abs(window.frame.width - width) <= 1)
+    }
+    func checkWidth(_ expected: CGFloat, sourceLocation: SourceLocation = #_sourceLocation) {
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(abs(sidebar.view.frame.width - expected) <= 1, sourceLocation: sourceLocation)
+        #expect(abs(files.frame.width + expected + split.splitView.dividerThickness - split.splitView.bounds.width) <= 1,
+                sourceLocation: sourceLocation)
+    }
+
+    resize(to: initiallyVisible ? 950 : 1512)
+    browser.present()
+    if !initiallyVisible { browser.perform(.focusSidebar) }
+    let compact: CGFloat = 190
+    checkWidth(compact)
+    for width: CGFloat in [1512, 756, 560, 1512] {
+        resize(to: width)
+        checkWidth(compact)
+    }
+
+    for chosen: CGFloat in [265, 178] {
+        split.splitView.setPosition(chosen, ofDividerAt: 0)
+        checkWidth(chosen)
+        resize(to: 756)
+        checkWidth(chosen)
+        browser.perform(.toggleSidebar)
+        try await Task.sleep(for: .milliseconds(350))
+        resize(to: 1512)
+        browser.perform(.toggleSidebar)
+        try await Task.sleep(for: .milliseconds(350))
+        checkWidth(chosen)
+    }
+
+    split.splitView.setPosition(320, ofDividerAt: 0)
+    resize(to: 560)
+    #expect(files.frame.width >= split.splitViewItems[1].minimumThickness)
+    resize(to: 1512)
+    checkWidth(320)
+}
+
 @Test @MainActor func sidebarFillsTheLeadingColumnIncludingTheTitlebar() async throws {
     let root = URL.temporaryDirectory.appending(path: "dimhop-sidebar-\(UUID())")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
