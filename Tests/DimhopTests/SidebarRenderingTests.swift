@@ -15,8 +15,9 @@ import Testing
     let sidebar = split.splitViewItems[0].viewController.view
     let rows = try #require(sidebar.subviews.compactMap { $0 as? NSScrollView }.first)
     let controls = try #require(window.standardWindowButton(.zoomButton))
-    let history = try #require(window.toolbar?.items.first { $0.itemIdentifier.rawValue == "Navigation" }?.view)
-    let toggle = try #require(window.toolbar?.items.first { $0.itemIdentifier.rawValue == Action.toggleSidebar.rawValue })
+    let toolbar = try #require(window.toolbar)
+    let history = try #require(toolbar.items.first { $0.itemIdentifier.rawValue == "Navigation" }?.view)
+    let toggle = try #require(toolbar.items.first { $0.itemIdentifier.rawValue == Action.toggleSidebar.rawValue })
     window.setFrame(NSRect(x: 0, y: 0, width: 820, height: 460), display: false)
 
     window.orderFront(nil)
@@ -48,6 +49,14 @@ import Testing
     try await Task.sleep(for: .milliseconds(350))
     #expect(browser.sidebarVisible)
     #expect(window.frame == frame)
+    // Restore the existing user's position even when AppKit also inserted the new default.
+    let restored = NSToolbar(identifier: UUID().uuidString)
+    restored.delegate = browser
+    window.toolbar = restored
+    restored.insertItem(withItemIdentifier: .toggleSidebar, at: 2)
+    let saved = restored.items.map(\.itemIdentifier).filter { $0 != toggle.itemIdentifier }
+    BrowserWindow.restoreSidebarToolbarItems(in: restored)
+    #expect(restored.items.map(\.itemIdentifier) == saved.map { $0 == .toggleSidebar ? toggle.itemIdentifier : $0 })
     withExtendedLifetime(app) {}
 }
 

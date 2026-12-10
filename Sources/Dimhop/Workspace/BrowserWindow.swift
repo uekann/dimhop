@@ -146,16 +146,22 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         searchItem.searchField.action = #selector(submitSearch)
         searchItem.searchField.setAccessibilityLabel(searchItem.toolTip ?? searchItem.label)
         window.toolbar = toolbar
-        // Keep the positions of sidebar controls in saved toolbar layouts.
-        let replacements: [NSToolbarItem.Identifier: NSToolbarItem.Identifier] = [
-            .toggleSidebar: Self.sidebarToggle, .sidebarTrackingSeparator: Self.sidebarDivider
-        ]
-        for (index, item) in toolbar.items.enumerated() {
-            guard let replacement = replacements[item.itemIdentifier] else { continue }
-            toolbar.removeItem(at: index)
-            toolbar.insertItem(withItemIdentifier: replacement, at: index)
-        }
+        Self.restoreSidebarToolbarItems(in: toolbar)
         toolbar.isVisible = true
+    }
+
+    static func restoreSidebarToolbarItems(in toolbar: NSToolbar) {
+        for (previous, current) in [(NSToolbarItem.Identifier.toggleSidebar, sidebarToggle),
+                                    (.sidebarTrackingSeparator, sidebarDivider)] {
+            guard toolbar.items.contains(where: { $0.itemIdentifier == previous }) else { continue }
+            // AppKit may have inserted the new default in addition to the user's saved item.
+            if let added = toolbar.items.firstIndex(where: { $0.itemIdentifier == current }) {
+                toolbar.removeItem(at: added)
+            }
+            guard let index = toolbar.items.firstIndex(where: { $0.itemIdentifier == previous }) else { continue }
+            toolbar.removeItem(at: index)
+            toolbar.insertItem(withItemIdentifier: current, at: index)
+        }
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
