@@ -36,6 +36,16 @@ SFTP・SMB・FTPS は同梱の rclone を使います。NFS は macOS がマウ�
 | CPU を指定してビルド | `./Scripts/build-app.sh release universal` は Apple Silicon と Intel の両方に対応。省略時はこの Mac 向け |
 | Developer ID で署名 | `DIMHOP_SIGN_IDENTITY` に署名 ID を指定。本体・機能拡張・rclone に適用。省略時はローカル用の ad hoc 署名 |
 
+### PR とリリース
+
+開発先は `main` です。PR を出すと **macOS tests** が Universal アプリをビルドし、一時 SFTP 共有を使った Swift テスト、ガイドの生成、配布 ZIP の展開・署名・同梱物を検査します。**Documentation consistency** は Actions 上の Qwen3 が変更箇所と関連するガイド・実装を照合します。指摘があるとマージは止まり、チェックの **Summary** に該当箇所が表示されます。
+
+1. 配布する版の `CFBundleShortVersionString` と `CFBundleVersion` を `Scripts/Info.plist` と `Scripts/FileProvider-Info.plist` で揃え、`main` に反映します。
+2. GitHub で **base を `release`、compare を `main`** にした PR を作り、チェックが通ったらマージします。
+3. **Release** がそのコミットを再ビルド・検証し、`v<バージョン>` の GitHub Release に Universal ZIP と `SHA256SUMS` を公開します。公開済みのタグは次の版では再利用できません。
+
+配布前の予行には **Actions → Release → Run workflow** を使います。検証した ZIP を実行結果の **Artifacts** から取得できます。この手動実行ではタグや Release は作成されません。GitHub で生成するアプリの署名は ad hoc です。
+
 - **同期の往復テスト**はループバックの専用サーバーを使います。`DIMHOP_TEST_<TYPE>_PORT`、`DIMHOP_TEST_<TYPE>_ROOT`、必要に応じて `DIMHOP_TEST_<TYPE>_PATH` で共有を指定します。SMB Kerberos の一覧・取得テストには `DIMHOP_TEST_SMB_KERBEROS_CACHE` と任意の `DIMHOP_TEST_SMB_SPN` も指定します。
 - **iCloud の状態テスト**は `DIMHOP_TEST_CACHED_ICLOUD_DIRECTORY` に全項目を取得済みのテストフォルダを指定します。読み取り専用です。
 - **サイドバーの描画テスト**は画面収録を許可したターミナルで `DIMHOP_TEST_SIDEBAR_COMPOSITING=1 ./Scripts/test.sh --filter sidebarComposites` を実行します。

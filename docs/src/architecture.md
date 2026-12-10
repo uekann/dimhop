@@ -13,6 +13,7 @@
 | `Sync` | 同期計画、転送調整、一覧と同期記録 |
 | `Adapters/Storage`・`Adapters/System`・`Adapters/FileProvider` | rclone・rsync・NFS、macOS、Finder への接続 |
 | `ProviderBridge` | 別プロセスのアプリ本体と File Provider 拡張が共有する通信の取り決め |
+| `CRemoveFile` | ゴミ箱を空にするときに使う macOS の `removefileat` を Swift から呼ぶためのシステムヘッダー |
 
 `CachedPreview` は `PreviewFileAccess` を通して保存済みの内容を返し、非同期で版を照合します。実装を担う `SyncCoordinator` は `SyncEngine` を使い、変更があれば画面に再通知します。[Ports and Adapters の原典](https://alistair.cockburn.us/hexagonal-architecture)
 
