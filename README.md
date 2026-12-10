@@ -4,7 +4,7 @@
 
 ## この Mac にインストール
 
-macOS 14 以降に対応します。**ビルド済みの場合**は、起動中の dimhop を終了し、Finder で `dimhop.app` を「アプリケーション」にコピーして、コピー先から起動してください。更新が `dimhop-update.zip` の場合は先に展開します。[インストールと Finder の有効化](docs/src/install.md)
+macOS 14 以降に対応します。配布 ZIP を展開し、Finder で `dimhop.app` を「アプリケーション」にコピーして起動します。更新時は先に dimhop を終了してください。[最新版をダウンロード](https://github.com/uekann/dimhop/releases/latest) · [インストールと Finder の有効化](docs/src/install.md)
 
 **ソースから作る場合**は Swift 6.1 以降の Xcode または Command Line Tools を用意して、次を実行します。
 
