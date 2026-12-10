@@ -74,7 +74,7 @@ final class SidebarController: NSViewController, NSOutlineViewDelegate, NSOutlin
         let labels = roots.flatMap { [$0.title] + $0.children.map(\.title) }
         let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
         let widest = labels.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
-        return min(320, max(205, ceil(widest) + 62))
+        return min(320, max(190, ceil(widest) + 62))
     }
 
     func update(_ config: Configuration) {

@@ -2,6 +2,27 @@ import AppKit
 import QuickLookUI
 
 @MainActor
+private final class SidebarSplitController: NSSplitViewController {
+    private var preferredWidth: NSLayoutConstraint?
+
+    func sizeSidebar(_ sidebar: SidebarController) {
+        let width = sidebar.view.widthAnchor.constraint(equalToConstant: sidebar.initialWidth)
+        // The file columns can scroll when the window narrows. Keep the sidebar width where possible.
+        width.priority = .defaultHigh + 1
+        width.isActive = true
+        preferredWidth = width
+    }
+
+    override func splitView(_ splitView: NSSplitView, constrainSplitPosition proposedPosition: CGFloat,
+                            ofSubviewAt dividerIndex: Int) -> CGFloat {
+        if dividerIndex == 0, let item = splitViewItems.first, proposedPosition > 0 {
+            preferredWidth?.constant = min(max(proposedPosition, item.minimumThickness), item.maximumThickness)
+        }
+        return proposedPosition
+    }
+}
+
+@MainActor
 final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSToolbarItemValidation, NSSearchFieldDelegate {
     private static let navigationItem = NSToolbarItem.Identifier("Navigation")
     private static let sidebarToggle = NSToolbarItem.Identifier(Action.toggleSidebar.rawValue)
@@ -20,7 +41,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
 
     private static let toggleTools: Set<Action> = [.viewList, .viewColumns, .toggleHidden, .toggleFileIcons, .togglePathBar, .toggleStatusBar]
     private unowned let application: DimhopApplication
-    private let container = NSSplitViewController()
+    private let container = SidebarSplitController()
     private let workspace = WorkspaceHost()
     private var tabs: [PaneWorkspace] = []
     private var tabIndex = 0
@@ -88,9 +109,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
             Task { @MainActor in self?.updateSidebarBackdrop(nil) }
         }
 
-        sidebarItem.minimumThickness = 178
-        sidebarItem.preferredThicknessFraction = 0.23
-        sidebarItem.automaticMaximumThickness = 300
+        sidebarItem.minimumThickness = 160
         sidebarItem.maximumThickness = 335
         sidebarItem.isCollapsed = application.configuration.value.sidebar?.visible != true
         sidebarItem.canCollapse = true
@@ -123,8 +142,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
         updateConfiguration(application.configuration.value, previous: nil)
         setupToolbar(browser)
         if !currentTab.displaysOnlyMedia { browser.initialFirstResponder = activePane.table }
-        sidebarItem.minimumThickness = sidebar.initialWidth
-        browser.minSize.width = max(browser.minSize.width, sidebar.initialWidth + main.minimumThickness + 1)
+        container.sizeSidebar(sidebar)
         updateChrome()
     }
 
@@ -476,12 +494,7 @@ final class BrowserWindow: NSWindowController, NSWindowDelegate, NSToolbarDelega
     }
 
     func present() {
-        let opening = window?.isVisible == false
         showWindow(nil)
-        if opening, !sidebarItem.isCollapsed {
-            container.view.layoutSubtreeIfNeeded()
-            container.splitView.setPosition(sidebar.initialWidth, ofDividerAt: 0)
-        }
         window?.makeKeyAndOrderFront(nil)
         currentTab.focus()
     }
